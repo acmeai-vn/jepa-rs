@@ -679,6 +679,18 @@ pub struct LossKernelHandles {
     pub adaptive_avg_pool1d_varlen_fwd: CUfunction,
     pub infonce_fwd_bwd: CUfunction,
     pub latent_anchor_fwd_bwd: CUfunction,
+    pub weak_sigreg_normalize_dirs: CUfunction,
+    pub weak_sigreg_project: CUfunction,
+    pub weak_sigreg_center: CUfunction,
+    pub weak_sigreg_cov_diff: CUfunction,
+    pub weak_sigreg_bwd: CUfunction,
+    pub polarreg_norm_gather: CUfunction,
+    pub polarreg_pairwise_dots: CUfunction,
+    pub bitonic_sort_f32_u32_step: CUfunction,
+    pub polarreg_dir_mse_grad_scatter: CUfunction,
+    pub polarreg_dir_l2_bwd: CUfunction,
+    pub polarreg_radial_gather: CUfunction,
+    pub polarreg_radial_mse_grad_scatter: CUfunction,
 }
 
 impl LossKernelHandles {
@@ -713,6 +725,30 @@ impl LossKernelHandles {
             latent_anchor_fwd_bwd: modules
                 .losses
                 .get_function("latent_anchor_fwd_bwd_kernel")?,
+            weak_sigreg_normalize_dirs: modules
+                .losses
+                .get_function("weak_sigreg_normalize_dirs_kernel")?,
+            weak_sigreg_project: modules.losses.get_function("weak_sigreg_project_kernel")?,
+            weak_sigreg_center: modules.losses.get_function("weak_sigreg_center_kernel")?,
+            weak_sigreg_cov_diff: modules.losses.get_function("weak_sigreg_cov_diff_kernel")?,
+            weak_sigreg_bwd: modules.losses.get_function("weak_sigreg_bwd_kernel")?,
+            polarreg_norm_gather: modules.losses.get_function("polarreg_norm_gather_kernel")?,
+            polarreg_pairwise_dots: modules
+                .losses
+                .get_function("polarreg_pairwise_dots_kernel")?,
+            bitonic_sort_f32_u32_step: modules
+                .losses
+                .get_function("bitonic_sort_f32_u32_step_kernel")?,
+            polarreg_dir_mse_grad_scatter: modules
+                .losses
+                .get_function("polarreg_dir_mse_grad_scatter_kernel")?,
+            polarreg_dir_l2_bwd: modules.losses.get_function("polarreg_dir_l2_bwd_kernel")?,
+            polarreg_radial_gather: modules
+                .losses
+                .get_function("polarreg_radial_gather_kernel")?,
+            polarreg_radial_mse_grad_scatter: modules
+                .losses
+                .get_function("polarreg_radial_mse_grad_scatter_kernel")?,
         })
     }
 }
@@ -746,6 +782,12 @@ pub struct OptimGlueKernelHandles {
     pub scatter_rollout_step_bf16: CUfunction,
     pub gather_add_rollout_step_f32_to_bf16: CUfunction,
     pub build_shifted_targets_f32: CUfunction,
+    pub add_radial_grad_bf16: CUfunction,
+    pub scatter_rollout_scalar_f32: CUfunction,
+    pub muon_momentum_and_norm_sq: CUfunction,
+    pub muon_scale_to_bf16: CUfunction,
+    pub bf16_norm_sq: CUfunction,
+    pub asm_muon_update_and_cast_bf16: CUfunction,
 }
 
 impl OptimGlueKernelHandles {
@@ -816,6 +858,22 @@ impl OptimGlueKernelHandles {
             build_shifted_targets_f32: modules
                 .optim_ema
                 .get_function("build_shifted_targets_f32_kernel")?,
+            add_radial_grad_bf16: modules
+                .optim_ema
+                .get_function("add_radial_grad_bf16_kernel")?,
+            scatter_rollout_scalar_f32: modules
+                .optim_ema
+                .get_function("scatter_rollout_scalar_f32_kernel")?,
+            muon_momentum_and_norm_sq: modules
+                .optim_ema
+                .get_function("muon_momentum_and_norm_sq_kernel")?,
+            muon_scale_to_bf16: modules
+                .optim_ema
+                .get_function("muon_scale_to_bf16_kernel")?,
+            bf16_norm_sq: modules.optim_ema.get_function("bf16_norm_sq_kernel")?,
+            asm_muon_update_and_cast_bf16: modules
+                .optim_ema
+                .get_function("asm_muon_update_and_cast_bf16_kernel")?,
         })
     }
 }
@@ -4807,6 +4865,766 @@ impl CudaBackend {
                 &mut params,
             )
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.2.0 launch wrappers: radial glue, ASM-Muon, Weak-SIGReg, PolarReg
+    // -----------------------------------------------------------------------
+
+    /// Adds pre-L2 radial gradient into BF16 `d_sum`:
+    /// `d_sum[r, j] += (d_l2[r * d_l2_stride + d_l2_offset] / l2_norm[r]) * sum_zh[r, j]`.
+    ///
+    /// # Safety
+    /// `d_sum` and `sum_zh` must hold `rows * dim` BF16 elements; `l2_norm` must hold `rows`
+    /// FP32 elements; `d_l2_norm` must cover indices `0..=(rows - 1) * d_l2_stride + d_l2_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_add_radial_grad_bf16(
+        &self,
+        mut d_sum: CUdeviceptr,
+        mut sum_zh: CUdeviceptr,
+        mut l2_norm: CUdeviceptr,
+        mut d_l2_norm: CUdeviceptr,
+        rows: usize,
+        dim: usize,
+        d_l2_stride: usize,
+        d_l2_offset: usize,
+    ) -> Result<()> {
+        let total = rows
+            .checked_mul(dim)
+            .ok_or_else(|| AppError::InvalidInput("add_radial_grad_bf16 overflow".to_string()))?;
+        if total == 0 {
+            return Ok(());
+        }
+        let mut rows_i = checked_i32("add_radial_grad.rows", rows)?;
+        let mut dim_i = checked_i32("add_radial_grad.dim", dim)?;
+        let mut stride_i = checked_i32("add_radial_grad.stride", d_l2_stride)?;
+        let mut off_i = checked_i32("add_radial_grad.offset", d_l2_offset)?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut d_sum),
+            param_ptr(&mut sum_zh),
+            param_ptr(&mut l2_norm),
+            param_ptr(&mut d_l2_norm),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut dim_i),
+            param_ptr(&mut stride_i),
+            param_ptr(&mut off_i),
+        ];
+        // SAFETY: Parameter order/types match `add_radial_grad_bf16_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.add_radial_grad_bf16,
+                (grid_1d_stride(total, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Writes `dst[bi * max_steps + step_idx] = src[bi]` (FP32 scalar pack).
+    ///
+    /// # Safety
+    /// `src` must hold `b` FP32 elements; `dst` must hold `b * max_steps` FP32 elements.
+    pub unsafe fn launch_scatter_rollout_scalar_f32(
+        &self,
+        mut src: CUdeviceptr,
+        b: usize,
+        max_steps: usize,
+        step_idx: usize,
+        mut dst: CUdeviceptr,
+    ) -> Result<()> {
+        if b == 0 || max_steps == 0 || step_idx >= max_steps {
+            return Ok(());
+        }
+        let mut b_i = checked_i32("scatter_scalar.b", b)?;
+        let mut m_i = checked_i32("scatter_scalar.max_steps", max_steps)?;
+        let mut s_i = checked_i32("scatter_scalar.step_idx", step_idx)?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut src),
+            param_ptr(&mut b_i),
+            param_ptr(&mut m_i),
+            param_ptr(&mut s_i),
+            param_ptr(&mut dst),
+        ];
+        // SAFETY: Parameter order/types match `scatter_rollout_scalar_f32_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.scatter_rollout_scalar_f32,
+                (grid_1d_stride(b, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Updates ASM-Muon momentum `m_f32`, writes lookahead `h_f32`, and accumulates `||h||_F^2`.
+    /// Caller must zero `h_norm_sq_out` before launching.
+    ///
+    /// # Safety
+    /// `grad_f32`, `m_f32`, `h_f32` must hold `n` FP32 elements; `h_norm_sq_out` must hold 1 FP32 scalar.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_muon_momentum_and_norm_sq(
+        &self,
+        mut grad_f32: CUdeviceptr,
+        mut m_f32: CUdeviceptr,
+        mut h_f32: CUdeviceptr,
+        n: usize,
+        mut momentum: f32,
+        nesterov: bool,
+        mut h_norm_sq_out: CUdeviceptr,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_u64 = n as u64;
+        let mut nesterov_i: i32 = i32::from(nesterov);
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut grad_f32),
+            param_ptr(&mut m_f32),
+            param_ptr(&mut h_f32),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut momentum),
+            param_ptr(&mut nesterov_i),
+            param_ptr(&mut h_norm_sq_out),
+        ];
+        // SAFETY: Parameter order/types match `muon_momentum_and_norm_sq_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.muon_momentum_and_norm_sq,
+                (grid_1d_stride(n, block_x), 1, 1),
+                (block_x, 1, 1),
+                f64_red_smem_bytes(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Normalizes FP32 `h_f32` by `sqrt(*h_norm_sq_ptr) + 1e-7` and casts to BF16 `x0_bf16`.
+    ///
+    /// # Safety
+    /// `h_f32` must hold `n` FP32 elements; `h_norm_sq_ptr` 1 FP32 scalar; `x0_bf16` `n` BF16 elements.
+    pub unsafe fn launch_muon_scale_to_bf16(
+        &self,
+        mut h_f32: CUdeviceptr,
+        mut h_norm_sq_ptr: CUdeviceptr,
+        n: usize,
+        mut x0_bf16: CUdeviceptr,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_u64 = n as u64;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut h_f32),
+            param_ptr(&mut h_norm_sq_ptr),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut x0_bf16),
+        ];
+        // SAFETY: Parameter order/types match `muon_scale_to_bf16_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.muon_scale_to_bf16,
+                (grid_1d_stride(n, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Accumulates `||x_bf16||_F^2` into FP32 `norm_sq_out` via `atomicAdd` (`+=`).
+    ///
+    /// # Safety
+    /// `x_bf16` must hold `n` BF16 elements; `norm_sq_out` must hold 1 zeroed FP32 scalar.
+    pub unsafe fn launch_bf16_norm_sq(
+        &self,
+        mut x_bf16: CUdeviceptr,
+        n: usize,
+        mut norm_sq_out: CUdeviceptr,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_u64 = n as u64;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut x_bf16),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut norm_sq_out),
+        ];
+        // SAFETY: Parameter order/types match `bf16_norm_sq_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.bf16_norm_sq,
+                (grid_1d_stride(n, block_x), 1, 1),
+                (block_x, 1, 1),
+                f64_red_smem_bytes(),
+                &mut params,
+            )
+        }
+    }
+
+    /// Explicit angle-scheduled ASM-Muon update with decoupled weight decay and optional BF16 sync.
+    ///
+    /// # Safety
+    /// `param_f32` must hold `n` FP32 elements; `y_bf16` and optional `param_bf16` must hold `n`
+    /// BF16 elements; `w_norm_sq_ptr` and `y_norm_sq_ptr` must hold 1 FP32 scalar each.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_asm_muon_update_and_cast_bf16(
+        &self,
+        mut param_f32: CUdeviceptr,
+        param_bf16: Option<CUdeviceptr>,
+        mut y_bf16: CUdeviceptr,
+        n: usize,
+        mut w_norm_sq_ptr: CUdeviceptr,
+        mut y_norm_sq_ptr: CUdeviceptr,
+        mut theta: f32,
+        mut decay_lr_wd: f32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_u64 = n as u64;
+        let mut bf16_ptr: CUdeviceptr = param_bf16.unwrap_or(0);
+        let mut write_bf16: i32 = i32::from(param_bf16.is_some());
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut param_f32),
+            param_ptr(&mut bf16_ptr),
+            param_ptr(&mut y_bf16),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut w_norm_sq_ptr),
+            param_ptr(&mut y_norm_sq_ptr),
+            param_ptr(&mut theta),
+            param_ptr(&mut decay_lr_wd),
+            param_ptr(&mut write_bf16),
+        ];
+        // SAFETY: Parameter order/types match `asm_muon_update_and_cast_bf16_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.asm_muon_update_and_cast_bf16,
+                (grid_1d_stride(n, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Launches the pure-FP32 Weak-SIGReg sketched covariance matching pipeline (`0` FP64).
+    /// Accumulates (`+=`) into `d_z`, `loss_out`, and `metrics`.
+    ///
+    /// # Safety
+    /// Device buffers must match FP32 `[n_samples, dim]` (`z`, `d_z`), optional
+    /// `u8 [n_samples]` (`valid_mask`), FP32 `[dim, num_slices]` (`dirs`), and optional scalars.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_weak_sigreg_fwd_bwd(
+        &self,
+        mut z: CUdeviceptr,
+        valid_mask: Option<CUdeviceptr>,
+        mut dirs: CUdeviceptr,
+        n_samples: usize,
+        dim: usize,
+        num_slices: usize,
+        mut loss_scale: f32,
+        mut d_z: CUdeviceptr,
+        loss_out: Option<CUdeviceptr>,
+        metrics_dev: Option<&MetricsDevBuf>,
+        metric_loss_slot: Option<MetricSlot>,
+    ) -> Result<()> {
+        if n_samples < 2 || dim == 0 || num_slices == 0 || loss_scale == 0.0 {
+            return Ok(());
+        }
+        let mut n_i = checked_i32("weak_sigreg.n_samples", n_samples)?;
+        let mut dim_i = checked_i32("weak_sigreg.dim", dim)?;
+        let mut s_i = checked_i32("weak_sigreg.num_slices", num_slices)?;
+        let mut mask_ptr: CUdeviceptr = valid_mask.unwrap_or(0);
+        let mut loss_ptr: CUdeviceptr = loss_out.unwrap_or(0);
+        let mut metrics_ptr: CUdeviceptr = metrics_dev.map(MetricsDevBuf::device_ptr).unwrap_or(0);
+        let mut loss_slot = metric_slot_i32(metric_loss_slot);
+
+        let d_hat_elems = dim
+            .checked_mul(num_slices)
+            .ok_or_else(|| AppError::InvalidInput("weak_sigreg d_hat overflow".to_string()))?;
+        let u_elems = n_samples
+            .checked_mul(num_slices)
+            .ok_or_else(|| AppError::InvalidInput("weak_sigreg u overflow".to_string()))?;
+        let e_elems = num_slices
+            .checked_mul(num_slices)
+            .ok_or_else(|| AppError::InvalidInput("weak_sigreg e_mat overflow".to_string()))?;
+
+        let d_hat = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), d_hat_elems)?;
+        let u_buf = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), u_elems)?;
+        let e_buf = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), e_elems)?;
+        let nv_buf = DeviceBuf::<i32>::alloc_zeroed(Rc::clone(&self.stream), 1)?;
+
+        let mut d_hat_ptr = d_hat.ptr();
+        let mut u_ptr = u_buf.ptr();
+        let mut e_ptr = e_buf.ptr();
+        let mut nv_ptr = nv_buf.ptr();
+
+        // 8a. Normalize dirs columns.
+        {
+            let grid_s = u32::try_from(num_slices).map_err(|_| {
+                AppError::InvalidInput(format!("weak_sigreg num_slices={num_slices} exceeds u32"))
+            })?;
+            let mut params = [
+                param_ptr(&mut dirs),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut s_i),
+                param_ptr(&mut d_hat_ptr),
+            ];
+            // SAFETY: Parameter order/types match `weak_sigreg_normalize_dirs_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.weak_sigreg_normalize_dirs,
+                    (grid_s, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 8b. Project U = sqrt(dim) * Z * D_hat (masked rows zeroed).
+        {
+            let tiles_s = u32::try_from(num_slices.div_ceil(32)).map_err(|_| {
+                AppError::InvalidInput(format!("weak_sigreg tiles_s overflow for S={num_slices}"))
+            })?;
+            let tiles_n = checked_grid_yz("weak_sigreg.tiles_n", n_samples.div_ceil(32))?;
+            let mut params = [
+                param_ptr(&mut z),
+                param_ptr(&mut mask_ptr),
+                param_ptr(&mut d_hat_ptr),
+                param_ptr(&mut n_i),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut s_i),
+                param_ptr(&mut u_ptr),
+            ];
+            // SAFETY: Parameter order/types match `weak_sigreg_project_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.weak_sigreg_project,
+                    (tiles_s, tiles_n, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 8c. Count valid rows and center U in-place.
+        {
+            let grid_s = u32::try_from(num_slices).map_err(|_| {
+                AppError::InvalidInput(format!("weak_sigreg num_slices={num_slices} exceeds u32"))
+            })?;
+            let mut params = [
+                param_ptr(&mut u_ptr),
+                param_ptr(&mut mask_ptr),
+                param_ptr(&mut n_i),
+                param_ptr(&mut s_i),
+                param_ptr(&mut nv_ptr),
+            ];
+            // SAFETY: Parameter order/types match `weak_sigreg_center_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.weak_sigreg_center,
+                    (grid_s, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 8d. Covariance diff E = Sigma_U - G and loss.
+        {
+            let tiles_s = checked_grid_yz("weak_sigreg.tiles_s", num_slices.div_ceil(32))?;
+            let mut params = [
+                param_ptr(&mut u_ptr),
+                param_ptr(&mut d_hat_ptr),
+                param_ptr(&mut nv_ptr),
+                param_ptr(&mut n_i),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut s_i),
+                param_ptr(&mut loss_scale),
+                param_ptr(&mut e_ptr),
+                param_ptr(&mut loss_ptr),
+                param_ptr(&mut metrics_ptr),
+                param_ptr(&mut loss_slot),
+            ];
+            // SAFETY: Parameter order/types match `weak_sigreg_cov_diff_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.weak_sigreg_cov_diff,
+                    (tiles_s, tiles_s, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 8e. Backward d_z += coeff * (U_bar @ E) @ D_hat^T.
+        {
+            let tiles_r = u32::try_from(n_samples.div_ceil(16)).map_err(|_| {
+                AppError::InvalidInput(format!("weak_sigreg tiles_r overflow for N={n_samples}"))
+            })?;
+            let tiles_d = checked_grid_yz("weak_sigreg.tiles_d", dim.div_ceil(32))?;
+            let mut params = [
+                param_ptr(&mut u_ptr),
+                param_ptr(&mut e_ptr),
+                param_ptr(&mut d_hat_ptr),
+                param_ptr(&mut mask_ptr),
+                param_ptr(&mut nv_ptr),
+                param_ptr(&mut n_i),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut s_i),
+                param_ptr(&mut loss_scale),
+                param_ptr(&mut d_z),
+            ];
+            // SAFETY: Parameter order/types match `weak_sigreg_bwd_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.weak_sigreg_bwd,
+                    (tiles_r, tiles_d, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        Ok(())
+    }
+
+    /// Launches a Thrust-free power-of-2 bitonic sort on `(keys: f32, vals: u32)` ascending.
+    ///
+    /// # Safety
+    /// `keys` and `vals` must each hold `n_pad` elements where `n_pad` is a power of two.
+    pub unsafe fn launch_bitonic_sort_f32_u32(
+        &self,
+        mut keys: CUdeviceptr,
+        mut vals: CUdeviceptr,
+        n_pad: usize,
+    ) -> Result<()> {
+        if n_pad <= 1 {
+            return Ok(());
+        }
+        if !n_pad.is_power_of_two() {
+            return Err(AppError::InvalidInput(format!(
+                "bitonic sort requires power-of-2 length, got {n_pad}"
+            )));
+        }
+        let mut n_u32 = u32::try_from(n_pad)
+            .map_err(|_| AppError::InvalidInput(format!("bitonic n_pad={n_pad} exceeds u32")))?;
+        let block_x = 256u32;
+        let grid_x = grid_1d_stride(n_pad, block_x);
+        let mut k = 2u32;
+        while k <= n_u32 {
+            let mut j = k >> 1;
+            while j > 0 {
+                let mut params = [
+                    param_ptr(&mut keys),
+                    param_ptr(&mut vals),
+                    param_ptr(&mut n_u32),
+                    param_ptr(&mut j),
+                    param_ptr(&mut k),
+                ];
+                // SAFETY: Parameter order/types match `bitonic_sort_f32_u32_step_kernel`.
+                unsafe {
+                    launch_kernel(
+                        &self.stream,
+                        self.loss_kernels.bitonic_sort_f32_u32_step,
+                        (grid_x, 1, 1),
+                        (block_x, 1, 1),
+                        0,
+                        &mut params,
+                    )
+                }?;
+                j >>= 1;
+            }
+            if k == n_u32 {
+                break;
+            }
+            k <<= 1;
+        }
+        Ok(())
+    }
+
+    /// Launches pure-FP32 PolarReg directional marginal pipeline using host-provided
+    /// `sub_orig` (`i32 [m]`, exact `even_indices_capped`) and `q_grid` (`f32 [k_pairs]`).
+    /// Accumulates (`+=`) into `d_z`, `loss_out`, and `metrics`.
+    ///
+    /// # Safety
+    /// `z` and `d_z` must hold FP32 `[n_samples, dim]`; `sub_orig` `i32 [m]`; `q_grid` FP32 `[m*(m-1)/2]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_polarreg_dir_fwd_bwd(
+        &self,
+        mut z: CUdeviceptr,
+        mut sub_orig: CUdeviceptr,
+        mut q_grid: CUdeviceptr,
+        m: usize,
+        dim: usize,
+        mut loss_scale: f32,
+        mut d_z: CUdeviceptr,
+        loss_out: Option<CUdeviceptr>,
+        metrics_dev: Option<&MetricsDevBuf>,
+        metric_loss_slot: Option<MetricSlot>,
+    ) -> Result<()> {
+        if m < 2 || dim < 2 || loss_scale == 0.0 {
+            return Ok(());
+        }
+        let k_pairs = m * (m - 1) / 2;
+        let n_pad = k_pairs.next_power_of_two();
+        let mut m_i = checked_i32("polarreg_dir.m", m)?;
+        let mut dim_i = checked_i32("polarreg_dir.dim", dim)?;
+        let mut kp_i = checked_i32("polarreg_dir.k_pairs", k_pairs)?;
+        let mut npad_i = checked_i32("polarreg_dir.n_pad", n_pad)?;
+        let mut loss_ptr: CUdeviceptr = loss_out.unwrap_or(0);
+        let mut metrics_ptr: CUdeviceptr = metrics_dev.map(MetricsDevBuf::device_ptr).unwrap_or(0);
+        let mut loss_slot = metric_slot_i32(metric_loss_slot);
+
+        let z_u = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), m * dim)?;
+        let norms = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), m)?;
+        let keys = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), n_pad)?;
+        let vals = DeviceBuf::<u32>::alloc(Rc::clone(&self.stream), n_pad)?;
+        let pair_p = DeviceBuf::<u16>::alloc(Rc::clone(&self.stream), k_pairs)?;
+        let pair_q = DeviceBuf::<u16>::alloc(Rc::clone(&self.stream), k_pairs)?;
+        let d_zu = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&self.stream), m * dim)?;
+
+        let mut z_u_ptr = z_u.ptr();
+        let mut norms_ptr = norms.ptr();
+        let mut keys_ptr = keys.ptr();
+        let mut vals_ptr = vals.ptr();
+        let mut pp_ptr = pair_p.ptr();
+        let mut pq_ptr = pair_q.ptr();
+        let mut d_zu_ptr = d_zu.ptr();
+
+        // 9a. Gather + L2-normalize.
+        {
+            let grid_m = u32::try_from(m)
+                .map_err(|_| AppError::InvalidInput(format!("polarreg_dir m={m} exceeds u32")))?;
+            let mut params = [
+                param_ptr(&mut z),
+                param_ptr(&mut sub_orig),
+                param_ptr(&mut m_i),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut z_u_ptr),
+                param_ptr(&mut norms_ptr),
+            ];
+            // SAFETY: Parameter order/types match `polarreg_norm_gather_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.polarreg_norm_gather,
+                    (grid_m, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 9b. Pairwise dots + sentinel padding.
+        {
+            let block_x = 256u32;
+            let mut params = [
+                param_ptr(&mut z_u_ptr),
+                param_ptr(&mut m_i),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut kp_i),
+                param_ptr(&mut npad_i),
+                param_ptr(&mut keys_ptr),
+                param_ptr(&mut vals_ptr),
+                param_ptr(&mut pp_ptr),
+                param_ptr(&mut pq_ptr),
+            ];
+            // SAFETY: Parameter order/types match `polarreg_pairwise_dots_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.polarreg_pairwise_dots,
+                    (grid_1d_stride(n_pad, block_x), 1, 1),
+                    (block_x, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 9c. Thrust-free bitonic sort.
+        // SAFETY: `keys` and `vals` hold `n_pad` elements (power of two).
+        unsafe { self.launch_bitonic_sort_f32_u32(keys_ptr, vals_ptr, n_pad)? };
+
+        // 9d. Directional MSE loss + symmetric gradient scatter.
+        {
+            let grid_k = k_pairs.div_ceil(256).clamp(1, 1024) as u32;
+            let mut params = [
+                param_ptr(&mut keys_ptr),
+                param_ptr(&mut vals_ptr),
+                param_ptr(&mut pp_ptr),
+                param_ptr(&mut pq_ptr),
+                param_ptr(&mut q_grid),
+                param_ptr(&mut z_u_ptr),
+                param_ptr(&mut kp_i),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut loss_scale),
+                param_ptr(&mut d_zu_ptr),
+                param_ptr(&mut loss_ptr),
+                param_ptr(&mut metrics_ptr),
+                param_ptr(&mut loss_slot),
+            ];
+            // SAFETY: Parameter order/types match `polarreg_dir_mse_grad_scatter_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.polarreg_dir_mse_grad_scatter,
+                    (grid_k, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 9e. L2-norm backward accumulated into `d_z`.
+        {
+            let grid_m = u32::try_from(m)
+                .map_err(|_| AppError::InvalidInput(format!("polarreg_dir m={m} exceeds u32")))?;
+            let mut params = [
+                param_ptr(&mut d_zu_ptr),
+                param_ptr(&mut z_u_ptr),
+                param_ptr(&mut norms_ptr),
+                param_ptr(&mut sub_orig),
+                param_ptr(&mut m_i),
+                param_ptr(&mut dim_i),
+                param_ptr(&mut d_z),
+            ];
+            // SAFETY: Parameter order/types match `polarreg_dir_l2_bwd_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.polarreg_dir_l2_bwd,
+                    (grid_m, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        Ok(())
+    }
+
+    /// Launches pure-FP32 PolarReg radial marginal pipeline using host-provided
+    /// `sub_orig` (`i32 [m]`, exact `even_indices_capped`) and `q_grid` (`f32 [m]`).
+    /// Accumulates (`+=`) into `d_norms_all`, `loss_out`, and `metrics`.
+    ///
+    /// # Safety
+    /// `norms_all` and `d_norms_all` must hold FP32 `[n_samples]`; `sub_orig` `i32 [m]`;
+    /// `q_grid` FP32 `[m]`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_polarreg_radial_fwd_bwd(
+        &self,
+        mut norms_all: CUdeviceptr,
+        mut sub_orig: CUdeviceptr,
+        mut q_grid: CUdeviceptr,
+        m: usize,
+        mut loss_scale: f32,
+        mut d_norms_all: CUdeviceptr,
+        loss_out: Option<CUdeviceptr>,
+        metrics_dev: Option<&MetricsDevBuf>,
+        metric_loss_slot: Option<MetricSlot>,
+    ) -> Result<()> {
+        if m < 2 || loss_scale == 0.0 {
+            return Ok(());
+        }
+        let n_pad = m.next_power_of_two();
+        let mut m_i = checked_i32("polarreg_radial.m", m)?;
+        let mut npad_i = checked_i32("polarreg_radial.n_pad", n_pad)?;
+        let mut loss_ptr: CUdeviceptr = loss_out.unwrap_or(0);
+        let mut metrics_ptr: CUdeviceptr = metrics_dev.map(MetricsDevBuf::device_ptr).unwrap_or(0);
+        let mut loss_slot = metric_slot_i32(metric_loss_slot);
+
+        let keys = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), n_pad)?;
+        let vals = DeviceBuf::<u32>::alloc(Rc::clone(&self.stream), n_pad)?;
+        let mut keys_ptr = keys.ptr();
+        let mut vals_ptr = vals.ptr();
+
+        // 9f. Gather norms + sentinel padding.
+        {
+            let block_x = 256u32;
+            let mut params = [
+                param_ptr(&mut norms_all),
+                param_ptr(&mut sub_orig),
+                param_ptr(&mut m_i),
+                param_ptr(&mut npad_i),
+                param_ptr(&mut keys_ptr),
+                param_ptr(&mut vals_ptr),
+            ];
+            // SAFETY: Parameter order/types match `polarreg_radial_gather_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.polarreg_radial_gather,
+                    (grid_1d_stride(n_pad, block_x), 1, 1),
+                    (block_x, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        // 9c. Thrust-free bitonic sort.
+        // SAFETY: `keys` and `vals` hold `n_pad` elements (power of two).
+        unsafe { self.launch_bitonic_sort_f32_u32(keys_ptr, vals_ptr, n_pad)? };
+
+        // 9g. Radial MSE loss + gradient scatter.
+        {
+            let grid_m = m.div_ceil(256).clamp(1, 4) as u32;
+            let mut params = [
+                param_ptr(&mut keys_ptr),
+                param_ptr(&mut vals_ptr),
+                param_ptr(&mut q_grid),
+                param_ptr(&mut sub_orig),
+                param_ptr(&mut m_i),
+                param_ptr(&mut loss_scale),
+                param_ptr(&mut d_norms_all),
+                param_ptr(&mut loss_ptr),
+                param_ptr(&mut metrics_ptr),
+                param_ptr(&mut loss_slot),
+            ];
+            // SAFETY: Parameter order/types match `polarreg_radial_mse_grad_scatter_kernel`.
+            unsafe {
+                launch_kernel(
+                    &self.stream,
+                    self.loss_kernels.polarreg_radial_mse_grad_scatter,
+                    (grid_m, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    &mut params,
+                )
+            }?;
+        }
+
+        Ok(())
     }
 }
 

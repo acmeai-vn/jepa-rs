@@ -18,18 +18,24 @@ use half::bf16;
 use crate::backend::CE_TOKEN_CHUNK;
 use crate::backend::build_rope_tables;
 use crate::backend::cuda::{CudaBackend, CudaStream, DeviceBuf, MetricSlot};
-use crate::config::ModelConfig;
+use crate::config::{ModelConfig, OptimizerKind};
 use crate::error::{AppError, Result};
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::model::dual_talker::CrossDecoderBlock;
 use crate::model::lora::{LoRAAdapter, LoRALinear};
 use crate::model::{DualTalker, JEPAReasoner, MonoTalker, Param, ReasonerPhase1, TransformerBlock};
 use crate::optim::adamw::{AdamWState, ParamGroupMeta};
+use crate::optim::muon::{
+    HybridOptimizerState, MuonHyperparams, ParamOptimKind, classify_param_optimizer,
+};
 
 const ADAMW_BETA1: f32 = 0.9;
 const ADAMW_BETA2: f32 = 0.95;
 const ADAMW_EPS: f32 = 1e-8;
 const GRAD_CLIP_EPS: f32 = 1e-6;
+const NS_A: f32 = 3.4445;
+const NS_B: f32 = -4.7750;
+const NS_C: f32 = 2.0315;
 
 // ---------------------------------------------------------------------------
 // Small device helpers (zero D2H sync)
@@ -399,6 +405,552 @@ impl CudaAdamW {
     pub fn step_all(
         &mut self,
         gpu: &CudaBackend,
+        params: &mut [&mut CudaParam],
+        lr_mult: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+    ) -> Result<()> {
+        let active = vec![true; params.len()];
+        self.step_masked(gpu, params, &active, lr_mult, base_lr, max_grad_norm)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid GPU ASM-Muon + AdamW Optimizer (zero inner-loop D2H sync)
+// ---------------------------------------------------------------------------
+
+struct MuonWorkspace {
+    h_f32: DeviceBuf<f32>,
+    x_cur_bf16: DeviceBuf<u16>,
+    x_next_bf16: DeviceBuf<u16>,
+    gram_a_bf16: DeviceBuf<u16>,
+    gram_b_bf16: DeviceBuf<u16>,
+    h_norm_sq: DeviceBuf<f32>,
+    y_norm_sq: DeviceBuf<f32>,
+    w_norm_sq: DeviceBuf<f32>,
+}
+
+pub struct CudaHybridOptimizer {
+    pub step: u64,
+    pub steps: Vec<u64>,
+    pub kind: OptimizerKind,
+    pub meta: Vec<ParamGroupMeta>,
+    pub param_kinds: Vec<ParamOptimKind>,
+    pub shapes: Vec<Vec<usize>>,
+    pub muon_hp: MuonHyperparams,
+    pub adamw_m: Vec<Option<DeviceBuf<f32>>>,
+    pub adamw_v: Vec<Option<DeviceBuf<f32>>>,
+    pub muon_m: Vec<Option<DeviceBuf<f32>>>,
+    pub norm_sq_buf: DeviceBuf<f32>,
+    muon_ws: Option<MuonWorkspace>,
+}
+
+impl CudaHybridOptimizer {
+    pub fn new(
+        stream: &Rc<CudaStream>,
+        named_shapes: &[(&str, &[usize])],
+        meta: Vec<ParamGroupMeta>,
+        kind: OptimizerKind,
+        muon_hp: MuonHyperparams,
+    ) -> Result<Self> {
+        let n = named_shapes.len();
+        if meta.len() != n {
+            return Err(AppError::InvalidInput(format!(
+                "CudaHybridOptimizer: named_shapes ({n}) != meta ({})",
+                meta.len()
+            )));
+        }
+
+        let param_kinds: Vec<ParamOptimKind> = match kind {
+            OptimizerKind::AdamW => vec![ParamOptimKind::AdamW; n],
+            OptimizerKind::AsmMuon => named_shapes
+                .iter()
+                .map(|&(name, shape)| classify_param_optimizer(name, shape))
+                .collect(),
+        };
+        let shapes: Vec<Vec<usize>> = named_shapes.iter().map(|&(_, s)| s.to_vec()).collect();
+
+        let mut adamw_m = Vec::with_capacity(n);
+        let mut adamw_v = Vec::with_capacity(n);
+        let mut muon_m = Vec::with_capacity(n);
+        let mut max_muon_elems = 0usize;
+        let mut max_min_dim = 0usize;
+
+        for (i, shape) in shapes.iter().enumerate() {
+            let numel: usize = shape.iter().copied().product();
+            match param_kinds[i] {
+                ParamOptimKind::AdamW => {
+                    adamw_m.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
+                    adamw_v.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
+                    muon_m.push(None);
+                }
+                ParamOptimKind::AsmMuon => {
+                    if shape.len() != 2 {
+                        return Err(AppError::InvalidInput(format!(
+                            "CudaHybridOptimizer: AsmMuon param '{}' must be 2D, got {shape:?}",
+                            named_shapes[i].0
+                        )));
+                    }
+                    let min_dim = shape[0].min(shape[1]);
+                    max_muon_elems = max_muon_elems.max(numel);
+                    max_min_dim = max_min_dim.max(min_dim);
+                    adamw_m.push(None);
+                    adamw_v.push(None);
+                    muon_m.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
+                }
+            }
+        }
+
+        let norm_sq_buf = DeviceBuf::alloc_zeroed(Rc::clone(stream), 1)?;
+        let muon_ws = if max_muon_elems > 0 {
+            let gram_elems = max_min_dim.checked_mul(max_min_dim).ok_or_else(|| {
+                AppError::InvalidInput("MuonWorkspace gram buffer overflow".to_string())
+            })?;
+            Some(MuonWorkspace {
+                h_f32: DeviceBuf::alloc(Rc::clone(stream), max_muon_elems)?,
+                x_cur_bf16: DeviceBuf::alloc(Rc::clone(stream), max_muon_elems)?,
+                x_next_bf16: DeviceBuf::alloc(Rc::clone(stream), max_muon_elems)?,
+                gram_a_bf16: DeviceBuf::alloc(Rc::clone(stream), gram_elems)?,
+                gram_b_bf16: DeviceBuf::alloc(Rc::clone(stream), gram_elems)?,
+                h_norm_sq: DeviceBuf::alloc_zeroed(Rc::clone(stream), 1)?,
+                y_norm_sq: DeviceBuf::alloc_zeroed(Rc::clone(stream), 1)?,
+                w_norm_sq: DeviceBuf::alloc_zeroed(Rc::clone(stream), 1)?,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            step: 0,
+            steps: vec![0u64; n],
+            kind,
+            meta,
+            param_kinds,
+            shapes,
+            muon_hp,
+            adamw_m,
+            adamw_v,
+            muon_m,
+            norm_sq_buf,
+            muon_ws,
+        })
+    }
+
+    pub fn load_from_cpu_state(&mut self, state: &HybridOptimizerState) -> Result<()> {
+        let n = self.steps.len();
+        if state.kind != self.kind {
+            return Err(AppError::InvalidInput(format!(
+                "CudaHybridOptimizer::load_from_cpu_state kind mismatch: state={} vs runtime={}",
+                state.kind.as_str(),
+                self.kind.as_str()
+            )));
+        }
+        if state.steps.len() != n
+            || state.param_kinds.len() != n
+            || state.adamw_m.len() != n
+            || state.adamw_v.len() != n
+            || state.muon_m.len() != n
+            || state.param_kinds != self.param_kinds
+        {
+            return Err(AppError::InvalidInput(
+                "CudaHybridOptimizer::load_from_cpu_state layout mismatch".to_string(),
+            ));
+        }
+        self.step = state.step;
+        self.steps = state.steps.clone();
+        self.meta = state.meta.clone();
+        self.muon_hp = state.muon_hp;
+        for i in 0..n {
+            match self.param_kinds[i] {
+                ParamOptimKind::AdamW => {
+                    let mb = self.adamw_m[i].as_mut().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing adamw_m[{i}] buffer"))
+                    })?;
+                    let vb = self.adamw_v[i].as_mut().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing adamw_v[{i}] buffer"))
+                    })?;
+                    mb.upload(&state.adamw_m[i])?;
+                    vb.upload(&state.adamw_v[i])?;
+                }
+                ParamOptimKind::AsmMuon => {
+                    let mm = self.muon_m[i].as_mut().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing muon_m[{i}] buffer"))
+                    })?;
+                    mm.upload(&state.muon_m[i])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn download_to_cpu_state(&self) -> Result<HybridOptimizerState> {
+        let n = self.steps.len();
+        let mut adamw_m = Vec::with_capacity(n);
+        let mut adamw_v = Vec::with_capacity(n);
+        let mut muon_m = Vec::with_capacity(n);
+        for i in 0..n {
+            match self.param_kinds[i] {
+                ParamOptimKind::AdamW => {
+                    let mb_dev = self.adamw_m[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing adamw_m[{i}] buffer"))
+                    })?;
+                    let vb_dev = self.adamw_v[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing adamw_v[{i}] buffer"))
+                    })?;
+                    let mut mb = vec![0.0f32; mb_dev.len()];
+                    let mut vb = vec![0.0f32; vb_dev.len()];
+                    mb_dev.download(&mut mb)?;
+                    vb_dev.download(&mut vb)?;
+                    adamw_m.push(mb);
+                    adamw_v.push(vb);
+                    muon_m.push(Vec::new());
+                }
+                ParamOptimKind::AsmMuon => {
+                    let mm_dev = self.muon_m[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing muon_m[{i}] buffer"))
+                    })?;
+                    let mut mm = vec![0.0f32; mm_dev.len()];
+                    mm_dev.download(&mut mm)?;
+                    adamw_m.push(Vec::new());
+                    adamw_v.push(Vec::new());
+                    muon_m.push(mm);
+                }
+            }
+        }
+        Ok(HybridOptimizerState {
+            step: self.step,
+            steps: self.steps.clone(),
+            kind: self.kind,
+            meta: self.meta.clone(),
+            param_kinds: self.param_kinds.clone(),
+            shapes: self.shapes.clone(),
+            muon_hp: self.muon_hp,
+            adamw_m,
+            adamw_v,
+            muon_m,
+        })
+    }
+
+    /// Global grad-norm clip + hybrid AdamW / ASM-Muon update + BF16 shadow sync.
+    /// Zero D2H syncs.
+    pub fn step_masked(
+        &mut self,
+        gpu: &mut CudaBackend,
+        params: &mut [&mut CudaParam],
+        active: &[bool],
+        lr_mult: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+    ) -> Result<()> {
+        let n = params.len();
+        if active.len() != n
+            || self.meta.len() != n
+            || self.steps.len() != n
+            || self.param_kinds.len() != n
+            || self.shapes.len() != n
+        {
+            return Err(AppError::InvalidInput(
+                "CudaHybridOptimizer::step_masked: slice lengths must match".to_string(),
+            ));
+        }
+        if !active.iter().any(|&a| a) {
+            return Ok(());
+        }
+
+        // 1. Global L2 gradient norm accumulation across ALL active parameters.
+        self.norm_sq_buf.zero_async()?;
+        for (i, &is_active) in active.iter().enumerate() {
+            if !is_active {
+                continue;
+            }
+            let g_ptr = params[i].grad_ptr()?;
+            // SAFETY: `g_ptr` holds `numel` FP32 elements; `norm_sq_buf` holds 1 FP32 scalar.
+            unsafe {
+                gpu.launch_global_grad_norm_sq(g_ptr, params[i].numel, self.norm_sq_buf.ptr())?;
+            }
+        }
+
+        // 2. Global gradient clip scaling.
+        if max_grad_norm.is_finite() && max_grad_norm >= 0.0 {
+            for (i, &is_active) in active.iter().enumerate() {
+                if !is_active {
+                    continue;
+                }
+                let g_ptr = params[i].grad_ptr()?;
+                // SAFETY: `g_ptr` holds `numel` FP32 elements; `norm_sq_buf` holds 1 FP32 scalar.
+                unsafe {
+                    gpu.launch_grad_clip_scale(
+                        g_ptr,
+                        params[i].numel,
+                        self.norm_sq_buf.ptr(),
+                        max_grad_norm,
+                        GRAD_CLIP_EPS,
+                    )?;
+                }
+            }
+        }
+
+        // Pre-validate step increments.
+        let mut next_steps = Vec::with_capacity(n);
+        for (i, &is_active) in active.iter().enumerate() {
+            if !is_active {
+                next_steps.push(None);
+                continue;
+            }
+            let next_step = self.steps[i].checked_add(1).ok_or_else(|| {
+                AppError::InvalidInput(format!(
+                    "CudaHybridOptimizer step counter overflow at param {i}"
+                ))
+            })?;
+            let step_i64 = i64::try_from(next_step).map_err(|_| {
+                AppError::InvalidInput(format!(
+                    "CudaHybridOptimizer step {next_step} exceeds i64::MAX at param {i}"
+                ))
+            })?;
+            next_steps.push(Some((next_step, step_i64)));
+        }
+
+        let mu = self.muon_hp.momentum;
+        let nesterov = self.muon_hp.nesterov;
+        let ns_steps = self.muon_hp.ns_steps;
+        let theta_peak = self.muon_hp.theta_peak as f64;
+        let base_lr_f64 = base_lr as f64;
+        let lr_mult_f64 = lr_mult as f64;
+
+        // 3. Apply per-parameter AdamW or ASM-Muon update.
+        for (i, &is_active) in active.iter().enumerate() {
+            if !is_active {
+                continue;
+            }
+            let Some((next_step, step_i64)) = next_steps[i] else {
+                continue;
+            };
+            let p = &params[i];
+            let g_ptr = p.grad_ptr()?;
+            let meta = self.meta[i];
+
+            match self.param_kinds[i] {
+                ParamOptimKind::AdamW => {
+                    let mb = self.adamw_m[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing adamw_m[{i}] buffer"))
+                    })?;
+                    let vb = self.adamw_v[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing adamw_v[{i}] buffer"))
+                    })?;
+                    let lr = base_lr * lr_mult * meta.lr_scale;
+                    // SAFETY: All FP32 buffers hold `p.numel` elements; optional BF16 shadow matches.
+                    unsafe {
+                        gpu.launch_adamw_step_and_cast_bf16(
+                            p.f32_master.ptr(),
+                            p.bf16_ptr_opt(),
+                            g_ptr,
+                            mb.ptr(),
+                            vb.ptr(),
+                            p.numel,
+                            lr,
+                            ADAMW_BETA1,
+                            ADAMW_BETA2,
+                            ADAMW_EPS,
+                            meta.weight_decay,
+                            step_i64,
+                        )?;
+                    }
+                }
+                ParamOptimKind::AsmMuon => {
+                    let shape = &self.shapes[i];
+                    if shape.len() != 2 || shape[0] * shape[1] != p.numel {
+                        return Err(AppError::ShapeMismatch {
+                            name: p.name.clone(),
+                            expected: shape.clone(),
+                            got: vec![p.numel],
+                        });
+                    }
+                    let (rows, cols) = (shape[0], shape[1]);
+                    let m_buf = self.muon_m[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing muon_m[{i}] buffer"))
+                    })?;
+                    let ws = self.muon_ws.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput("missing MuonWorkspace for AsmMuon param".into())
+                    })?;
+
+                    // 3a. Momentum & Nesterov lookahead + ||H||_F^2.
+                    ws.h_norm_sq.zero_async()?;
+                    // SAFETY: Workspace buffers are sized to the largest AsmMuon matrix.
+                    unsafe {
+                        gpu.launch_muon_momentum_and_norm_sq(
+                            g_ptr,
+                            m_buf.ptr(),
+                            ws.h_f32.ptr(),
+                            p.numel,
+                            mu,
+                            nesterov,
+                            ws.h_norm_sq.ptr(),
+                        )?;
+                        gpu.launch_muon_scale_to_bf16(
+                            ws.h_f32.ptr(),
+                            ws.h_norm_sq.ptr(),
+                            p.numel,
+                            ws.x_cur_bf16.ptr(),
+                        )?;
+                    }
+
+                    // 3b. Quintic Newton-Schulz in BF16 with FP32 Tensor-Core accumulation
+                    // (short-side Gram: 3 cached cuBLASLt calls per iteration).
+                    let mut cur_ptr = ws.x_cur_bf16.ptr();
+                    let mut nxt_ptr = ws.x_next_bf16.ptr();
+                    let gram_a_ptr = ws.gram_a_bf16.ptr();
+                    let gram_b_ptr = ws.gram_b_bf16.ptr();
+                    let mat_bytes = p.numel * std::mem::size_of::<u16>();
+
+                    for _ in 0..ns_steps {
+                        if rows <= cols {
+                            let s = rows;
+                            let gram_bytes = s * s * std::mem::size_of::<u16>();
+                            // SAFETY: Non-overlapping workspace buffers sized for `(rows, cols, s)`.
+                            unsafe {
+                                gpu.cublas_lt.matmul_bf16(
+                                    &gpu.stream,
+                                    &mut gpu.workspace,
+                                    cur_ptr,
+                                    cur_ptr,
+                                    gram_a_ptr,
+                                    s,
+                                    s,
+                                    cols,
+                                    false,
+                                    true,
+                                    1.0,
+                                    0.0,
+                                )?;
+                                gpu.stream
+                                    .memcpy_d2d_async(gram_b_ptr, gram_a_ptr, gram_bytes)?;
+                                gpu.cublas_lt.matmul_bf16(
+                                    &gpu.stream,
+                                    &mut gpu.workspace,
+                                    gram_a_ptr,
+                                    gram_a_ptr,
+                                    gram_b_ptr,
+                                    s,
+                                    s,
+                                    s,
+                                    false,
+                                    false,
+                                    NS_C,
+                                    NS_B,
+                                )?;
+                                gpu.stream.memcpy_d2d_async(nxt_ptr, cur_ptr, mat_bytes)?;
+                                gpu.cublas_lt.matmul_bf16(
+                                    &gpu.stream,
+                                    &mut gpu.workspace,
+                                    gram_b_ptr,
+                                    cur_ptr,
+                                    nxt_ptr,
+                                    rows,
+                                    cols,
+                                    s,
+                                    false,
+                                    false,
+                                    1.0,
+                                    NS_A,
+                                )?;
+                            }
+                        } else {
+                            let s = cols;
+                            let gram_bytes = s * s * std::mem::size_of::<u16>();
+                            // SAFETY: Non-overlapping workspace buffers sized for `(rows, cols, s)`.
+                            unsafe {
+                                gpu.cublas_lt.matmul_bf16(
+                                    &gpu.stream,
+                                    &mut gpu.workspace,
+                                    cur_ptr,
+                                    cur_ptr,
+                                    gram_a_ptr,
+                                    s,
+                                    s,
+                                    rows,
+                                    true,
+                                    false,
+                                    1.0,
+                                    0.0,
+                                )?;
+                                gpu.stream
+                                    .memcpy_d2d_async(gram_b_ptr, gram_a_ptr, gram_bytes)?;
+                                gpu.cublas_lt.matmul_bf16(
+                                    &gpu.stream,
+                                    &mut gpu.workspace,
+                                    gram_a_ptr,
+                                    gram_a_ptr,
+                                    gram_b_ptr,
+                                    s,
+                                    s,
+                                    s,
+                                    false,
+                                    false,
+                                    NS_C,
+                                    NS_B,
+                                )?;
+                                gpu.stream.memcpy_d2d_async(nxt_ptr, cur_ptr, mat_bytes)?;
+                                gpu.cublas_lt.matmul_bf16(
+                                    &gpu.stream,
+                                    &mut gpu.workspace,
+                                    cur_ptr,
+                                    gram_b_ptr,
+                                    nxt_ptr,
+                                    rows,
+                                    cols,
+                                    s,
+                                    false,
+                                    false,
+                                    1.0,
+                                    NS_A,
+                                )?;
+                            }
+                        }
+                        std::mem::swap(&mut cur_ptr, &mut nxt_ptr);
+                    }
+
+                    // 3c. Compute ||Y||_F^2 and ||W_t||_F^2 on device (reusing global_grad_norm_sq).
+                    ws.y_norm_sq.zero_async()?;
+                    ws.w_norm_sq.zero_async()?;
+                    let lr_scale_clamped = (meta.lr_scale as f64).clamp(0.0, 10.0);
+                    let theta = (theta_peak * lr_mult_f64 * lr_scale_clamped) as f32;
+                    let decay_lr_wd = (base_lr_f64
+                        * lr_mult_f64
+                        * (meta.lr_scale as f64)
+                        * (meta.weight_decay as f64)) as f32;
+                    // SAFETY: `cur_ptr` holds `p.numel` BF16 elems; `f32_master` holds `p.numel` FP32.
+                    unsafe {
+                        gpu.launch_bf16_norm_sq(cur_ptr, p.numel, ws.y_norm_sq.ptr())?;
+                        gpu.launch_global_grad_norm_sq(
+                            p.f32_master.ptr(),
+                            p.numel,
+                            ws.w_norm_sq.ptr(),
+                        )?;
+                        gpu.launch_asm_muon_update_and_cast_bf16(
+                            p.f32_master.ptr(),
+                            p.bf16_ptr_opt(),
+                            cur_ptr,
+                            p.numel,
+                            ws.w_norm_sq.ptr(),
+                            ws.y_norm_sq.ptr(),
+                            theta,
+                            decay_lr_wd,
+                        )?;
+                    }
+                }
+            }
+
+            self.steps[i] = next_step;
+            if next_step > self.step {
+                self.step = next_step;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn step_all(
+        &mut self,
+        gpu: &mut CudaBackend,
         params: &mut [&mut CudaParam],
         lr_mult: f32,
         base_lr: f32,
@@ -1805,6 +2357,38 @@ pub struct CudaPredictCache {
     inner: CudaPredictorCache,
 }
 
+impl CudaPredictCache {
+    pub fn l2_norm(&self) -> &DeviceBuf<f32> {
+        &self.inner.l2_norm
+    }
+}
+
+impl CudaRolloutCache {
+    pub fn prefix_l2_norm(&self) -> &DeviceBuf<f32> {
+        &self.prefix_predictor.l2_norm
+    }
+
+    /// Packs per-step pre-L2 predictor norms into contiguous FP32 `[batch_size, max_steps]` on GPU.
+    /// Zero D2H syncs.
+    pub fn pack_rollout_l2_norm_f32(&self, gpu: &CudaBackend) -> Result<DeviceBuf<f32>> {
+        let total = self.batch_size * self.max_steps;
+        let out = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), total)?;
+        for (s, sc) in self.steps.iter().enumerate() {
+            // SAFETY: `sc.predictor.l2_norm` holds `batch_size` FP32 elements; `out` holds `total`.
+            unsafe {
+                gpu.launch_scatter_rollout_scalar_f32(
+                    sc.predictor.l2_norm.ptr(),
+                    self.batch_size,
+                    self.max_steps,
+                    s,
+                    out.ptr(),
+                )?;
+            }
+        }
+        Ok(out)
+    }
+}
+
 pub struct CudaReasoner {
     pub cfg: ModelConfig,
     pub tok_emb: CudaParam,
@@ -2100,7 +2684,8 @@ impl CudaReasoner {
         ))
     }
 
-    fn predictor_bwd(
+    #[allow(clippy::too_many_arguments)]
+    fn predictor_bwd_with_radial(
         &mut self,
         gpu: &mut CudaBackend,
         d_out: &DeviceBuf<u16>,
@@ -2108,6 +2693,7 @@ impl CudaReasoner {
         rows: usize,
         accum_base_grad: bool,
         mut lora: Option<&mut CudaLoRAAdapter>,
+        d_l2_norm: Option<(u64, usize, usize)>,
     ) -> Result<DeviceBuf<u16>> {
         let d_model = self.cfg.d_model;
         let hidden = d_model * 2;
@@ -2127,6 +2713,18 @@ impl CudaReasoner {
                 eps,
                 d_sum.ptr(),
             )?;
+            if let Some((d_rho_ptr, d_rho_stride, d_rho_offset)) = d_l2_norm {
+                gpu.launch_add_radial_grad_bf16(
+                    d_sum.ptr(),
+                    cache.sum_zh.ptr(),
+                    cache.l2_norm.ptr(),
+                    d_rho_ptr,
+                    rows,
+                    d_model,
+                    d_rho_stride,
+                    d_rho_offset,
+                )?;
+            }
         }
 
         let d_a1 = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), hn)?;
@@ -2603,12 +3201,30 @@ impl CudaReasoner {
         d_out_f32: &DeviceBuf<f32>,
         cache: &CudaPredictCache,
     ) -> Result<DeviceBuf<f32>> {
+        self.predict_next_latent_bwd_with_radial(gpu, d_out_f32, cache, None)
+    }
+
+    pub fn predict_next_latent_bwd_with_radial(
+        &mut self,
+        gpu: &mut CudaBackend,
+        d_out_f32: &DeviceBuf<f32>,
+        cache: &CudaPredictCache,
+        d_l2_norm: Option<&DeviceBuf<f32>>,
+    ) -> Result<DeviceBuf<f32>> {
         let n = cache.rows * self.cfg.d_model;
         let d_out_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
         // SAFETY: Convert FP32 grad to BF16.
         unsafe { gpu.launch_f32_to_bf16(d_out_f32.ptr(), n, d_out_bf16.ptr())? };
-        let d_z_bf16 =
-            self.predictor_bwd(gpu, &d_out_bf16, &cache.inner, cache.rows, true, None)?;
+        let radial = d_l2_norm.map(|b| (b.ptr(), 1usize, 0usize));
+        let d_z_bf16 = self.predictor_bwd_with_radial(
+            gpu,
+            &d_out_bf16,
+            &cache.inner,
+            cache.rows,
+            true,
+            None,
+            radial,
+        )?;
         let d_z_f32 = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), n)?;
         // SAFETY: Convert BF16 grad back to FP32 for combination with encoder reg grads.
         unsafe { gpu.launch_bf16_to_f32(d_z_bf16.ptr(), n, d_z_f32.ptr())? };
@@ -3254,7 +3870,38 @@ impl CudaReasoner {
         d_z_enc_rollout_f32: Option<&DeviceBuf<f32>>,
         d_p_rollout_f32: Option<&DeviceBuf<f32>>,
         d_z_mid_rollout_f32: Option<&DeviceBuf<f32>>,
+        lora: Option<&mut CudaLoRAAdapter>,
+    ) -> Result<()> {
+        self.prefill_and_rollout_bwd_with_radial(
+            gpu,
+            cache,
+            d_z_enc_prefix_f32,
+            d_p_prefix_f32,
+            d_z_enc_rollout_f32,
+            d_p_rollout_f32,
+            d_z_mid_rollout_f32,
+            lora,
+            None,
+            None,
+        )
+    }
+
+    /// Backpropagates through uncheckpointed rollout BPTT and prefill with optional pre-L2
+    /// predictor radial gradients (`d_prefix_l2_norm [B*t_max]`, `d_rollout_l2_norm [B*max_steps]`).
+    /// Zero D2H syncs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_and_rollout_bwd_with_radial(
+        &mut self,
+        gpu: &mut CudaBackend,
+        cache: &CudaRolloutCache,
+        d_z_enc_prefix_f32: Option<&DeviceBuf<f32>>,
+        d_p_prefix_f32: Option<&DeviceBuf<f32>>,
+        d_z_enc_rollout_f32: Option<&DeviceBuf<f32>>,
+        d_p_rollout_f32: Option<&DeviceBuf<f32>>,
+        d_z_mid_rollout_f32: Option<&DeviceBuf<f32>>,
         mut lora: Option<&mut CudaLoRAAdapter>,
+        d_prefix_l2_norm: Option<&DeviceBuf<f32>>,
+        d_rollout_l2_norm: Option<&DeviceBuf<f32>>,
     ) -> Result<()> {
         let d_model = self.cfg.d_model;
         let h = self.cfg.n_heads;
@@ -3313,13 +3960,15 @@ impl CudaReasoner {
                 }
             }
 
-            let d_z_enc_step = self.predictor_bwd(
+            let step_radial = d_rollout_l2_norm.map(|buf| (buf.ptr(), max_steps, s));
+            let d_z_enc_step = self.predictor_bwd_with_radial(
                 gpu,
                 &d_p_step,
                 &sc.predictor,
                 b,
                 accum_base,
                 lora.as_deref_mut(),
+                step_radial,
             )?;
             // SAFETY: Add external `d_z_enc_rollout[:, s, :]` and mask inactive rows.
             unsafe {
@@ -3681,13 +4330,15 @@ impl CudaReasoner {
             }
         }
 
-        let d_z_enc_prefix = self.predictor_bwd(
+        let pref_radial = d_prefix_l2_norm.map(|buf| (buf.ptr(), 1usize, 0usize));
+        let d_z_enc_prefix = self.predictor_bwd_with_radial(
             gpu,
             &d_p_prefix,
             &cache.prefix_predictor,
             prefix_rows,
             accum_base,
             lora.as_deref_mut(),
+            pref_radial,
         )?;
         // SAFETY: Add optional external `d_z_enc_prefix_f32` and mask padded tail rows.
         unsafe {

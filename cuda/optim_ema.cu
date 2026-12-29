@@ -21,6 +21,12 @@
 // - context_dropout_bf16_kernel
 // - pack_multilayer_bf16_kernel
 // - unpack_multilayer_grad_kernel
+// - add_radial_grad_bf16_kernel
+// - scatter_rollout_scalar_f32_kernel
+// - muon_momentum_and_norm_sq_kernel
+// - muon_scale_to_bf16_kernel
+// - bf16_norm_sq_kernel
+// - asm_muon_update_and_cast_bf16_kernel
 
 #include "common.cuh"
 
@@ -992,6 +998,208 @@ extern "C" __global__ void build_shifted_targets_f32_kernel(
             tgt_out[idx] = jepa_bf16_to_f32(z_target[src_off]);
         } else {
             tgt_out[idx] = 0.0f;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PolarReg pre-L2 radial gradient glue kernels
+// ---------------------------------------------------------------------------
+
+// Adds pre-L2 radial gradient into BF16 d_sum:
+//   d_sum[r, j] = bf16(f32(d_sum[r, j]) + (r_norm > 0 ? (d_l2[r * d_l2_stride + d_l2_offset] / r_norm) * f32(sum_zh[r, j]) : 0))
+extern "C" __global__ void add_radial_grad_bf16_kernel(
+    __nv_bfloat16* __restrict__ d_sum,
+    const __nv_bfloat16* __restrict__ sum_zh,
+    const float* __restrict__ l2_norm,
+    const float* __restrict__ d_l2_norm,
+    int rows,
+    int dim,
+    int d_l2_stride,
+    int d_l2_offset
+) {
+    if (rows <= 0 || dim <= 0) {
+        return;
+    }
+    const size_t u_dim = static_cast<size_t>(dim);
+    const size_t total = static_cast<size_t>(rows) * u_dim;
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                 static_cast<size_t>(threadIdx.x);
+
+    for (; idx < total; idx += stride) {
+        const int r = static_cast<int>(idx / u_dim);
+        const float dr = d_l2_norm[static_cast<size_t>(r) * static_cast<size_t>(d_l2_stride) +
+                                   static_cast<size_t>(d_l2_offset)];
+        const float r_norm = l2_norm[r];
+        if (dr != 0.0f && r_norm > 0.0f) {
+            const float scale = dr / r_norm;
+            const float updated = jepa_bf16_to_f32(d_sum[idx]) +
+                                  jepa_bf16_to_f32(sum_zh[idx]) * scale;
+            d_sum[idx] = jepa_f32_to_bf16(updated);
+        }
+    }
+}
+
+// Writes dst[bi * max_steps + step_idx] = src[bi] (FP32 scalar pack for rollout l2_norm).
+extern "C" __global__ void scatter_rollout_scalar_f32_kernel(
+    const float* __restrict__ src,
+    int b,
+    int max_steps,
+    int step_idx,
+    float* __restrict__ dst
+) {
+    if (b <= 0 || max_steps <= 0 || step_idx < 0 || step_idx >= max_steps) {
+        return;
+    }
+    const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+    for (int bi = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+         bi < b;
+         bi += stride) {
+        dst[static_cast<size_t>(bi) * static_cast<size_t>(max_steps) +
+            static_cast<size_t>(step_idx)] = src[bi];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid ASM-Muon optimizer kernels (zero D2H sync)
+// ---------------------------------------------------------------------------
+
+// Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(double) (256 bytes).
+// Updates momentum m_f32 in-place, writes optional Nesterov lookahead into h_f32,
+// and accumulates ||h_f32||_F^2 into h_norm_sq_out via atomicAdd (+=).
+// Caller must zero h_norm_sq_out before launching.
+extern "C" __global__ void muon_momentum_and_norm_sq_kernel(
+    const float* __restrict__ grad_f32,
+    float* __restrict__ m_f32,
+    float* __restrict__ h_f32,
+    uint64_t n,
+    float momentum,
+    int nesterov,
+    float* __restrict__ h_norm_sq_out
+) {
+    if (n == 0u) {
+        return;
+    }
+    extern __shared__ double s_red[];
+    const float one_minus_mu = 1.0f - momentum;
+    const bool use_nesterov = (nesterov != 0);
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                         static_cast<uint64_t>(threadIdx.x);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    double local_sq = 0.0;
+    for (uint64_t i = tid; i < n; i += stride) {
+        const float g = grad_f32[i];
+        const float mj = momentum * m_f32[i] + one_minus_mu * g;
+        m_f32[i] = mj;
+        const float hj = use_nesterov ? (momentum * mj + one_minus_mu * g) : mj;
+        h_f32[i] = hj;
+        const double hd = static_cast<double>(hj);
+        local_sq += hd * hd;
+    }
+    const double block_sq = block_sum_f64(local_sq, s_red);
+    if (threadIdx.x == 0) {
+        atomicAdd(h_norm_sq_out, static_cast<float>(block_sq));
+    }
+}
+
+// Normalizes FP32 h_f32 by (sqrt(*h_norm_sq_ptr) + 1e-7) and writes BF16 x0_bf16.
+// Writes zeros if *h_norm_sq_ptr == 0 or non-finite.
+extern "C" __global__ void muon_scale_to_bf16_kernel(
+    const float* __restrict__ h_f32,
+    const float* __restrict__ h_norm_sq_ptr,
+    uint64_t n,
+    __nv_bfloat16* __restrict__ x0_bf16
+) {
+    if (n == 0u) {
+        return;
+    }
+    const double raw_sq = static_cast<double>(*h_norm_sq_ptr);
+    const bool valid = (raw_sq > 0.0) && isfinite(raw_sq);
+    const double inv_norm = valid ? (1.0 / (sqrt(raw_sq) + 1e-7)) : 0.0;
+    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                         static_cast<uint64_t>(threadIdx.x);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t i = tid; i < n; i += stride) {
+        if (valid) {
+            x0_bf16[i] = jepa_f32_to_bf16(static_cast<float>(static_cast<double>(h_f32[i]) * inv_norm));
+        } else {
+            x0_bf16[i] = zero_bf16;
+        }
+    }
+}
+
+// Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(double) (256 bytes).
+// Accumulates ||x_bf16||_F^2 into norm_sq_out via atomicAdd (+=).
+// Caller must zero norm_sq_out before launching.
+extern "C" __global__ void bf16_norm_sq_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    uint64_t n,
+    float* __restrict__ norm_sq_out
+) {
+    if (n == 0u) {
+        return;
+    }
+    extern __shared__ double s_red[];
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                         static_cast<uint64_t>(threadIdx.x);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    double local_sq = 0.0;
+    for (uint64_t i = tid; i < n; i += stride) {
+        const double v = static_cast<double>(jepa_bf16_to_f32(x_bf16[i]));
+        local_sq += v * v;
+    }
+    const double block_sq = block_sum_f64(local_sq, s_red);
+    if (threadIdx.x == 0) {
+        atomicAdd(norm_sq_out, static_cast<float>(block_sq));
+    }
+}
+
+// Explicit angle-scheduled ASM-Muon FP32 master update + decoupled weight decay + BF16 shadow sync.
+// `decay_lr_wd = lr_eff * weight_decay` so `decay_factor = 1.0 - double(decay_lr_wd)` avoids cancellation.
+// `w_norm_sq_ptr` is populated by reusing `global_grad_norm_sq_kernel` on `param_f32`.
+extern "C" __global__ void asm_muon_update_and_cast_bf16_kernel(
+    float* __restrict__ param_f32,
+    __nv_bfloat16* __restrict__ param_bf16,
+    const __nv_bfloat16* __restrict__ y_bf16,
+    uint64_t n,
+    const float* __restrict__ w_norm_sq_ptr,
+    const float* __restrict__ y_norm_sq_ptr,
+    float theta,
+    float decay_lr_wd,
+    int write_bf16
+) {
+    if (n == 0u) {
+        return;
+    }
+    const double w_sq = static_cast<double>(*w_norm_sq_ptr);
+    const double y_sq = static_cast<double>(*y_norm_sq_ptr);
+    const double w_norm_floor = 1e-4 * sqrt(static_cast<double>(n));
+    const double w_norm = (w_sq > 0.0 && isfinite(w_sq)) ? sqrt(w_sq) : 0.0;
+    const double w_norm_eff = fmax(w_norm, w_norm_floor);
+    const double y_norm = (y_sq > 0.0 && isfinite(y_sq)) ? sqrt(y_sq) : 0.0;
+    const bool apply_step = (y_norm > 1e-12) && isfinite(y_norm);
+    const double step_scale = apply_step ? (static_cast<double>(theta) * (w_norm_eff / y_norm)) : 0.0;
+    const double decay_factor = 1.0 - static_cast<double>(decay_lr_wd);
+    const bool do_bf16 = (write_bf16 != 0) && (param_bf16 != nullptr);
+
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                         static_cast<uint64_t>(threadIdx.x);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    for (uint64_t i = tid; i < n; i += stride) {
+        const double p_old = static_cast<double>(param_f32[i]);
+        const float p_new = apply_step
+            ? static_cast<float>(p_old * decay_factor - step_scale * static_cast<double>(jepa_bf16_to_f32(y_bf16[i])))
+            : static_cast<float>(p_old * decay_factor);
+        param_f32[i] = p_new;
+        if (do_bf16) {
+            param_bf16[i] = jepa_f32_to_bf16(p_new);
         }
     }
 }

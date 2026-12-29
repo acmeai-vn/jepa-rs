@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode, MetricSlot};
 use crate::backend::{DeviceSpec, estimate_dual_checkpointing};
-use crate::config::ExperimentConfig;
+use crate::config::{ExperimentConfig, RegMode};
 use crate::error::{AppError, Result};
 use crate::io::checkpoint::{
     append_metrics_jsonl, copy_file_atomic, load_checkpoint, load_model_safetensors,
@@ -22,17 +22,24 @@ use crate::io::memmap::{MemmapShardDataset, discover_train_shards, discover_val_
 use crate::io::qa_pack::{QaAlignRecord, QaDualRecord, QaSstRecord};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
+use crate::losses::polarreg::{
+    POLAR_MAX_SAMPLES, chi_norm_quantiles, even_indices_capped, sphere_dot_quantiles,
+};
 use crate::model::cuda_model::{
-    CudaAdamW, CudaDualTalker, CudaLoRAAdapter, CudaMonoTalker, CudaParam, CudaReasoner,
+    CudaDualTalker, CudaHybridOptimizer, CudaLoRAAdapter, CudaMonoTalker, CudaParam, CudaReasoner,
     CudaReasonerPhase1, ema_update_backbone_cuda,
 };
 use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker, ReasonerPhase1};
 use crate::optim::adamw::ParamGroupMeta;
+use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
 use crate::optim::schedule::{
     cosine_ema_momentum, cosine_lr_multiplier, warm_resume_lr_multiplier,
 };
 use crate::rng::ChaCha20Rng;
-use crate::train::collapse::{CollapseMetrics, compute_collapse_metrics};
+use crate::train::collapse::{
+    CollapseMetrics, RolloutDriftMetrics, compute_collapse_metrics,
+    compute_rollout_drift_from_tensors,
+};
 use crate::train::dual::{
     CROSS_LR_SCALE, DualArgs, LORA_DROPOUT, MAX_VAL_SAMPLES, MIN_LR_RATIO as DUAL_MIN_LR_RATIO,
     STAGE3B_LR_MULT, load_filtered_qa_dual, pad_qa_dual_batch, resolve_dual_steps,
@@ -45,10 +52,9 @@ use crate::train::phase2::{
     sample_sigreg_dirs,
 };
 use crate::train::{
-    CheckpointTimer, ShardCursor, adamw_state_to_safetensors, build_param_group_meta,
-    build_param_group_meta_with_base, insert_f64, insert_str, insert_usize, is_latent_bridge_param,
-    load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize,
-    resolve_stage3a_freeze_steps, should_log_step, validate_ema_key_sets,
+    CheckpointTimer, ShardCursor, build_param_group_meta, build_param_group_meta_with_base,
+    insert_f64, insert_str, insert_usize, is_latent_bridge_param, parse_state_f64,
+    parse_state_usize, resolve_stage3a_freeze_steps, should_log_step, validate_ema_key_sets,
 };
 
 const COSINE_EPS: f32 = 1e-8;
@@ -87,6 +93,21 @@ fn bf16_to_new_f32(gpu: &CudaBackend, src: &DeviceBuf<u16>) -> Result<DeviceBuf<
     // SAFETY: Both buffers hold `src.len()` elements in `gpu.ctx`.
     unsafe { gpu.launch_bf16_to_f32(src.ptr(), src.len(), dst.ptr())? };
     Ok(dst)
+}
+
+fn polarreg_subsample_from_mask(valid_mask: Option<&[u8]>, n_samples: usize) -> Vec<i32> {
+    let valid_indices: Vec<usize> = match valid_mask {
+        Some(mask) => mask
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| if v != 0 { Some(i) } else { None })
+            .collect(),
+        None => (0..n_samples).collect(),
+    };
+    even_indices_capped(valid_indices.len(), POLAR_MAX_SAMPLES)
+        .into_iter()
+        .map(|vr| valid_indices[vr] as i32)
+        .collect()
 }
 
 /// GPU-resident parallel SST + optional VICReg/SIGReg step (zero D2H sync).
@@ -219,63 +240,172 @@ pub(crate) fn phase2_parallel_sst_cuda(
         }
     }
 
-    if cfg.train.use_sigreg && cfg.train.lambda_sigreg > 0.0 {
+    let mut d_pred_l2_norm: Option<DeviceBuf<f32>> = None;
+    if let Some(reg_mode) = cfg.train.active_reg_mode() {
         let lam = cfg.train.lambda_sigreg as f32;
         let ns = cfg.train.sigreg_num_slices;
-        let sampled_e;
-        let sampled_p;
-        let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
-            Some((de, dp, nk, tm)) => (de, dp, nk, tm),
-            None => {
-                sampled_e = sample_sigreg_dirs(d_model, ns, rng);
-                sampled_p = sample_sigreg_dirs(d_model, ns, rng);
-                (
-                    sampled_e.as_slice(),
-                    sampled_p.as_slice(),
-                    SIGREG_NUM_KNOTS,
-                    SIGREG_T_MAX,
-                )
-            }
-        };
-        let dirs_e_dev = upload_f32(gpu, dirs_e)?;
-        let dirs_p_dev = upload_f32(gpu, dirs_p)?;
         let s = 0.5 * lam * loss_scale;
-        // SAFETY: `d_enc_total` and `d_pred_total` accumulate (`+=`) in FP32.
-        unsafe {
-            gpu.launch_sigreg_epps_pulley_fwd_bwd(
-                z_enc_f32.ptr(),
-                Some(mask_dev.ptr()),
-                dirs_e_dev.ptr(),
-                rows,
-                d_model,
-                ns,
-                num_knots,
-                t_max_s,
-                s,
-                d_enc_total.ptr(),
-                None,
-                with_metrics.then_some(&gpu.metrics),
-                Some(MetricSlot::RegLoss),
-            )?;
-            gpu.launch_sigreg_epps_pulley_fwd_bwd(
-                pred_f32.ptr(),
-                Some(mask_dev.ptr()),
-                dirs_p_dev.ptr(),
-                rows,
-                d_model,
-                ns,
-                num_knots,
-                t_max_s,
-                s,
-                d_pred_total.ptr(),
-                None,
-                with_metrics.then_some(&gpu.metrics),
-                Some(MetricSlot::RegLoss),
-            )?;
+        match reg_mode {
+            RegMode::Sigreg => {
+                let sampled_e;
+                let sampled_p;
+                let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
+                    Some((de, dp, nk, tm)) => (de, dp, nk, tm),
+                    None => {
+                        sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                        (
+                            sampled_e.as_slice(),
+                            sampled_p.as_slice(),
+                            SIGREG_NUM_KNOTS,
+                            SIGREG_T_MAX,
+                        )
+                    }
+                };
+                let dirs_e_dev = upload_f32(gpu, dirs_e)?;
+                let dirs_p_dev = upload_f32(gpu, dirs_p)?;
+                // SAFETY: `d_enc_total` and `d_pred_total` accumulate (`+=`) in FP32.
+                unsafe {
+                    gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                        z_enc_f32.ptr(),
+                        Some(mask_dev.ptr()),
+                        dirs_e_dev.ptr(),
+                        rows,
+                        d_model,
+                        ns,
+                        num_knots,
+                        t_max_s,
+                        s,
+                        d_enc_total.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                    gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                        pred_f32.ptr(),
+                        Some(mask_dev.ptr()),
+                        dirs_p_dev.ptr(),
+                        rows,
+                        d_model,
+                        ns,
+                        num_knots,
+                        t_max_s,
+                        s,
+                        d_pred_total.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                }
+            }
+            RegMode::WeakSigreg => {
+                let sampled_e;
+                let sampled_p;
+                let (dirs_e, dirs_p) = match fixed_dirs {
+                    Some((de, dp, _, _)) => (de, dp),
+                    None => {
+                        sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                        (sampled_e.as_slice(), sampled_p.as_slice())
+                    }
+                };
+                let dirs_e_dev = upload_f32(gpu, dirs_e)?;
+                let dirs_p_dev = upload_f32(gpu, dirs_p)?;
+                // SAFETY: `d_enc_total` and `d_pred_total` accumulate (`+=`) in FP32.
+                unsafe {
+                    gpu.launch_weak_sigreg_fwd_bwd(
+                        z_enc_f32.ptr(),
+                        Some(mask_dev.ptr()),
+                        dirs_e_dev.ptr(),
+                        rows,
+                        d_model,
+                        ns,
+                        s,
+                        d_enc_total.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                    gpu.launch_weak_sigreg_fwd_bwd(
+                        pred_f32.ptr(),
+                        Some(mask_dev.ptr()),
+                        dirs_p_dev.ptr(),
+                        rows,
+                        d_model,
+                        ns,
+                        s,
+                        d_pred_total.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                }
+            }
+            RegMode::PolarReg => {
+                let sub_orig = polarreg_subsample_from_mask(Some(&valid_mask_u8), rows);
+                let m = sub_orig.len();
+                if m >= 2 {
+                    let sub_dev = upload_i32(gpu, &sub_orig)?;
+                    let q_rad = chi_norm_quantiles(m, d_model);
+                    let q_rad_dev = upload_f32(gpu, &q_rad)?;
+                    let d_rad = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), rows)?;
+                    if d_model >= 2 {
+                        let q_dir = sphere_dot_quantiles(m * (m - 1) / 2, d_model);
+                        let q_dir_dev = upload_f32(gpu, &q_dir)?;
+                        // SAFETY: Buffers match `[rows, d_model]`, `sub_orig [m]`, `q_dir [k_pairs]`.
+                        unsafe {
+                            gpu.launch_polarreg_dir_fwd_bwd(
+                                z_enc_f32.ptr(),
+                                sub_dev.ptr(),
+                                q_dir_dev.ptr(),
+                                m,
+                                d_model,
+                                s,
+                                d_enc_total.ptr(),
+                                None,
+                                with_metrics.then_some(&gpu.metrics),
+                                Some(MetricSlot::RegLoss),
+                            )?;
+                            gpu.launch_polarreg_dir_fwd_bwd(
+                                pred_f32.ptr(),
+                                sub_dev.ptr(),
+                                q_dir_dev.ptr(),
+                                m,
+                                d_model,
+                                s,
+                                d_pred_total.ptr(),
+                                None,
+                                with_metrics.then_some(&gpu.metrics),
+                                Some(MetricSlot::RegLoss),
+                            )?;
+                        }
+                    }
+                    // SAFETY: `pred_cache.l2_norm()` and `d_rad` hold `rows` FP32 elements.
+                    unsafe {
+                        gpu.launch_polarreg_radial_fwd_bwd(
+                            pred_cache.l2_norm().ptr(),
+                            sub_dev.ptr(),
+                            q_rad_dev.ptr(),
+                            m,
+                            s,
+                            d_rad.ptr(),
+                            None,
+                            with_metrics.then_some(&gpu.metrics),
+                            Some(MetricSlot::RegLoss),
+                        )?;
+                    }
+                    d_pred_l2_norm = Some(d_rad);
+                }
+            }
         }
     }
 
-    let d_enc_from_pred = online.predict_next_latent_bwd(gpu, &d_pred_total, &pred_cache)?;
+    let d_enc_from_pred = online.predict_next_latent_bwd_with_radial(
+        gpu,
+        &d_pred_total,
+        &pred_cache,
+        d_pred_l2_norm.as_ref(),
+    )?;
     // SAFETY: Add predictor input gradient into encoder gradient in FP32.
     unsafe {
         gpu.launch_add_scaled_f32(d_enc_total.ptr(), d_enc_from_pred.ptr(), 1.0, n)?;
@@ -405,7 +535,10 @@ pub(crate) fn phase2_rollout_sst_cuda(
     let d_p_roll = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?;
 
     let k_cos = cfg.train.cosine_k as f32;
+    let w_end = cfg.train.endpoint_loss_weight as f32;
     // SAFETY: Prefix and rollout cosine SST losses scaled by `p_w * loss_scale` / `r_w * loss_scale`.
+    // Note: `cosine_sst_fwd_bwd_kernel` OVERWRITES `d_pred`, so endpoint anchor uses a separate
+    // `d_p_end` buffer accumulated into `d_p_roll` via `launch_add_scaled_f32`.
     unsafe {
         gpu.launch_cosine_sst_fwd_bwd(
             p_prefix_f32.ptr(),
@@ -422,26 +555,68 @@ pub(crate) fn phase2_rollout_sst_cuda(
             Some(MetricSlot::PrefixLoss),
         )?;
         if roll_rows > 0 {
-            gpu.launch_cosine_sst_fwd_bwd(
-                p_rollout_f32.ptr(),
-                tgt_rollout_f32.ptr(),
-                Some(roll_mask_dev.ptr()),
-                roll_rows,
-                d_model,
-                k_cos * r_w * loss_scale,
-                COSINE_EPS,
-                d_p_roll.ptr(),
-                None,
-                None,
-                with_metrics.then_some(&gpu.metrics),
-                Some(MetricSlot::RolloutLoss),
-            )?;
+            if w_end > 0.0 {
+                let mut endpoint_mask_u8 = vec![0u8; roll_rows];
+                for (bi, &rk) in rollout_ks.iter().enumerate() {
+                    if rk >= 1 {
+                        endpoint_mask_u8[bi * max_steps + (rk - 1)] = 1;
+                    }
+                }
+                let ep_mask_dev = upload_u8(gpu, &endpoint_mask_u8)?;
+                let d_p_end = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?;
+                gpu.launch_cosine_sst_fwd_bwd(
+                    p_rollout_f32.ptr(),
+                    tgt_rollout_f32.ptr(),
+                    Some(roll_mask_dev.ptr()),
+                    roll_rows,
+                    d_model,
+                    k_cos * r_w * (1.0 - w_end) * loss_scale,
+                    COSINE_EPS,
+                    d_p_roll.ptr(),
+                    None,
+                    None,
+                    with_metrics.then_some(&gpu.metrics),
+                    Some(MetricSlot::RolloutLoss),
+                )?;
+                gpu.launch_cosine_sst_fwd_bwd(
+                    p_rollout_f32.ptr(),
+                    tgt_rollout_f32.ptr(),
+                    Some(ep_mask_dev.ptr()),
+                    roll_rows,
+                    d_model,
+                    k_cos * r_w * w_end * loss_scale,
+                    COSINE_EPS,
+                    d_p_end.ptr(),
+                    None,
+                    None,
+                    with_metrics.then_some(&gpu.metrics),
+                    Some(MetricSlot::RolloutLoss),
+                )?;
+                gpu.launch_add_scaled_f32(d_p_roll.ptr(), d_p_end.ptr(), 1.0, roll_n)?;
+            } else {
+                gpu.launch_cosine_sst_fwd_bwd(
+                    p_rollout_f32.ptr(),
+                    tgt_rollout_f32.ptr(),
+                    Some(roll_mask_dev.ptr()),
+                    roll_rows,
+                    d_model,
+                    k_cos * r_w * loss_scale,
+                    COSINE_EPS,
+                    d_p_roll.ptr(),
+                    None,
+                    None,
+                    with_metrics.then_some(&gpu.metrics),
+                    Some(MetricSlot::RolloutLoss),
+                )?;
+            }
         }
     }
 
-    // Pool prefix + rollout tokens on GPU for SIGReg / VICReg / Uniformity.
-    let need_reg =
-        cfg.train.use_vicreg_reg || (cfg.train.use_sigreg && cfg.train.lambda_sigreg > 0.0);
+    // Pool prefix + rollout tokens on GPU for SIGReg / Weak-SIGReg / PolarReg / VICReg / Uniformity.
+    let active_reg = cfg.train.active_reg_mode();
+    let need_reg = cfg.train.use_vicreg_reg || active_reg.is_some();
+    let mut d_prefix_l2_norm: Option<DeviceBuf<f32>> = None;
+    let mut d_rollout_l2_norm: Option<DeviceBuf<f32>> = None;
     if need_reg {
         let comb_rows = pref_rows + roll_rows;
         let comb_n = comb_rows * d_model;
@@ -510,59 +685,206 @@ pub(crate) fn phase2_rollout_sst_cuda(
             }
         }
 
-        if cfg.train.use_sigreg && cfg.train.lambda_sigreg > 0.0 {
+        if let Some(reg_mode) = active_reg {
             let lam = cfg.train.lambda_sigreg as f32;
             let ns = cfg.train.sigreg_num_slices;
-            let sampled_e;
-            let sampled_p;
-            let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
-                Some((de, dp, nk, tm)) => (de, dp, nk, tm),
-                None => {
-                    sampled_e = sample_sigreg_dirs(d_model, ns, rng);
-                    sampled_p = sample_sigreg_dirs(d_model, ns, rng);
-                    (
-                        sampled_e.as_slice(),
-                        sampled_p.as_slice(),
-                        SIGREG_NUM_KNOTS,
-                        SIGREG_T_MAX,
-                    )
-                }
-            };
-            let dirs_e_dev = upload_f32(gpu, dirs_e)?;
-            let dirs_p_dev = upload_f32(gpu, dirs_p)?;
             let s = 0.5 * lam * loss_scale;
-            // SAFETY: Accumulates (`+=`) pooled SIGReg grads into `d_enc_comb`/`d_pred_comb`.
-            unsafe {
-                gpu.launch_sigreg_epps_pulley_fwd_bwd(
-                    enc_comb.ptr(),
-                    Some(comb_mask_dev.ptr()),
-                    dirs_e_dev.ptr(),
-                    comb_rows,
-                    d_model,
-                    ns,
-                    num_knots,
-                    t_max_s,
-                    s,
-                    d_enc_comb.ptr(),
-                    None,
-                    with_metrics.then_some(&gpu.metrics),
-                    Some(MetricSlot::RegLoss),
-                )?;
-                gpu.launch_sigreg_epps_pulley_fwd_bwd(
-                    pred_comb.ptr(),
-                    Some(comb_mask_dev.ptr()),
-                    dirs_p_dev.ptr(),
-                    comb_rows,
-                    d_model,
-                    ns,
-                    num_knots,
-                    t_max_s,
-                    s,
-                    d_pred_comb.ptr(),
-                    None,
-                    with_metrics.then_some(&gpu.metrics),
-                    Some(MetricSlot::RegLoss),
-                )?;
+            match reg_mode {
+                RegMode::Sigreg => {
+                    let sampled_e;
+                    let sampled_p;
+                    let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
+                        Some((de, dp, nk, tm)) => (de, dp, nk, tm),
+                        None => {
+                            sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                            sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                            (
+                                sampled_e.as_slice(),
+                                sampled_p.as_slice(),
+                                SIGREG_NUM_KNOTS,
+                                SIGREG_T_MAX,
+                            )
+                        }
+                    };
+                    let dirs_e_dev = upload_f32(gpu, dirs_e)?;
+                    let dirs_p_dev = upload_f32(gpu, dirs_p)?;
+                    // SAFETY: Accumulates (`+=`) pooled SIGReg grads into `d_enc_comb`/`d_pred_comb`.
+                    unsafe {
+                        gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                            enc_comb.ptr(),
+                            Some(comb_mask_dev.ptr()),
+                            dirs_e_dev.ptr(),
+                            comb_rows,
+                            d_model,
+                            ns,
+                            num_knots,
+                            t_max_s,
+                            s,
+                            d_enc_comb.ptr(),
+                            None,
+                            with_metrics.then_some(&gpu.metrics),
+                            Some(MetricSlot::RegLoss),
+                        )?;
+                        gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                            pred_comb.ptr(),
+                            Some(comb_mask_dev.ptr()),
+                            dirs_p_dev.ptr(),
+                            comb_rows,
+                            d_model,
+                            ns,
+                            num_knots,
+                            t_max_s,
+                            s,
+                            d_pred_comb.ptr(),
+                            None,
+                            with_metrics.then_some(&gpu.metrics),
+                            Some(MetricSlot::RegLoss),
+                        )?;
+                    }
+                }
+                RegMode::WeakSigreg => {
+                    let sampled_e;
+                    let sampled_p;
+                    let (dirs_e, dirs_p) = match fixed_dirs {
+                        Some((de, dp, _, _)) => (de, dp),
+                        None => {
+                            sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                            sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                            (sampled_e.as_slice(), sampled_p.as_slice())
+                        }
+                    };
+                    let dirs_e_dev = upload_f32(gpu, dirs_e)?;
+                    let dirs_p_dev = upload_f32(gpu, dirs_p)?;
+                    // SAFETY: Accumulates (`+=`) pooled Weak-SIGReg grads into `d_enc_comb`/`d_pred_comb`.
+                    unsafe {
+                        gpu.launch_weak_sigreg_fwd_bwd(
+                            enc_comb.ptr(),
+                            Some(comb_mask_dev.ptr()),
+                            dirs_e_dev.ptr(),
+                            comb_rows,
+                            d_model,
+                            ns,
+                            s,
+                            d_enc_comb.ptr(),
+                            None,
+                            with_metrics.then_some(&gpu.metrics),
+                            Some(MetricSlot::RegLoss),
+                        )?;
+                        gpu.launch_weak_sigreg_fwd_bwd(
+                            pred_comb.ptr(),
+                            Some(comb_mask_dev.ptr()),
+                            dirs_p_dev.ptr(),
+                            comb_rows,
+                            d_model,
+                            ns,
+                            s,
+                            d_pred_comb.ptr(),
+                            None,
+                            with_metrics.then_some(&gpu.metrics),
+                            Some(MetricSlot::RegLoss),
+                        )?;
+                    }
+                }
+                RegMode::PolarReg => {
+                    let sub_orig = polarreg_subsample_from_mask(Some(&comb_mask_u8), comb_rows);
+                    let m = sub_orig.len();
+                    if m >= 2 {
+                        let sub_dev = upload_i32(gpu, &sub_orig)?;
+                        let q_rad = chi_norm_quantiles(m, d_model);
+                        let q_rad_dev = upload_f32(gpu, &q_rad)?;
+                        let l2_comb = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), comb_rows)?;
+                        let d_l2_comb =
+                            DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), comb_rows)?;
+                        let roll_l2_packed = if roll_rows > 0 {
+                            Some(cache.pack_rollout_l2_norm_f32(gpu)?)
+                        } else {
+                            None
+                        };
+                        // SAFETY: Concatenate prefix + rollout pre-L2 norms into `l2_comb`.
+                        unsafe {
+                            gpu.stream.memcpy_d2d_async(
+                                l2_comb.ptr(),
+                                cache.prefix_l2_norm().ptr(),
+                                pref_rows * 4,
+                            )?;
+                            if let Some(ref rl2) = roll_l2_packed {
+                                gpu.stream.memcpy_d2d_async(
+                                    l2_comb.ptr() + (pref_rows * 4) as u64,
+                                    rl2.ptr(),
+                                    roll_rows * 4,
+                                )?;
+                            }
+                        }
+                        if d_model >= 2 {
+                            let q_dir = sphere_dot_quantiles(m * (m - 1) / 2, d_model);
+                            let q_dir_dev = upload_f32(gpu, &q_dir)?;
+                            // SAFETY: Buffers match `[comb_rows, d_model]`, `sub_orig [m]`, `q_dir`.
+                            unsafe {
+                                gpu.launch_polarreg_dir_fwd_bwd(
+                                    enc_comb.ptr(),
+                                    sub_dev.ptr(),
+                                    q_dir_dev.ptr(),
+                                    m,
+                                    d_model,
+                                    s,
+                                    d_enc_comb.ptr(),
+                                    None,
+                                    with_metrics.then_some(&gpu.metrics),
+                                    Some(MetricSlot::RegLoss),
+                                )?;
+                                gpu.launch_polarreg_dir_fwd_bwd(
+                                    pred_comb.ptr(),
+                                    sub_dev.ptr(),
+                                    q_dir_dev.ptr(),
+                                    m,
+                                    d_model,
+                                    s,
+                                    d_pred_comb.ptr(),
+                                    None,
+                                    with_metrics.then_some(&gpu.metrics),
+                                    Some(MetricSlot::RegLoss),
+                                )?;
+                            }
+                        }
+                        // SAFETY: `l2_comb` and `d_l2_comb` hold `comb_rows` FP32 elements.
+                        unsafe {
+                            gpu.launch_polarreg_radial_fwd_bwd(
+                                l2_comb.ptr(),
+                                sub_dev.ptr(),
+                                q_rad_dev.ptr(),
+                                m,
+                                s,
+                                d_l2_comb.ptr(),
+                                None,
+                                with_metrics.then_some(&gpu.metrics),
+                                Some(MetricSlot::RegLoss),
+                            )?;
+                        }
+                        let d_pref_l2 = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), pref_rows)?;
+                        // SAFETY: Copy prefix slice of `d_l2_comb`.
+                        unsafe {
+                            gpu.stream.memcpy_d2d_async(
+                                d_pref_l2.ptr(),
+                                d_l2_comb.ptr(),
+                                pref_rows * 4,
+                            )?;
+                        }
+                        d_prefix_l2_norm = Some(d_pref_l2);
+                        if roll_rows > 0 {
+                            let d_roll_l2 =
+                                DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), roll_rows)?;
+                            // SAFETY: Copy rollout slice of `d_l2_comb`.
+                            unsafe {
+                                gpu.stream.memcpy_d2d_async(
+                                    d_roll_l2.ptr(),
+                                    d_l2_comb.ptr() + (pref_rows * 4) as u64,
+                                    roll_rows * 4,
+                                )?;
+                            }
+                            d_rollout_l2_norm = Some(d_roll_l2);
+                        }
+                    }
+                }
             }
         }
 
@@ -587,7 +909,7 @@ pub(crate) fn phase2_rollout_sst_cuda(
         }
     }
 
-    online.prefill_and_rollout_bwd(
+    online.prefill_and_rollout_bwd_with_radial(
         gpu,
         &cache,
         Some(&d_z_enc_pref),
@@ -596,6 +918,8 @@ pub(crate) fn phase2_rollout_sst_cuda(
         (roll_n > 0).then_some(&d_p_roll),
         None,
         None,
+        d_prefix_l2_norm.as_ref(),
+        d_rollout_l2_norm.as_ref(),
     )?;
     Ok(())
 }
@@ -732,39 +1056,117 @@ pub(crate) fn phase2_answer_align_cuda(
         }
     }
 
-    if cfg.train.use_sigreg && cfg.train.lambda_sigreg > 0.0 {
+    let mut d_rollout_l2_norm: Option<DeviceBuf<f32>> = None;
+    if let Some(reg_mode) = cfg.train.active_reg_mode() {
         let lam = cfg.train.lambda_sigreg as f32;
         let ns = cfg.train.sigreg_num_slices;
-        let sampled;
-        let (dirs, num_knots, t_max_s) = match fixed_dirs {
-            Some((d, nk, tm)) => (d, nk, tm),
-            None => {
-                sampled = sample_sigreg_dirs(d_model, ns, rng);
-                (sampled.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX)
+        let s = lam * loss_scale;
+        match reg_mode {
+            RegMode::Sigreg => {
+                let sampled;
+                let (dirs, num_knots, t_max_s) = match fixed_dirs {
+                    Some((d, nk, tm)) => (d, nk, tm),
+                    None => {
+                        sampled = sample_sigreg_dirs(d_model, ns, rng);
+                        (sampled.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX)
+                    }
+                };
+                let dirs_dev = upload_f32(gpu, dirs)?;
+                // SAFETY: Accumulates (`+=`) SIGReg grads into `d_p_rollout`.
+                unsafe {
+                    gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                        p_rollout_f32.ptr(),
+                        None,
+                        dirs_dev.ptr(),
+                        rows,
+                        d_model,
+                        ns,
+                        num_knots,
+                        t_max_s,
+                        s,
+                        d_p_rollout.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                }
             }
-        };
-        let dirs_dev = upload_f32(gpu, dirs)?;
-        // SAFETY: Accumulates (`+=`) SIGReg grads into `d_p_rollout`.
-        unsafe {
-            gpu.launch_sigreg_epps_pulley_fwd_bwd(
-                p_rollout_f32.ptr(),
-                None,
-                dirs_dev.ptr(),
-                rows,
-                d_model,
-                ns,
-                num_knots,
-                t_max_s,
-                lam * loss_scale,
-                d_p_rollout.ptr(),
-                None,
-                with_metrics.then_some(&gpu.metrics),
-                Some(MetricSlot::RegLoss),
-            )?;
+            RegMode::WeakSigreg => {
+                let sampled;
+                let dirs = match fixed_dirs {
+                    Some((d, _, _)) => d,
+                    None => {
+                        sampled = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled.as_slice()
+                    }
+                };
+                let dirs_dev = upload_f32(gpu, dirs)?;
+                // SAFETY: Accumulates (`+=`) Weak-SIGReg grads into `d_p_rollout`.
+                unsafe {
+                    gpu.launch_weak_sigreg_fwd_bwd(
+                        p_rollout_f32.ptr(),
+                        None,
+                        dirs_dev.ptr(),
+                        rows,
+                        d_model,
+                        ns,
+                        s,
+                        d_p_rollout.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                }
+            }
+            RegMode::PolarReg => {
+                let sub_orig = polarreg_subsample_from_mask(None, rows);
+                let m = sub_orig.len();
+                if m >= 2 {
+                    let sub_dev = upload_i32(gpu, &sub_orig)?;
+                    let q_rad = chi_norm_quantiles(m, d_model);
+                    let q_rad_dev = upload_f32(gpu, &q_rad)?;
+                    let roll_l2 = cache.pack_rollout_l2_norm_f32(gpu)?;
+                    let d_roll_l2 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), rows)?;
+                    if d_model >= 2 {
+                        let q_dir = sphere_dot_quantiles(m * (m - 1) / 2, d_model);
+                        let q_dir_dev = upload_f32(gpu, &q_dir)?;
+                        // SAFETY: Buffers match `[rows, d_model]`, `sub_orig [m]`, `q_dir`.
+                        unsafe {
+                            gpu.launch_polarreg_dir_fwd_bwd(
+                                p_rollout_f32.ptr(),
+                                sub_dev.ptr(),
+                                q_dir_dev.ptr(),
+                                m,
+                                d_model,
+                                s,
+                                d_p_rollout.ptr(),
+                                None,
+                                with_metrics.then_some(&gpu.metrics),
+                                Some(MetricSlot::RegLoss),
+                            )?;
+                        }
+                    }
+                    // SAFETY: `roll_l2` and `d_roll_l2` hold `rows` FP32 elements.
+                    unsafe {
+                        gpu.launch_polarreg_radial_fwd_bwd(
+                            roll_l2.ptr(),
+                            sub_dev.ptr(),
+                            q_rad_dev.ptr(),
+                            m,
+                            s,
+                            d_roll_l2.ptr(),
+                            None,
+                            with_metrics.then_some(&gpu.metrics),
+                            Some(MetricSlot::RegLoss),
+                        )?;
+                    }
+                    d_rollout_l2_norm = Some(d_roll_l2);
+                }
+            }
         }
     }
 
-    online.prefill_and_rollout_bwd(
+    online.prefill_and_rollout_bwd_with_radial(
         gpu,
         &cache,
         None,
@@ -773,21 +1175,26 @@ pub(crate) fn phase2_answer_align_cuda(
         Some(&d_p_rollout),
         None,
         None,
+        None,
+        d_rollout_l2_norm.as_ref(),
     )
 }
 
-/// GPU collapse-metrics probe matching `phase2::run_collapse_probe`.
+/// GPU collapse-metrics and multi-horizon drift probe matching `phase2::run_collapse_probe`.
 ///
 /// Runs the 4-sample rollout strictly on GPU in eval mode (`training = false`, `lora = None`,
-/// `return_mid = false`) and downloads only the compact `[pb * out.max_steps * d_model]` slice.
+/// `return_mid = false`) and downloads only the compact probe slices at checkpoint intervals.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_collapse_probe_cuda(
     online: &mut CudaReasoner,
+    target: &mut CudaReasoner,
     gpu: &mut CudaBackend,
     ids: &[u32],
     batch_size: usize,
     t_max: usize,
     valid_lens: &[usize],
-) -> Result<Option<CollapseMetrics>> {
+    cosine_k: f32,
+) -> Result<Option<(CollapseMetrics, Option<RolloutDriftMetrics>)>> {
     let probe_rows: Vec<usize> = (0..batch_size)
         .filter(|&bi| valid_lens[bi] >= 2)
         .take(4)
@@ -831,9 +1238,68 @@ pub(crate) fn run_collapse_probe_cuda(
     if n_samples == 0 {
         return Ok(None);
     }
-    Ok(Some(compute_collapse_metrics(
-        &latents, n_samples, d_model,
-    )?))
+    let collapse = compute_collapse_metrics(&latents, n_samples, d_model)?;
+
+    let drift_rows: Vec<usize> = probe_rows
+        .iter()
+        .copied()
+        .filter(|&bi| valid_lens[bi] >= 3)
+        .collect();
+    let drift = if drift_rows.is_empty() || m_steps == 0 {
+        None
+    } else {
+        let min_vl = drift_rows.iter().map(|&bi| valid_lens[bi]).min().unwrap();
+        let k_max = 16usize.min(m_steps).min(min_vl.saturating_sub(2));
+        if k_max == 0 {
+            None
+        } else {
+            let db = drift_rows.len();
+            let mut d_ids = vec![0u32; db * t_max];
+            let mut d_vlens = Vec::with_capacity(db);
+            let mut d_t0s = Vec::with_capacity(db);
+            let d_ks = vec![k_max; db];
+            for (out_i, &src_i) in drift_rows.iter().enumerate() {
+                let vl = valid_lens[src_i];
+                let t0 = (vl - k_max - 1).max(1);
+                d_ids[out_i * t_max..out_i * t_max + vl]
+                    .copy_from_slice(&ids[src_i * t_max..src_i * t_max + vl]);
+                d_vlens.push(vl);
+                d_t0s.push(t0);
+            }
+            let (z_target_bf16, _) = target.forward_encode_latents_with_cache(
+                gpu,
+                &d_ids,
+                db,
+                t_max,
+                Some(&d_vlens),
+                false,
+            )?;
+            let z_tgt_f32_dev = bf16_to_new_f32(gpu, &z_target_bf16)?;
+            let mut z_tgt_host = vec![0.0f32; z_tgt_f32_dev.len()];
+            z_tgt_f32_dev.download(&mut z_tgt_host)?;
+
+            let (d_out, _) = online.prefill_and_rollout_fwd_cached(
+                gpu, &d_ids, db, t_max, &d_vlens, &d_t0s, &d_ks, false, None, false, 0, 0, false,
+            )?;
+            let dp_f32_dev = bf16_to_new_f32(gpu, &d_out.p_rollout)?;
+            let mut dp_host = vec![0.0f32; dp_f32_dev.len()];
+            dp_f32_dev.download(&mut dp_host)?;
+
+            compute_rollout_drift_from_tensors(
+                &dp_host,
+                &z_tgt_host,
+                db,
+                t_max,
+                d_out.max_steps,
+                d_model,
+                &d_t0s,
+                &d_ks,
+                cosine_k,
+            )?
+        }
+    };
+
+    Ok(Some((collapse, drift)))
 }
 
 /// GPU Dual-Talker validation NLL matching `dual::evaluate_dual_qa_val_loss`.
@@ -1030,15 +1496,20 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
         )));
     }
 
+    let muon_hp = MuonHyperparams::from_train_config(&cfg.train);
+    let shape_slices: Vec<&[usize]> = shapes_refs.iter().map(|&(_, s)| s).collect();
     if has_rust_latest {
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         model_cpu.load_safetensors(&ckpt.model)?;
         if let Some(ref opt_t) = ckpt.optimizer {
-            loaded_opt = Some(load_adamw_state_from_safetensors(
+            loaded_opt = Some(HybridOptimizerState::load_from_safetensors(
                 opt_t,
                 &param_name_refs,
                 group_meta.clone(),
                 &param_lens,
+                &shape_slices,
+                cfg.train.optimizer,
+                muon_hp,
             )?);
         }
         start_step = parse_state_usize(&ckpt.state, "step", 0);
@@ -1048,7 +1519,13 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let mut model = CudaReasonerPhase1::from_cpu(&gpu, &model_cpu)?;
-    let mut opt = CudaAdamW::new(&gpu.stream, &param_lens, group_meta)?;
+    let mut opt = CudaHybridOptimizer::new(
+        &gpu.stream,
+        &shapes_refs,
+        group_meta,
+        cfg.train.optimizer,
+        muon_hp,
+    )?;
     if let Some(ref st) = loaded_opt {
         opt.load_from_cpu_state(st)?;
     }
@@ -1093,7 +1570,7 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
         {
             let mut params_mut = model.params_mut();
             opt.step_all(
-                &gpu,
+                &mut gpu,
                 &mut params_mut,
                 lr_mult,
                 cfg.train.lr as f32,
@@ -1154,7 +1631,7 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
                 let opt_cpu = opt.download_to_cpu_state()?;
                 let state_json = JsonValue::Object(state_map);
                 let model_tensors = model_cpu.to_safetensors()?;
-                let opt_tensors = adamw_state_to_safetensors(&opt_cpu, &param_name_refs)?;
+                let opt_tensors = opt_cpu.to_safetensors(&param_name_refs)?;
                 if is_best {
                     save_checkpoint_atomic(
                         &args.ckpt_dir,
@@ -1281,6 +1758,8 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         }
     }
 
+    let muon_hp = MuonHyperparams::from_train_config(&cfg.train);
+    let shape_slices: Vec<&[usize]> = shapes_refs.iter().map(|&(_, s)| s).collect();
     if has_rust_latest {
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         online_cpu.load_safetensors(&ckpt.model)?;
@@ -1290,11 +1769,14 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
             target_cpu.load_safetensors(&ckpt.model)?;
         }
         if let Some(ref opt_t) = ckpt.optimizer {
-            loaded_opt = Some(load_adamw_state_from_safetensors(
+            loaded_opt = Some(HybridOptimizerState::load_from_safetensors(
                 opt_t,
                 &param_name_refs,
                 group_meta.clone(),
                 &param_lens,
+                &shape_slices,
+                cfg.train.optimizer,
+                muon_hp,
             )?);
         }
         start_step = parse_state_usize(&ckpt.state, "step", 0);
@@ -1322,7 +1804,13 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let mut online = CudaReasoner::from_cpu(&gpu, &online_cpu, true)?;
     let mut target = CudaReasoner::from_cpu(&gpu, &target_cpu, false)?;
-    let mut opt = CudaAdamW::new(&gpu.stream, &param_lens, group_meta)?;
+    let mut opt = CudaHybridOptimizer::new(
+        &gpu.stream,
+        &shapes_refs,
+        group_meta,
+        cfg.train.optimizer,
+        muon_hp,
+    )?;
     if let Some(ref st) = loaded_opt {
         opt.load_from_cpu_state(st)?;
     }
@@ -1605,11 +2093,11 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
             }
         }
 
-        // Clip & step AdamW + sync BF16 shadows (0 D2H sync).
+        // Clip & step optimizer + sync BF16 shadows (0 D2H sync).
         {
             let mut params_mut = online.params_mut();
             opt.step_all(
-                &gpu,
+                &mut gpu,
                 &mut params_mut,
                 lr_mult,
                 cfg.train.lr as f32,
@@ -1673,9 +2161,16 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                 insert_f64(&mut state_map, "lr_mult", lr_mult as f64);
 
                 if let Some((ref p_ids, pb, pt_max, ref p_vlens)) = last_probe {
-                    if let Some(cm) =
-                        run_collapse_probe_cuda(&mut online, &mut gpu, p_ids, pb, pt_max, p_vlens)?
-                    {
+                    if let Some((cm, drift_opt)) = run_collapse_probe_cuda(
+                        &mut online,
+                        &mut target,
+                        &mut gpu,
+                        p_ids,
+                        pb,
+                        pt_max,
+                        p_vlens,
+                        cfg.train.cosine_k as f32,
+                    )? {
                         insert_f64(&mut state_map, "std_per_dim", cm.std_per_dim as f64);
                         insert_f64(
                             &mut state_map,
@@ -1687,13 +2182,32 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                             "collapsed_warning".to_string(),
                             JsonValue::Bool(cm.collapsed_warning),
                         );
+                        if let Some(dm) = drift_opt {
+                            for &(k, loss) in &dm.loss_by_k {
+                                insert_f64(
+                                    &mut state_map,
+                                    &format!("drift_loss_k{k}"),
+                                    loss as f64,
+                                );
+                            }
+                            for &(k, pct) in &dm.rel_drift_pct {
+                                insert_f64(
+                                    &mut state_map,
+                                    &format!("rel_drift_k{k}_pct"),
+                                    pct as f64,
+                                );
+                            }
+                            if let Some(&(_, last_pct)) = dm.rel_drift_pct.last() {
+                                insert_f64(&mut state_map, "rel_drift_pct", last_pct as f64);
+                            }
+                        }
                     }
                 }
 
                 let state_json = JsonValue::Object(state_map);
                 let model_tensors = online_cpu.to_safetensors()?;
                 let target_tensors = target_cpu.to_safetensors()?;
-                let opt_tensors = adamw_state_to_safetensors(&opt_cpu, &param_name_refs)?;
+                let opt_tensors = opt_cpu.to_safetensors(&param_name_refs)?;
                 if is_best {
                     save_checkpoint_atomic(
                         &args.ckpt_dir,
@@ -1778,6 +2292,8 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
     let mut start_step = 0usize;
     let mut best_loss = f64::INFINITY;
     let mut loaded_opt = None;
+    let muon_hp = MuonHyperparams::from_train_config(&cfg.train);
+    let shape_slices: Vec<&[usize]> = shapes_refs.iter().map(|&(_, s)| s).collect();
     if args.resume
         && args
             .ckpt_dir
@@ -1788,11 +2304,14 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         mono_cpu.load_safetensors(&ckpt.model)?;
         if let Some(ref opt_t) = ckpt.optimizer {
-            loaded_opt = Some(load_adamw_state_from_safetensors(
+            loaded_opt = Some(HybridOptimizerState::load_from_safetensors(
                 opt_t,
                 &param_name_refs,
                 group_meta.clone(),
                 &param_lens,
+                &shape_slices,
+                cfg.train.optimizer,
+                muon_hp,
             )?);
         }
         start_step = parse_state_usize(&ckpt.state, "step", 0);
@@ -1807,7 +2326,13 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
     )?;
     let mut reasoner = CudaReasoner::from_cpu(&gpu, &reasoner_cpu, false)?;
     let mut mono = CudaMonoTalker::from_cpu(&gpu, &mono_cpu)?;
-    let mut opt = CudaAdamW::new(&gpu.stream, &param_lens, group_meta)?;
+    let mut opt = CudaHybridOptimizer::new(
+        &gpu.stream,
+        &shapes_refs,
+        group_meta,
+        cfg.train.optimizer,
+        muon_hp,
+    )?;
     if let Some(ref st) = loaded_opt {
         opt.load_from_cpu_state(st)?;
     }
@@ -1885,7 +2410,7 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
         {
             let mut params_mut = mono.params_mut();
             opt.step_all(
-                &gpu,
+                &mut gpu,
                 &mut params_mut,
                 lr_mult,
                 cfg.train.lr as f32,
@@ -1920,7 +2445,7 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
                 let state_json = JsonValue::Object(state_map);
 
                 let model_tensors = mono_cpu.to_safetensors()?;
-                let opt_tensors = adamw_state_to_safetensors(&opt_cpu, &param_name_refs)?;
+                let opt_tensors = opt_cpu.to_safetensors(&param_name_refs)?;
                 if is_best {
                     save_checkpoint_atomic(
                         &args.ckpt_dir,
@@ -2053,6 +2578,8 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         CROSS_LR_SCALE,
     );
     let mut param_names: Vec<String> = dual_shapes_owned.iter().map(|(n, _)| n.clone()).collect();
+    let mut param_shapes: Vec<Vec<usize>> =
+        dual_shapes_owned.iter().map(|(_, s)| s.clone()).collect();
     let mut param_lens: Vec<usize> = dual_cpu
         .named_params()
         .into_iter()
@@ -2064,9 +2591,10 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         .collect();
 
     if let Some(ref l) = lora_cpu {
-        for (name, p) in l.named_params() {
+        for (name, shape) in l.named_shapes() {
             param_names.push(name.to_string());
-            param_lens.push(p.len());
+            param_shapes.push(shape.to_vec());
+            param_lens.push(shape.iter().copied().product());
             group_meta.push(ParamGroupMeta {
                 lr_scale: cfg.train.reasoner_lora_lr_scale as f32,
                 weight_decay: 0.0,
@@ -2076,6 +2604,13 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
     }
     let all_active = vec![true; param_names.len()];
     let param_name_refs: Vec<&str> = param_names.iter().map(String::as_str).collect();
+    let param_shape_slices: Vec<&[usize]> = param_shapes.iter().map(Vec::as_slice).collect();
+    let all_named_shapes: Vec<(&str, &[usize])> = param_name_refs
+        .iter()
+        .copied()
+        .zip(param_shape_slices.iter().copied())
+        .collect();
+    let muon_hp = MuonHyperparams::from_train_config(&cfg.train);
 
     let mut start_step = 0usize;
     let mut best_loss = f64::INFINITY;
@@ -2095,11 +2630,14 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
             l.load_state_dict(extra)?;
         }
         if let Some(ref opt_t) = ckpt.optimizer {
-            loaded_opt = Some(load_adamw_state_from_safetensors(
+            loaded_opt = Some(HybridOptimizerState::load_from_safetensors(
                 opt_t,
                 &param_name_refs,
                 group_meta.clone(),
                 &param_lens,
+                &param_shape_slices,
+                cfg.train.optimizer,
+                muon_hp,
             )?);
         }
         start_step = parse_state_usize(&ckpt.state, "step", 0);
@@ -2129,7 +2667,13 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         Some(ref l) => Some(CudaLoRAAdapter::from_cpu(&gpu, l)?),
         None => None,
     };
-    let mut opt = CudaAdamW::new(&gpu.stream, &param_lens, group_meta)?;
+    let mut opt = CudaHybridOptimizer::new(
+        &gpu.stream,
+        &all_named_shapes,
+        group_meta,
+        cfg.train.optimizer,
+        muon_hp,
+    )?;
     if let Some(ref st) = loaded_opt {
         opt.load_from_cpu_state(st)?;
     }
@@ -2454,7 +2998,7 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                 &all_active[..]
             };
             opt.step_masked(
-                &gpu,
+                &mut gpu,
                 &mut params_mut,
                 active,
                 lr_mult,
@@ -2536,7 +3080,7 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
 
                 let state_json = JsonValue::Object(state_map);
                 let model_tensors = dual_cpu.to_safetensors()?;
-                let opt_tensors = adamw_state_to_safetensors(&opt_cpu, &param_name_refs)?;
+                let opt_tensors = opt_cpu.to_safetensors(&param_name_refs)?;
                 if is_best {
                     save_checkpoint_atomic(
                         &args.ckpt_dir,

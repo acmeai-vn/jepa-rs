@@ -2050,6 +2050,268 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
         ));
     }
 
+    // 8b. v0.2.0 CUDA kernel parity checks: Weak-SIGReg, PolarReg (dir/radial), ASM-Muon.
+    {
+        use crate::config::OptimizerKind;
+        use crate::losses::polarreg::{
+            POLAR_MAX_SAMPLES, chi_norm_quantiles, even_indices_capped, polarreg_dir_fwd_bwd,
+            polarreg_radial_fwd_bwd, sphere_dot_quantiles,
+        };
+        use crate::losses::weak_sigreg::weak_sigreg_fwd_bwd;
+        use crate::model::Param;
+        use crate::model::cuda_model::{CudaHybridOptimizer, CudaParam};
+        use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
+
+        // Weak-SIGReg (pure FP32, S > D with valid_mask)
+        let (n, d, s) = (40usize, 16usize, 48usize);
+        let z = fill_uniform(&mut rng, n * d, 0.7);
+        let dirs = fill_uniform(&mut rng, d * s, 1.0);
+        let mask_b: Vec<bool> = (0..n).map(|i| i % 5 != 0).collect();
+        let mask_u: Vec<u8> = mask_b.iter().map(|&v| u8::from(v)).collect();
+        let (ref_wl, ref_wg) = weak_sigreg_fwd_bwd(&z, n, d, Some(&mask_b), &dirs, s);
+        let dz_w = upload_f32(&stream, &z)?;
+        let ddirs_w = upload_f32(&stream, &dirs)?;
+        let dmask_w = upload_u8(&stream, &mask_u)?;
+        let ddz_w = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n * d)?;
+        let dl_w = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n, d]`, `[d, s]`, `[n]`, `[1]`.
+        unsafe {
+            gpu.launch_weak_sigreg_fwd_bwd(
+                dz_w.ptr(),
+                Some(dmask_w.ptr()),
+                ddirs_w.ptr(),
+                n,
+                d,
+                s,
+                1.0,
+                ddz_w.ptr(),
+                Some(dl_w.ptr()),
+                None,
+                None,
+            )?;
+        }
+        let w_loss_diff = (download_f32(&dl_w)?[0] - ref_wl).abs();
+        let w_grad_got = download_f32(&ddz_w)?;
+        let w_grad_diff = w_grad_got
+            .iter()
+            .zip(ref_wg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let w_fin = w_loss_diff.is_finite() && w_grad_diff.is_finite();
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_weak_sigreg",
+            "loss",
+            w_loss_diff.max(w_grad_diff),
+            w_fin,
+            1e-4,
+        ));
+
+        // PolarReg directional (with valid_mask + near-zero norm row matching F.normalize)
+        let (pn, pd) = (20usize, 16usize);
+        let mut pz = fill_uniform(&mut rng, pn * pd, 0.8);
+        for j in 0..pd {
+            pz[3 * pd + j] = 0.0;
+        }
+        let pmask_b: Vec<bool> = (0..pn).map(|i| i % 4 != 1).collect();
+        let valid_idx: Vec<usize> = pmask_b
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| v.then_some(i))
+            .collect();
+        let sub_orig: Vec<i32> = even_indices_capped(valid_idx.len(), POLAR_MAX_SAMPLES)
+            .into_iter()
+            .map(|vr| valid_idx[vr] as i32)
+            .collect();
+        let pm = sub_orig.len();
+        let q_dir = sphere_dot_quantiles(pm * (pm - 1) / 2, pd);
+        let (ref_pdl, ref_pdg) = polarreg_dir_fwd_bwd(&pz, pn, pd, Some(&pmask_b));
+        let dpz = upload_f32(&stream, &pz)?;
+        let dsub = upload_i32(&stream, &sub_orig)?;
+        let dqdir = upload_f32(&stream, &q_dir)?;
+        let ddz_pd = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), pn * pd)?;
+        let dl_pd = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[pn, pd]`, `[pm]`, `[pm*(pm-1)/2]`.
+        unsafe {
+            gpu.launch_polarreg_dir_fwd_bwd(
+                dpz.ptr(),
+                dsub.ptr(),
+                dqdir.ptr(),
+                pm,
+                pd,
+                1.0,
+                ddz_pd.ptr(),
+                Some(dl_pd.ptr()),
+                None,
+                None,
+            )?;
+        }
+        let pd_loss_diff = (download_f32(&dl_pd)?[0] - ref_pdl).abs();
+        let pd_grad_got = download_f32(&ddz_pd)?;
+        let pd_grad_diff = pd_grad_got
+            .iter()
+            .zip(ref_pdg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let pd_fin = pd_loss_diff.is_finite() && pd_grad_diff.is_finite();
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_polarreg_dir",
+            "loss",
+            pd_loss_diff.max(pd_grad_diff),
+            pd_fin,
+            1e-4,
+        ));
+
+        // PolarReg radial (valid_count > POLAR_MAX_SAMPLES with valid_mask)
+        let rn = 650usize;
+        let rnorms: Vec<f32> = fill_uniform(&mut rng, rn, 0.5)
+            .into_iter()
+            .map(|v| 0.5 + v.abs())
+            .collect();
+        let rmask_b: Vec<bool> = (0..rn).map(|i| i % 6 != 0).collect();
+        let rvalid_idx: Vec<usize> = rmask_b
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| v.then_some(i))
+            .collect();
+        let rsub_orig: Vec<i32> = even_indices_capped(rvalid_idx.len(), POLAR_MAX_SAMPLES)
+            .into_iter()
+            .map(|vr| rvalid_idx[vr] as i32)
+            .collect();
+        let rm = rsub_orig.len();
+        let q_rad = chi_norm_quantiles(rm, pd);
+        let (ref_prl, ref_prg) = polarreg_radial_fwd_bwd(&rnorms, rn, pd, Some(&rmask_b));
+        let drn = upload_f32(&stream, &rnorms)?;
+        let drsub = upload_i32(&stream, &rsub_orig)?;
+        let dqrad = upload_f32(&stream, &q_rad)?;
+        let ddr_pr = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), rn)?;
+        let dl_pr = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[rn]`, `[rm]`, `[rm]`.
+        unsafe {
+            gpu.launch_polarreg_radial_fwd_bwd(
+                drn.ptr(),
+                drsub.ptr(),
+                dqrad.ptr(),
+                rm,
+                1.0,
+                ddr_pr.ptr(),
+                Some(dl_pr.ptr()),
+                None,
+                None,
+            )?;
+        }
+        let pr_loss_diff = (download_f32(&dl_pr)?[0] - ref_prl).abs();
+        let pr_grad_got = download_f32(&ddr_pr)?;
+        let pr_grad_diff = pr_grad_got
+            .iter()
+            .zip(ref_prg.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let pr_fin = pr_loss_diff.is_finite() && pr_grad_diff.is_finite();
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_polarreg_radial",
+            "loss",
+            pr_loss_diff.max(pr_grad_diff),
+            pr_fin,
+            1e-4,
+        ));
+
+        // Hybrid ASM-Muon step (wide matrix rows<=cols, tall matrix rows>cols, and 1D AdamW norm)
+        let mut w_wide = fill_uniform(&mut rng, 16 * 32, 0.2);
+        let mut g_wide = fill_uniform(&mut rng, 16 * 32, 0.5);
+        let mut w_tall = fill_uniform(&mut rng, 32 * 16, 0.2);
+        let mut g_tall = fill_uniform(&mut rng, 32 * 16, 0.5);
+        let mut w_norm = fill_uniform(&mut rng, 16, 0.5);
+        let mut g_norm = fill_uniform(&mut rng, 16, 0.2);
+        let named_shapes: [(&str, &[usize]); 3] = [
+            ("blk.0.attn.q_proj", &[16, 32]),
+            ("blk.0.mlp.up_proj", &[32, 16]),
+            ("blk.0.attn_norm.weight", &[16]),
+        ];
+        let meta = vec![
+            ParamGroupMeta {
+                lr_scale: 1.0,
+                weight_decay: 0.1,
+            },
+            ParamGroupMeta {
+                lr_scale: 1.0,
+                weight_decay: 0.1,
+            },
+            ParamGroupMeta {
+                lr_scale: 1.0,
+                weight_decay: 0.0,
+            },
+        ];
+        let hp = MuonHyperparams {
+            momentum: 0.95,
+            nesterov: true,
+            ns_steps: 5,
+            theta_peak: 0.016,
+        };
+        let p_wide_cpu = Param {
+            name: "blk.0.attn.q_proj".to_string(),
+            shape: vec![16, 32],
+            data: w_wide.clone(),
+            grad: vec![0.0; 16 * 32],
+        };
+        let p_tall_cpu = Param {
+            name: "blk.0.mlp.up_proj".to_string(),
+            shape: vec![32, 16],
+            data: w_tall.clone(),
+            grad: vec![0.0; 32 * 16],
+        };
+        let p_norm_cpu = Param {
+            name: "blk.0.attn_norm.weight".to_string(),
+            shape: vec![16],
+            data: w_norm.clone(),
+            grad: vec![0.0; 16],
+        };
+        let mut cp_wide = CudaParam::from_param(&gpu, &p_wide_cpu, true, true)?;
+        let mut cp_tall = CudaParam::from_param(&gpu, &p_tall_cpu, true, true)?;
+        let mut cp_norm = CudaParam::from_param(&gpu, &p_norm_cpu, false, true)?;
+        cp_wide.grad_f32.as_mut().unwrap().upload(&g_wide)?;
+        cp_tall.grad_f32.as_mut().unwrap().upload(&g_tall)?;
+        cp_norm.grad_f32.as_mut().unwrap().upload(&g_norm)?;
+
+        let mut h_cpu = HybridOptimizerState::new(
+            &named_shapes,
+            &[&w_wide, &w_tall, &w_norm],
+            meta.clone(),
+            OptimizerKind::AsmMuon,
+            hp,
+        );
+        let mut h_gpu =
+            CudaHybridOptimizer::new(&stream, &named_shapes, meta, OptimizerKind::AsmMuon, hp)?;
+
+        {
+            let mut ps: Vec<&mut [f32]> = vec![&mut w_wide, &mut w_tall, &mut w_norm];
+            let mut gs: Vec<&mut [f32]> = vec![&mut g_wide, &mut g_tall, &mut g_norm];
+            h_cpu.step_all(&mut ps, &mut gs, 1.0, 1e-3, 1.0)?;
+        }
+        {
+            let mut cps: Vec<&mut CudaParam> = vec![&mut cp_wide, &mut cp_tall, &mut cp_norm];
+            h_gpu.step_all(&mut gpu, &mut cps, 1.0, 1e-3, 1.0)?;
+        }
+        let g_w_wide = download_f32(&cp_wide.f32_master)?;
+        let g_w_tall = download_f32(&cp_tall.f32_master)?;
+        let g_w_norm = download_f32(&cp_norm.f32_master)?;
+        let mut max_muon_diff = 0.0f32;
+        for (&a, &b) in g_w_wide
+            .iter()
+            .zip(w_wide.iter())
+            .chain(g_w_tall.iter().zip(w_tall.iter()))
+            .chain(g_w_norm.iter().zip(w_norm.iter()))
+        {
+            max_muon_diff = max_muon_diff.max((a - b).abs());
+        }
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_asm_muon_step",
+            "optim",
+            max_muon_diff,
+            max_muon_diff.is_finite(),
+            5e-3,
+        ));
+    }
+
     // 9. Device glue kernel smoke/parity checks (all 14 kernels).
     {
         let n = 48usize;
@@ -3701,8 +3963,18 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 e2e_cfg.train.cosine_k as f32,
             )?
             .map(|(cm, _)| cm);
-            let probe_gpu =
-                run_collapse_probe_cuda(&mut r_gpu, &mut e2e_gpu, &rp_pad, 2, 4, &rp_lens)?;
+            let mut r_tgt_probe = CudaReasoner::from_cpu(&e2e_gpu, &r_cpu, false)?;
+            let probe_gpu = run_collapse_probe_cuda(
+                &mut r_gpu,
+                &mut r_tgt_probe,
+                &mut e2e_gpu,
+                &rp_pad,
+                2,
+                4,
+                &rp_lens,
+                e2e_cfg.train.cosine_k as f32,
+            )?
+            .map(|(cm, _)| cm);
             let (probe_diff, probe_fin) = match (probe_cpu, probe_gpu) {
                 (Some(c), Some(g)) => (
                     (c.std_per_dim - g.std_per_dim)
@@ -3725,6 +3997,71 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 probe_diff,
                 probe_fin,
                 2e-2,
+            ));
+
+            let mut r_cpu_ep = r_cpu.clone();
+            let mut r_gpu_ep = CudaReasoner::from_cpu(&e2e_gpu, &r_cpu_ep, true)?;
+            let mut r_tgt_gpu_ep = CudaReasoner::from_cpu(&e2e_gpu, &r_cpu_ep, false)?;
+            let mut ep_cfg = e2e_cfg.clone();
+            ep_cfg.train.endpoint_loss_weight = 0.25;
+            ep_cfg.train.use_sigreg = false;
+            ep_cfg.train.use_vicreg_reg = false;
+            r_cpu_ep.zero_grad();
+            r_gpu_ep.zero_grad_async()?;
+            e2e_gpu.metrics.zero_async()?;
+            let ep_ids = vec![1u32, 2, 3, 4, 5, 6, 7, 8, 2, 3, 4, 5, 6, 7, 8, 9];
+            let ep_vlens = vec![8usize, 8];
+            let ep_t0s = vec![4usize, 5];
+            let ep_rks = vec![2usize, 2];
+            let mut ep_rng = crate::rng::ChaCha20Rng::new(99);
+            let _ = rollout_sst_step_with_dirs(
+                &ep_cfg,
+                &mut r_cpu_ep,
+                &r_cpu,
+                &cpu,
+                &ep_ids,
+                2,
+                8,
+                &ep_vlens,
+                &ep_t0s,
+                &ep_rks,
+                1.0,
+                &mut ep_rng,
+                None,
+                None,
+            )?;
+            phase2_rollout_sst_cuda(
+                &ep_cfg,
+                &mut r_gpu_ep,
+                &mut r_tgt_gpu_ep,
+                &mut e2e_gpu,
+                &ep_ids,
+                2,
+                8,
+                &ep_vlens,
+                &ep_t0s,
+                &ep_rks,
+                1.0,
+                &mut ep_rng,
+                None,
+                false,
+                true,
+            )?;
+            let mut ep_max_g_diff = 0.0f32;
+            let ep_cpu_pg = r_cpu_ep.named_params_grads_mut();
+            let ep_gpu_ps = r_gpu_ep.params();
+            for ((_, _, _, cg), gp) in ep_cpu_pg.iter().zip(ep_gpu_ps.iter()) {
+                let gg = download_f32(gp.grad_f32.as_ref().unwrap())?;
+                for (&a, &b) in gg.iter().zip(cg.iter()) {
+                    ep_max_g_diff = ep_max_g_diff.max((a - b).abs());
+                }
+            }
+            rows.push(SelfTestRow::from_finite_diff(
+                "cuda_endpoint_anchor_matches_cpu",
+                "e2e",
+                ep_max_g_diff,
+                ep_max_g_diff.is_finite(),
+                5e-2,
             ));
 
             let val_records = vec![
