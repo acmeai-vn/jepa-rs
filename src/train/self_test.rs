@@ -143,7 +143,7 @@ fn print_report(device: &str, rows: &[SelfTestRow]) -> (usize, usize) {
 pub fn run_self_test(device: &str) -> Result<()> {
     let rows = match crate::backend::DeviceSpec::parse(device)? {
         crate::backend::DeviceSpec::Cpu => run_cpu_self_test()?,
-        crate::backend::DeviceSpec::Cuda(_) => run_cuda_self_test()?,
+        crate::backend::DeviceSpec::Cuda(ordinal) => run_cuda_self_test(ordinal)?,
     };
     let (_passed, failed) = print_report(device, &rows);
     if failed > 0 {
@@ -589,8 +589,1779 @@ pub fn run_cpu_self_test() -> Result<Vec<SelfTestRow>> {
     Ok(rows)
 }
 
-pub fn run_cuda_self_test() -> Result<Vec<SelfTestRow>> {
+#[cfg(not(feature = "cuda"))]
+pub fn run_cuda_self_test(_device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
     Err(AppError::Cuda(
         "cuda backend is not compiled in; rebuild with --features cuda".to_string(),
     ))
+}
+
+#[cfg(feature = "cuda")]
+pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
+    use std::rc::Rc;
+
+    use half::bf16;
+
+    use crate::backend::build_rope_tables;
+    use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode, MetricSlot};
+    use crate::config::ModelConfig;
+
+    fn f32_to_bf16_bits(src: &[f32]) -> Vec<u16> {
+        src.iter().map(|&v| bf16::from_f32(v).to_bits()).collect()
+    }
+    fn bf16_bits_to_f32(src: &[u16]) -> Vec<f32> {
+        src.iter().map(|&b| bf16::from_bits(b).to_f32()).collect()
+    }
+    fn upload_bf16(
+        stream: &Rc<crate::backend::cuda::CudaStream>,
+        src: &[f32],
+    ) -> Result<DeviceBuf<u16>> {
+        let bits = f32_to_bf16_bits(src);
+        let mut buf = DeviceBuf::alloc(Rc::clone(stream), bits.len())?;
+        buf.upload(&bits)?;
+        Ok(buf)
+    }
+    fn upload_f32(
+        stream: &Rc<crate::backend::cuda::CudaStream>,
+        src: &[f32],
+    ) -> Result<DeviceBuf<f32>> {
+        let mut buf = DeviceBuf::alloc(Rc::clone(stream), src.len())?;
+        buf.upload(src)?;
+        Ok(buf)
+    }
+    fn upload_i32(
+        stream: &Rc<crate::backend::cuda::CudaStream>,
+        src: &[i32],
+    ) -> Result<DeviceBuf<i32>> {
+        let mut buf = DeviceBuf::alloc(Rc::clone(stream), src.len())?;
+        buf.upload(src)?;
+        Ok(buf)
+    }
+    fn upload_u32(
+        stream: &Rc<crate::backend::cuda::CudaStream>,
+        src: &[u32],
+    ) -> Result<DeviceBuf<u32>> {
+        let mut buf = DeviceBuf::alloc(Rc::clone(stream), src.len())?;
+        buf.upload(src)?;
+        Ok(buf)
+    }
+    fn upload_u8(
+        stream: &Rc<crate::backend::cuda::CudaStream>,
+        src: &[u8],
+    ) -> Result<DeviceBuf<u8>> {
+        let mut buf = DeviceBuf::alloc(Rc::clone(stream), src.len())?;
+        buf.upload(src)?;
+        Ok(buf)
+    }
+    fn download_bf16(buf: &DeviceBuf<u16>) -> Result<Vec<f32>> {
+        let mut raw = vec![0u16; buf.len()];
+        buf.download(&mut raw)?;
+        Ok(bf16_bits_to_f32(&raw))
+    }
+    fn download_f32(buf: &DeviceBuf<f32>) -> Result<Vec<f32>> {
+        let mut raw = vec![0.0f32; buf.len()];
+        buf.download(&mut raw)?;
+        Ok(raw)
+    }
+
+    let tiny_cfg = ModelConfig {
+        vocab_size: 64,
+        ctx_len: 16,
+        d_model: 32,
+        n_heads: 2,
+        d_ff: 64,
+        n_layers: 1,
+        mono_layers: 1,
+        dual_enc_layers: 1,
+        dual_dec_layers: 1,
+        latent_steps: 4,
+        rope_theta: 10000.0,
+        norm_eps: 1e-6,
+        tie_embeddings: true,
+    };
+
+    let mut gpu = CudaBackend::new(device_ordinal, &tiny_cfg, 4, GradCheckpointMode::Off)?;
+    let stream = Rc::clone(&gpu.stream);
+    let cpu = CpuBackend;
+    let mut rng = ChaCha20Rng::new(20_261_228);
+    let mut rows = Vec::new();
+    let eps = 1e-6f32;
+
+    // 1. cuBLASLt BF16 GEMM.
+    {
+        let (m, n, k) = (16usize, 32usize, 24usize);
+        let a = fill_uniform(&mut rng, m * k, 0.5);
+        let b = fill_uniform(&mut rng, k * n, 0.5);
+        let mut ref_out = vec![0.0f32; m * n];
+        cpu.gemm_fwd(&a, &b, &mut ref_out, m, n, k, false, false)?;
+        let da = upload_bf16(&stream, &a)?;
+        let db = upload_bf16(&stream, &b)?;
+        let dd = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), m * n)?;
+        // SAFETY: Buffers match `[m, k]`, `[k, n]`, `[m, n]` BF16 shapes in `gpu.ctx`.
+        unsafe {
+            gpu.cublas_lt.matmul_bf16(
+                &stream,
+                &mut gpu.workspace,
+                da.ptr(),
+                db.ptr(),
+                dd.ptr(),
+                m,
+                n,
+                k,
+                false,
+                false,
+                1.0,
+                0.0,
+            )?;
+        }
+        let got = download_bf16(&dd)?;
+        rows.push(SelfTestRow::from_slices("cuda_gemm_bf16_fwd", "op", &got, &ref_out, TOL_BF16_FWD));
+    }
+
+    // 2. RMSNorm fwd + bwd.
+    {
+        let (r, d) = (8usize, 32usize);
+        let x = fill_uniform(&mut rng, r * d, 0.8);
+        let w: Vec<f32> = fill_uniform(&mut rng, d, 0.3).into_iter().map(|v| v + 1.0).collect();
+        let d_out = fill_uniform(&mut rng, r * d, 0.5);
+        let mut ref_out = vec![0.0f32; r * d];
+        let mut ref_inv = vec![0.0f32; r];
+        let mut ref_dx = vec![0.0f32; r * d];
+        let mut ref_dw = vec![0.0f32; d];
+        cpu.rmsnorm_fwd(&x, &w, r, d, eps, &mut ref_out, &mut ref_inv)?;
+        cpu.rmsnorm_bwd(&d_out, &x, &w, &ref_inv, r, d, &mut ref_dx, &mut ref_dw)?;
+
+        let dx_in = upload_bf16(&stream, &x)?;
+        let dw_in = upload_f32(&stream, &w)?;
+        let dd_out = upload_bf16(&stream, &d_out)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let dinv = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r)?;
+        let ddx = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let ddw = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), d)?;
+        // SAFETY: Buffers match `[r, d]`, `[d]`, `[r]`.
+        unsafe {
+            gpu.launch_rmsnorm_fwd(dx_in.ptr(), dw_in.ptr(), r, d, eps, dout.ptr(), dinv.ptr())?;
+            gpu.launch_rmsnorm_bwd(
+                dd_out.ptr(), dx_in.ptr(), dw_in.ptr(), dinv.ptr(), None, r, d, ddx.ptr(), ddw.ptr(),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_rmsnorm_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_rmsnorm_bwd_dx", "op", &download_bf16(&ddx)?, &ref_dx, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_rmsnorm_bwd_dw", "op", &download_f32(&ddw)?, &ref_dw, TOL_BF16_BWD));
+    }
+
+    // 3. HybridNorm fwd + bwd.
+    {
+        let (r, d) = (8usize, 32usize);
+        let x = fill_uniform(&mut rng, r * d, 0.8);
+        let w: Vec<f32> = fill_uniform(&mut rng, d, 0.3).into_iter().map(|v| v + 1.0).collect();
+        let d_out = fill_uniform(&mut rng, r * d, 0.5);
+        let mut ref_out = vec![0.0f32; r * d];
+        let mut ref_ro = vec![0.0f32; r * d];
+        let mut ref_inv = vec![0.0f32; r];
+        let mut ref_ln = vec![0.0f32; r];
+        let mut ref_dx = vec![0.0f32; r * d];
+        let mut ref_dw = vec![0.0f32; d];
+        cpu.hybridnorm_fwd(&x, &w, r, d, eps, &mut ref_out, &mut ref_ro, &mut ref_inv, &mut ref_ln)?;
+        cpu.hybridnorm_bwd(&d_out, &x, &w, &ref_ro, &ref_inv, &ref_ln, r, d, eps, &mut ref_dx, &mut ref_dw)?;
+
+        let dx_in = upload_bf16(&stream, &x)?;
+        let dw_in = upload_f32(&stream, &w)?;
+        let dd_out = upload_bf16(&stream, &d_out)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let dro = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let dinv = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r)?;
+        let dln = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r)?;
+        let ddx = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let ddw = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), d)?;
+        // SAFETY: Buffers match `[r, d]`, `[d]`, `[r]`.
+        unsafe {
+            gpu.launch_hybridnorm_fwd(
+                dx_in.ptr(), dw_in.ptr(), r, d, eps, dout.ptr(), dro.ptr(), dinv.ptr(), dln.ptr(),
+            )?;
+            gpu.launch_hybridnorm_bwd(
+                dd_out.ptr(), dx_in.ptr(), dw_in.ptr(), dro.ptr(), dinv.ptr(), dln.ptr(), r, d,
+                eps, ddx.ptr(), ddw.ptr(),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_hybridnorm_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_hybridnorm_bwd_dx", "op", &download_bf16(&ddx)?, &ref_dx, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_hybridnorm_bwd_dw", "op", &download_f32(&ddw)?, &ref_dw, TOL_BF16_BWD));
+    }
+
+    // 4. L2Norm fwd + bwd.
+    {
+        let (r, d) = (6usize, 32usize);
+        let x = fill_uniform(&mut rng, r * d, 0.8);
+        let d_out = fill_uniform(&mut rng, r * d, 0.5);
+        let mut ref_out = vec![0.0f32; r * d];
+        let mut ref_norm = vec![0.0f32; r];
+        let mut ref_dx = vec![0.0f32; r * d];
+        cpu.l2_norm_fwd(&x, r, d, eps, &mut ref_out, &mut ref_norm)?;
+        cpu.l2_norm_bwd(&d_out, &x, &ref_norm, r, d, eps, &mut ref_dx)?;
+
+        let dx_in = upload_bf16(&stream, &x)?;
+        let dd_out = upload_bf16(&stream, &d_out)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let dnorm = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r)?;
+        let ddx = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        // SAFETY: Buffers match `[r, d]` and `[r]`.
+        unsafe {
+            gpu.launch_l2_norm_fwd(dx_in.ptr(), r, d, eps, dout.ptr(), dnorm.ptr())?;
+            gpu.launch_l2_norm_bwd(dd_out.ptr(), dx_in.ptr(), dnorm.ptr(), r, d, eps, ddx.ptr())?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_l2_norm_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_l2_norm_bwd", "op", &download_bf16(&ddx)?, &ref_dx, TOL_BF16_BWD));
+    }
+
+    // 5. RoPE, SwiGLU, Embedding, Dropout.
+    {
+        let (b, h, t, hd) = (2usize, 2usize, 6usize, 16usize);
+        let (cos_tab, sin_tab) = build_rope_tables(16, hd, 10000.0);
+        let x = fill_uniform(&mut rng, b * h * t * hd, 0.8);
+        let offs_u = vec![0usize, 3usize];
+        let offs_i = vec![0i32, 3i32];
+        let mut ref_x = x.clone();
+        cpu.rope_inplace_fwd(&mut ref_x, &cos_tab, &sin_tab, &offs_u, b, t, h, hd)?;
+        let dx = upload_bf16(&stream, &x)?;
+        let dcos = upload_f32(&stream, &cos_tab)?;
+        let dsin = upload_f32(&stream, &sin_tab)?;
+        let doffs = upload_i32(&stream, &offs_i)?;
+        // SAFETY: Shapes match BHSD `[b, h, t, hd]`, tables `[16, hd]`, offsets `[b]`.
+        unsafe {
+            gpu.launch_rope_inplace(dx.ptr(), dcos.ptr(), dsin.ptr(), doffs.ptr(), b, t, h, hd, 16, false)?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_rope_fwd", "op", &download_bf16(&dx)?, &ref_x, TOL_BF16_FWD));
+        // SAFETY: Inverse in-place rotation recovers input within BF16 tolerance.
+        unsafe {
+            gpu.launch_rope_inplace(dx.ptr(), dcos.ptr(), dsin.ptr(), doffs.ptr(), b, t, h, hd, 16, true)?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_rope_roundtrip", "op", &download_bf16(&dx)?, &x, TOL_BF16_FWD));
+    }
+    {
+        let n = 64usize;
+        let gate = fill_uniform(&mut rng, n, 1.5);
+        let up = fill_uniform(&mut rng, n, 1.0);
+        let d_out = fill_uniform(&mut rng, n, 0.5);
+        let mut ref_out = vec![0.0f32; n];
+        let mut ref_dg = vec![0.0f32; n];
+        let mut ref_du = vec![0.0f32; n];
+        cpu.swiglu_fwd(&gate, &up, &mut ref_out)?;
+        cpu.swiglu_bwd(&d_out, &gate, &up, &mut ref_dg, &mut ref_du)?;
+        let dg = upload_bf16(&stream, &gate)?;
+        let du = upload_bf16(&stream, &up)?;
+        let dd_out = upload_bf16(&stream, &d_out)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let ddg = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let ddu = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        // SAFETY: All buffers hold `n` BF16 elements.
+        unsafe {
+            gpu.launch_swiglu_fwd(dg.ptr(), du.ptr(), n, dout.ptr())?;
+            gpu.launch_swiglu_bwd(dd_out.ptr(), dg.ptr(), du.ptr(), n, ddg.ptr(), ddu.ptr())?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_swiglu_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_swiglu_bwd_dg", "op", &download_bf16(&ddg)?, &ref_dg, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_swiglu_bwd_du", "op", &download_bf16(&ddu)?, &ref_du, TOL_BF16_BWD));
+    }
+    {
+        let (vocab, dim) = (16usize, 16usize);
+        let w = fill_uniform(&mut rng, vocab * dim, 0.8);
+        let ids = vec![1u32, 4, 1, 7];
+        let d_out = fill_uniform(&mut rng, ids.len() * dim, 0.5);
+        let mut ref_out = vec![0.0f32; ids.len() * dim];
+        let mut ref_dw = vec![0.0f32; vocab * dim];
+        cpu.embedding_fwd(&w, &ids, dim, &mut ref_out)?;
+        cpu.embedding_bwd(&d_out, &ids, dim, &mut ref_dw)?;
+        let dw = upload_bf16(&stream, &w)?;
+        let dids = upload_u32(&stream, &ids)?;
+        let dd_out = upload_bf16(&stream, &d_out)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), ids.len() * dim)?;
+        let ddw = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), vocab * dim)?;
+        // SAFETY: Buffers match `[vocab, dim]`, `[ids.len()]`, `[ids.len(), dim]`.
+        unsafe {
+            gpu.launch_embedding_fwd(dw.ptr(), dids.ptr(), vocab, ids.len(), dim, dout.ptr())?;
+            gpu.launch_embedding_bwd(dd_out.ptr(), dids.ptr(), vocab, ids.len(), dim, ddw.ptr())?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_embedding_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_embedding_bwd", "op", &download_f32(&ddw)?, &ref_dw, TOL_BF16_BWD));
+    }
+    {
+        let n = 64usize;
+        let x = fill_uniform(&mut rng, n, 1.0);
+        let dx_in = upload_bf16(&stream, &x)?;
+        let mask = DeviceBuf::<u8>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let ddx = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        // SAFETY: All buffers hold `n` elements.
+        unsafe {
+            gpu.launch_dropout_fwd(dx_in.ptr(), n, 0.25, 7, 1, 0, Some(mask.ptr()), dout.ptr())?;
+            gpu.launch_dropout_bwd(dout.ptr(), None, n, 0.25, 7, 1, 0, ddx.ptr())?;
+        }
+        let mut mask_h = vec![0u8; n];
+        mask.download(&mut mask_h)?;
+        let out_h = download_bf16(&dout)?;
+        let dx_h = download_bf16(&ddx)?;
+        let mut exp_dx = vec![0.0f32; n];
+        let scale = 1.0 / 0.75f32;
+        for i in 0..n {
+            if mask_h[i] != 0 {
+                exp_dx[i] = out_h[i] * scale;
+            }
+        }
+        rows.push(SelfTestRow::from_slices("cuda_dropout_philox_parity", "op", &dx_h, &exp_dx, TOL_BF16_FWD));
+    }
+
+    // 6. FlashAttention prefill, step (split-K=1 & 2), cross-attention.
+    {
+        let (b, h, t, hd) = (2usize, 2usize, 8usize, 16usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let q = fill_uniform(&mut rng, b * h * t * hd, 0.5);
+        let k = fill_uniform(&mut rng, b * h * t * hd, 0.5);
+        let v = fill_uniform(&mut rng, b * h * t * hd, 0.5);
+        let d_out = fill_uniform(&mut rng, b * h * t * hd, 0.3);
+        let vlens_u = vec![8usize, 5usize];
+        let vlens_i = vec![8i32, 5i32];
+        let mut ref_out = vec![0.0f32; q.len()];
+        let mut ref_lse = vec![0.0f32; b * h * t];
+        let mut ref_dq = vec![0.0f32; q.len()];
+        let mut ref_dk = vec![0.0f32; k.len()];
+        let mut ref_dv = vec![0.0f32; v.len()];
+        cpu.attn_prefill_fwd(
+            &q, &k, &v, b, t, h, hd, true, Some(&vlens_u), t, None, None, &mut ref_out, &mut ref_lse,
+        )?;
+        cpu.attn_prefill_bwd(
+            &d_out, &q, &k, &v, &ref_out, &ref_lse, b, t, h, hd, true, Some(&vlens_u), &mut ref_dq,
+            &mut ref_dk, &mut ref_dv,
+        )?;
+        let dq_in = upload_bf16(&stream, &q)?;
+        let dk_in = upload_bf16(&stream, &k)?;
+        let dv_in = upload_bf16(&stream, &v)?;
+        let dd_out = upload_bf16(&stream, &d_out)?;
+        let dvl = upload_i32(&stream, &vlens_i)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), q.len())?;
+        let dlse = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * h * t)?;
+        let ddq = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), q.len())?;
+        let ddk = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), k.len())?;
+        let ddv = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), v.len())?;
+        // SAFETY: Buffers match BHSD `[b, h, t, hd]`.
+        unsafe {
+            gpu.launch_flash_attn_prefill_fwd(
+                dq_in.ptr(), dk_in.ptr(), dv_in.ptr(), b, t, h, hd, true, Some(dvl.ptr()), t,
+                None, None, scale, dout.ptr(), dlse.ptr(),
+            )?;
+            gpu.launch_flash_attn_prefill_bwd(
+                dd_out.ptr(), dq_in.ptr(), dk_in.ptr(), dv_in.ptr(), dout.ptr(), dlse.ptr(),
+                b, t, h, hd, true, Some(dvl.ptr()), t, scale, ddq.ptr(), ddk.ptr(), ddv.ptr(),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_flash_prefill_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_flash_prefill_bwd_dq", "op", &download_bf16(&ddq)?, &ref_dq, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_flash_prefill_bwd_dk", "op", &download_f32(&ddk)?, &ref_dk, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_flash_prefill_bwd_dv", "op", &download_f32(&ddv)?, &ref_dv, TOL_BF16_BWD));
+    }
+    {
+        let (b, h, cap, hd, splits) = (2usize, 2usize, 10usize, 16usize, 2usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let q_step = fill_uniform(&mut rng, b * h * hd, 0.5);
+        let kc = fill_uniform(&mut rng, b * h * cap * hd, 0.5);
+        let vc = fill_uniform(&mut rng, b * h * cap * hd, 0.5);
+        let d_out = fill_uniform(&mut rng, b * h * hd, 0.3);
+        let pos_u = vec![7usize, 4usize];
+        let pos_i = vec![7i32, 4i32];
+        let mut ref_out = vec![0.0f32; q_step.len()];
+        let mut ref_lse = vec![0.0f32; b * h];
+        let mut ref_dq = vec![0.0f32; q_step.len()];
+        let mut ref_dk = vec![0.0f32; kc.len()];
+        let mut ref_dv = vec![0.0f32; vc.len()];
+        cpu.attn_step_fwd(&q_step, &kc, &vc, b, cap, h, hd, &pos_u, &mut ref_out, &mut ref_lse)?;
+        cpu.attn_step_bwd(
+            &d_out, &q_step, &kc, &vc, &ref_out, &ref_lse, b, cap, h, hd, &pos_u,
+            &mut ref_dq, &mut ref_dk, &mut ref_dv,
+        )?;
+        let dqs = upload_bf16(&stream, &q_step)?;
+        let dkc = upload_bf16(&stream, &kc)?;
+        let dvc = upload_bf16(&stream, &vc)?;
+        let ddout = upload_bf16(&stream, &d_out)?;
+        let dpos = upload_i32(&stream, &pos_i)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), q_step.len())?;
+        let dlse = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * h)?;
+        let pout = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * h * splits * hd)?;
+        let plse = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * h * splits)?;
+        let ddq = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), q_step.len())?;
+        let dqp = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * h * splits * hd)?;
+        let ddk = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), kc.len())?;
+        let ddv = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), vc.len())?;
+        // SAFETY: Buffers match documented step-attention split-K shapes.
+        unsafe {
+            gpu.launch_flash_attn_step_fwd(
+                dqs.ptr(), None, None, dkc.ptr(), dvc.ptr(), dpos.ptr(), None, b, cap, h, hd,
+                splits, scale, dout.ptr(), dlse.ptr(), Some(pout.ptr()), Some(plse.ptr()),
+            )?;
+            gpu.launch_flash_attn_step_bwd(
+                ddout.ptr(), dqs.ptr(), dkc.ptr(), dvc.ptr(), dout.ptr(), dlse.ptr(), dpos.ptr(),
+                None, b, cap, h, hd, splits, scale, ddq.ptr(), Some(dqp.ptr()), ddk.ptr(), ddv.ptr(),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_flash_step_splitk_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_flash_step_splitk_bwd_dq", "op", &download_bf16(&ddq)?, &ref_dq, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_flash_step_splitk_bwd_dk", "op", &download_f32(&ddk)?, &ref_dk, TOL_BF16_BWD));
+    }
+    {
+        let (b, h, tq, mkv, hd) = (2usize, 2usize, 6usize, 4usize, 16usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let q = fill_uniform(&mut rng, b * h * tq * hd, 0.5);
+        let k = fill_uniform(&mut rng, b * h * mkv * hd, 0.5);
+        let v = fill_uniform(&mut rng, b * h * mkv * hd, 0.5);
+        let d_out = fill_uniform(&mut rng, b * h * tq * hd, 0.3);
+        let mut ref_out = vec![0.0f32; q.len()];
+        let mut ref_lse = vec![0.0f32; b * h * tq];
+        let mut ref_dq = vec![0.0f32; q.len()];
+        let mut ref_dk = vec![0.0f32; k.len()];
+        let mut ref_dv = vec![0.0f32; v.len()];
+        cpu.cross_attn_fwd(&q, &k, &v, b, tq, mkv, h, hd, &mut ref_out, &mut ref_lse)?;
+        cpu.cross_attn_bwd(
+            &d_out, &q, &k, &v, &ref_out, &ref_lse, b, tq, mkv, h, hd, &mut ref_dq, &mut ref_dk,
+            &mut ref_dv,
+        )?;
+        let dq_in = upload_bf16(&stream, &q)?;
+        let dk_in = upload_bf16(&stream, &k)?;
+        let dv_in = upload_bf16(&stream, &v)?;
+        let ddout = upload_bf16(&stream, &d_out)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), q.len())?;
+        let dlse = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * h * tq)?;
+        let ddq = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), q.len())?;
+        let ddk = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), k.len())?;
+        let ddv = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), v.len())?;
+        // SAFETY: Buffers match cross-attention BHSD shapes.
+        unsafe {
+            gpu.launch_cross_attn_fwd(
+                dq_in.ptr(), dk_in.ptr(), dv_in.ptr(), b, tq, mkv, h, hd, scale, dout.ptr(),
+                dlse.ptr(),
+            )?;
+            gpu.launch_cross_attn_bwd(
+                ddout.ptr(), dq_in.ptr(), dk_in.ptr(), dv_in.ptr(), dout.ptr(), dlse.ptr(),
+                b, tq, mkv, h, hd, scale, ddq.ptr(), ddk.ptr(), ddv.ptr(),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_cross_attn_fwd", "op", &download_bf16(&dout)?, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_cross_attn_bwd_dq", "op", &download_bf16(&ddq)?, &ref_dq, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_cross_attn_bwd_dk", "op", &download_f32(&ddk)?, &ref_dk, TOL_BF16_BWD));
+    }
+
+    // 7. FP32 Loss kernels + MetricsDevBuf accumulation.
+    gpu.metrics.zero_async()?;
+    let expected_ce_metric: f32;
+    let expected_sst_metric: f32;
+    let expected_infonce_metric: f32;
+    {
+        let (n_tok, vocab) = (6usize, 64usize);
+        let logits = fill_uniform(&mut rng, n_tok * vocab, 3.0);
+        let targets = vec![3i32, IGNORE_INDEX, 19, 63, IGNORE_INDEX, 0];
+        let (ref_loss, ref_vc, ref_dl) =
+            chunked_cross_entropy_fwd_bwd(&logits, &targets, vocab, 0.05, 2);
+        expected_ce_metric = ref_loss;
+
+        let dlogits = upload_f32(&stream, &logits)?;
+        let dtgt = upload_i32(&stream, &targets)?;
+        let dloss = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        let dvc = DeviceBuf::<i32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n_tok, vocab]` FP32 and `[n_tok]` i32; alias d_logits == logits.
+        unsafe {
+            gpu.launch_chunked_ce_fwd_bwd(
+                dlogits.ptr(), dtgt.ptr(), n_tok, vocab, IGNORE_INDEX, 0.05, 1.0,
+                dlogits.ptr(), Some(dloss.ptr()), Some(dvc.ptr()),
+                Some(&gpu.metrics), Some(MetricSlot::CeLoss), Some(MetricSlot::ValidTokens),
+            )?;
+        }
+        let loss_h = download_f32(&dloss)?;
+        let mut vc_h = [0i32; 1];
+        dvc.download(&mut vc_h)?;
+        rows.push(SelfTestRow::from_slices("cuda_ce_inplace_loss", "loss", &loss_h, &[ref_loss], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_ce_inplace_grad", "loss", &download_f32(&dlogits)?, &ref_dl, TOL_FP32));
+        rows.push(SelfTestRow::from_finite_diff("cuda_ce_valid_count", "loss", (vc_h[0] - ref_vc as i32).abs() as f32, true, 0.5));
+
+        // All-ignored case.
+        let dtgt_ig = upload_i32(&stream, &[IGNORE_INDEX; 6])?;
+        let ddl_ig = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n_tok * vocab)?;
+        let dloss_ig = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        let dvc_ig = DeviceBuf::<i32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Valid shapes for all-ignored CE test.
+        unsafe {
+            gpu.launch_chunked_ce_fwd_bwd(
+                dlogits.ptr(), dtgt_ig.ptr(), n_tok, vocab, IGNORE_INDEX, 0.05, 1.0,
+                ddl_ig.ptr(), Some(dloss_ig.ptr()), Some(dvc_ig.ptr()), None, None, None,
+            )?;
+        }
+        let dl_ig_h = download_f32(&ddl_ig)?;
+        let loss_ig_h = download_f32(&dloss_ig)?;
+        let mut vc_ig_h = [0i32; 1];
+        dvc_ig.download(&mut vc_ig_h)?;
+        rows.push(SelfTestRow::from_slices(
+            "cuda_ce_all_ignored",
+            "loss",
+            &dl_ig_h,
+            &vec![0.0f32; dl_ig_h.len()],
+            if loss_ig_h[0] == 0.0 && vc_ig_h[0] == 0 { TOL_FP32 } else { 0.0 },
+        ));
+    }
+    {
+        let (r, d) = (8usize, 16usize);
+        let pred = fill_uniform(&mut rng, r * d, 1.0);
+        let tgt = fill_uniform(&mut rng, r * d, 1.0);
+        let mask_b = [true, false, true, true, false, true, true, false];
+        let mask_u: Vec<u8> = mask_b.iter().map(|&v| u8::from(v)).collect();
+        let (ref_loss, ref_cos, ref_dp) = cosine_sst_fwd_bwd(
+            &Tensor::from_vec(vec![r, d], pred.clone())?,
+            &Tensor::from_vec(vec![r, d], tgt.clone())?,
+            Some(&mask_b),
+            2.5,
+        );
+        expected_sst_metric = ref_loss;
+        let dp_in = upload_f32(&stream, &pred)?;
+        let dt_in = upload_f32(&stream, &tgt)?;
+        let dm = upload_u8(&stream, &mask_u)?;
+        let dd_p = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let dloss = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        let dcos = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[r, d]` FP32 and `[r]` u8 mask.
+        unsafe {
+            gpu.launch_cosine_sst_fwd_bwd(
+                dp_in.ptr(), dt_in.ptr(), Some(dm.ptr()), r, d, 2.5, 1e-8, dd_p.ptr(),
+                Some(dloss.ptr()), Some(dcos.ptr()), Some(&gpu.metrics), Some(MetricSlot::PrefixLoss),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_cosine_sst_loss", "loss", &download_f32(&dloss)?, &[ref_loss], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_cosine_sst_cos", "loss", &download_f32(&dcos)?, &[ref_cos], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_cosine_sst_grad", "loss", &download_f32(&dd_p)?, &ref_dp.data, TOL_FP32));
+
+        let (ref_anc, ref_anc_g) = latent_anchor_fwd_bwd(
+            &Tensor::from_vec(vec![r, d], pred.clone())?,
+            &Tensor::from_vec(vec![r, d], tgt.clone())?,
+        );
+        let danc_l = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        let danc_g = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        // SAFETY: Buffers match `[r, d]` FP32.
+        unsafe {
+            gpu.launch_latent_anchor_fwd_bwd(
+                dp_in.ptr(), dt_in.ptr(), r, d, 1.0, 1e-8, danc_g.ptr(),
+                Some(danc_l.ptr()), None, None,
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_latent_anchor_loss", "loss", &download_f32(&danc_l)?, &[ref_anc], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_latent_anchor_grad", "loss", &download_f32(&danc_g)?, &ref_anc_g.data, TOL_FP32));
+    }
+    {
+        let (n, d, slices, knots, t_max) = (12usize, 16usize, 10usize, 17usize, 3.0f32);
+        let z = fill_uniform(&mut rng, n * d, 0.7);
+        let dirs = fill_uniform(&mut rng, d * slices, 1.0);
+        let mask_b = [true, true, false, true, true, true, false, true, true, false, true, true];
+        let mask_u: Vec<u8> = mask_b.iter().map(|&v| u8::from(v)).collect();
+        let (ref_sl, ref_sg) = sigreg_fwd_bwd(&z, n, d, Some(&mask_b), &dirs, slices, knots, t_max);
+        let dz_in = upload_f32(&stream, &z)?;
+        let ddirs = upload_f32(&stream, &dirs)?;
+        let dm = upload_u8(&stream, &mask_u)?;
+        let ddz = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n * d)?;
+        let dl = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n, d]`, `[d, slices]`, `[n]`.
+        unsafe {
+            gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                dz_in.ptr(), Some(dm.ptr()), ddirs.ptr(), n, d, slices, knots, t_max, 1.0,
+                ddz.ptr(), Some(dl.ptr()), None, None,
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_sigreg_loss", "loss", &download_f32(&dl)?, &[ref_sl], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_sigreg_grad", "loss", &download_f32(&ddz)?, &ref_sg, TOL_FP32));
+
+        let (ref_vl, ref_vg) = vicreg_unif_fwd_bwd(&z, n, d, Some(&mask_b), 25.0, 25.0, 1.0);
+        let ddz_v = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n * d)?;
+        let dl_v = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n, d]` FP32 and `[n]` u8 mask.
+        unsafe {
+            gpu.launch_vicreg_unif_fwd_bwd(
+                dz_in.ptr(), Some(dm.ptr()), n, d, 25.0, 25.0, 1.0, ddz_v.ptr(), Some(dl_v.ptr()),
+                None, None,
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_vicreg_unif_loss", "loss", &download_f32(&dl_v)?, &[ref_vl], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_vicreg_unif_grad", "loss", &download_f32(&ddz_v)?, &ref_vg, TOL_FP32));
+    }
+    // Multi-tile + N > 512 subsampling + pre-existing `d_z` accumulation parity check.
+    {
+        let (n, d) = (600usize, 68usize);
+        let z = fill_uniform(&mut rng, n * d, 0.5);
+        let mask_b: Vec<bool> = (0..n).map(|i| i % 7 != 0).collect();
+        let mask_u: Vec<u8> = mask_b.iter().map(|&v| u8::from(v)).collect();
+        let d_z_init = fill_uniform(&mut rng, n * d, 0.25);
+        let (ref_vl, ref_vg) = vicreg_unif_fwd_bwd(&z, n, d, Some(&mask_b), 0.35, 0.02, 0.15);
+        let ref_vg_accum: Vec<f32> = d_z_init
+            .iter()
+            .zip(ref_vg.iter())
+            .map(|(&a, &b)| a + b)
+            .collect();
+        let dz_in = upload_f32(&stream, &z)?;
+        let dm = upload_u8(&stream, &mask_u)?;
+        let ddz_v = upload_f32(&stream, &d_z_init)?;
+        let dl_v = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n, d]` FP32 and `[n]` u8 mask.
+        unsafe {
+            gpu.launch_vicreg_unif_fwd_bwd(
+                dz_in.ptr(), Some(dm.ptr()), n, d, 0.35, 0.02, 0.15, ddz_v.ptr(), Some(dl_v.ptr()),
+                None, None,
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_vicreg_large_loss", "loss", &download_f32(&dl_v)?, &[ref_vl], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_vicreg_large_grad_accum", "loss", &download_f32(&ddz_v)?, &ref_vg_accum, TOL_FP32));
+    }
+    {
+        let (b, max_len, m, d) = (4usize, 7usize, 4usize, 16usize);
+        let z_ans = fill_uniform(&mut rng, b * max_len * d, 0.8);
+        let lens_u = vec![7usize, 3, 5, 1];
+        let lens_i = vec![7i32, 3, 5, 1];
+        let ref_pool = adaptive_avg_pool1d_varlen_fwd(&z_ans, &lens_u, m, d);
+        let dz_ans = upload_f32(&stream, &z_ans)?;
+        let dlens = upload_i32(&stream, &lens_i)?;
+        let dpool = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * m * d)?;
+        // SAFETY: Buffers match `[b, max_len, d]`, `[b]`, `[b, m, d]`.
+        unsafe {
+            gpu.launch_adaptive_avg_pool1d_varlen_fwd(
+                dz_ans.ptr(), dlens.ptr(), b, max_len, m, d, 1e-6, dpool.ptr(),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_adaptive_pool_fwd", "loss", &download_f32(&dpool)?, &ref_pool, TOL_FP32));
+
+        let p_roll = fill_uniform(&mut rng, b * m * d, 0.8);
+        let (ref_il, ref_ig) = infonce_fwd_bwd(&p_roll, &ref_pool, b, m, d, 0.07);
+        expected_infonce_metric = ref_il;
+        let dp_roll = upload_f32(&stream, &p_roll)?;
+        let dd_p = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * m * d)?;
+        let dl_i = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[b, m, d]` FP32.
+        unsafe {
+            gpu.launch_infonce_fwd_bwd(
+                dp_roll.ptr(), dpool.ptr(), b, m, d, 0.07, 1e-12, 1.0, dd_p.ptr(),
+                Some(dl_i.ptr()), Some(&gpu.metrics), Some(MetricSlot::InfoNceLoss),
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_infonce_loss", "loss", &download_f32(&dl_i)?, &[ref_il], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_infonce_grad", "loss", &download_f32(&dd_p)?, &ref_ig, TOL_FP32));
+    }
+    {
+        let m_host = gpu.metrics.read_host()?;
+        let got = [
+            m_host[MetricSlot::CeLoss as usize],
+            m_host[MetricSlot::ValidTokens as usize],
+            m_host[MetricSlot::PrefixLoss as usize],
+            m_host[MetricSlot::InfoNceLoss as usize],
+        ];
+        let exp = [expected_ce_metric, 4.0, expected_sst_metric, expected_infonce_metric];
+        rows.push(SelfTestRow::from_slices("cuda_metrics_dev_buf", "loss", &got, &exp, TOL_FP32));
+    }
+
+    // 8. Optimizer & EMA kernels.
+    {
+        let n = 64usize;
+        let mut p = fill_uniform(&mut rng, n, 1.0);
+        let mut g = fill_uniform(&mut rng, n, 2.0);
+        let m_init = fill_uniform(&mut rng, n, 0.2);
+        let v_init: Vec<f32> = fill_uniform(&mut rng, n, 0.2).into_iter().map(|v| v.abs() + 0.01).collect();
+
+        let dp = upload_f32(&stream, &p)?;
+        let dp_bf16 = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let dg = upload_f32(&stream, &g)?;
+        let dm = upload_f32(&stream, &m_init)?;
+        let dv = upload_f32(&stream, &v_init)?;
+        let dnorm_sq = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+
+        let mut g_slices = [g.as_mut_slice()];
+        let ref_norm = clip_grad_norm(&mut g_slices, 1.0);
+        let mut st = AdamWState {
+            step: 3,
+            steps: vec![3],
+            meta: vec![ParamGroupMeta {
+                lr_scale: 1.0,
+                weight_decay: 0.1,
+            }],
+            m: vec![m_init.clone()],
+            v: vec![v_init.clone()],
+        };
+        {
+            let g_ref = [g.as_slice()];
+            let mut p_mut = [p.as_mut_slice()];
+            adamw_step(&mut p_mut, &g_ref, &mut st, 1.0, 1e-3);
+        }
+
+        // SAFETY: Buffers hold `n` elements (and 1 scalar for `dnorm_sq`).
+        unsafe {
+            gpu.launch_global_grad_norm_sq(dg.ptr(), n, dnorm_sq.ptr())?;
+            gpu.launch_grad_clip_scale(dg.ptr(), n, dnorm_sq.ptr(), 1.0, 1e-6)?;
+            gpu.launch_adamw_step_and_cast_bf16(
+                dp.ptr(), Some(dp_bf16.ptr()), dg.ptr(), dm.ptr(), dv.ptr(), n,
+                1e-3, 0.9, 0.95, 1e-8, 0.1, 4,
+            )?;
+        }
+        let nsq_h = download_f32(&dnorm_sq)?;
+        rows.push(SelfTestRow::from_slices("cuda_grad_norm_sq", "optim", &[nsq_h[0].sqrt()], &[ref_norm], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_grad_clip_scale", "optim", &download_f32(&dg)?, &g, TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_adamw_param_f32", "optim", &download_f32(&dp)?, &p, TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_adamw_m_f32", "optim", &download_f32(&dm)?, &st.m[0], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_adamw_v_f32", "optim", &download_f32(&dv)?, &st.v[0], TOL_FP32));
+        let exp_bf16: Vec<f32> = p.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        rows.push(SelfTestRow::from_slices("cuda_adamw_shadow_bf16", "optim", &download_bf16(&dp_bf16)?, &exp_bf16, TOL_FP32));
+
+        let mut tgt = fill_uniform(&mut rng, n, 1.0);
+        let dtgt = upload_f32(&stream, &tgt)?;
+        let dtgt_bf16 = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        ema_update_backbone(&[("w", p.as_slice())], &mut [("w", tgt.as_mut_slice())], 0.99);
+        // SAFETY: Buffers hold `n` elements.
+        unsafe {
+            gpu.launch_ema_update(dp.ptr(), dtgt.ptr(), Some(dtgt_bf16.ptr()), n, 0.99)?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_ema_update_f32", "optim", &download_f32(&dtgt)?, &tgt, TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_ema_update_bf16", "optim", &download_bf16(&dtgt_bf16)?, &tgt, TOL_BF16_FWD));
+    }
+
+    // 9. Device glue kernel smoke/parity checks (all 14 kernels).
+    {
+        let n = 48usize;
+        let a = fill_uniform(&mut rng, n, 1.0);
+        let b = fill_uniform(&mut rng, n, 1.0);
+        let da_f32 = upload_f32(&stream, &a)?;
+        let da_bf16 = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let db_bf16 = upload_bf16(&stream, &b)?;
+        let db_f32 = upload_f32(&stream, &b)?;
+        let dout_bf16 = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let dout_f32 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n)?;
+        let dround_f32 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n)?;
+        // SAFETY: All buffers hold `n` elements.
+        unsafe {
+            gpu.launch_f32_to_bf16(da_f32.ptr(), n, da_bf16.ptr())?;
+            gpu.launch_bf16_to_f32(da_bf16.ptr(), n, dround_f32.ptr())?;
+            gpu.launch_add_bf16(da_bf16.ptr(), db_bf16.ptr(), n, dout_bf16.ptr())?;
+            gpu.launch_add_scaled_f32_to_bf16(dout_bf16.ptr(), db_f32.ptr(), -0.5, n, dout_bf16.ptr())?;
+            gpu.launch_add_scaled_f32(dout_f32.ptr(), da_f32.ptr(), 2.0, n)?;
+        }
+        let exp_cast: Vec<f32> = a.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        rows.push(SelfTestRow::from_slices("cuda_glue_cast_roundtrip", "op", &download_f32(&dround_f32)?, &exp_cast, TOL_FP32));
+        let exp_add_s: Vec<f32> = a.iter().map(|&v| 2.0 * v).collect();
+        rows.push(SelfTestRow::from_slices("cuda_glue_add_scaled_f32", "op", &download_f32(&dout_f32)?, &exp_add_s, TOL_FP32));
+        let exp_add_bf16: Vec<f32> = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| bf16::from_f32(bf16::from_f32(bf16::from_f32(x).to_f32() + bf16::from_f32(y).to_f32()).to_f32() - 0.5 * y).to_f32())
+            .collect();
+        rows.push(SelfTestRow::from_slices("cuda_glue_add_bf16_scaled", "op", &download_bf16(&dout_bf16)?, &exp_add_bf16, TOL_BF16_FWD));
+
+        let (bs, t, h, hd) = (2usize, 3usize, 2usize, 4usize);
+        let total = bs * t * h * hd;
+        let bshd = fill_uniform(&mut rng, total, 1.0);
+        let d_bshd = upload_bf16(&stream, &bshd)?;
+        let d_bhsd = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), total)?;
+        let d_back = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), total)?;
+        // SAFETY: Buffers hold `bs * t * h * hd` BF16 elements.
+        unsafe {
+            gpu.launch_bshd_to_bhsd_bf16(d_bshd.ptr(), bs, t, h, hd, d_bhsd.ptr())?;
+            gpu.launch_bhsd_to_bshd_bf16(d_bhsd.ptr(), bs, h, t, hd, d_back.ptr())?;
+        }
+        let exp_bshd: Vec<f32> = bshd.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        rows.push(SelfTestRow::from_slices("cuda_glue_bshd_bhsd_roundtrip", "op", &download_bf16(&d_back)?, &exp_bshd, TOL_FP32));
+
+        let (cap, vlen) = (5usize, 3usize);
+        let kv_src = fill_uniform(&mut rng, bs * h * cap * hd, 1.0);
+        let d_kv_src = upload_f32(&stream, &kv_src)?;
+        let d_kv_dst = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), bs * h * cap * hd)?;
+        let d_rlens = upload_i32(&stream, &[3i32, 2i32])?;
+        let d_sliced = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), bs * vlen * h * hd)?;
+        // SAFETY: Buffers match `[bs, h, cap, hd]` / `[bs, vlen, h*hd]`.
+        unsafe {
+            gpu.launch_accumulate_kv_prefix_f32(
+                d_kv_dst.ptr(), d_kv_src.ptr(), bs, h, cap, cap, vlen, hd, Some(d_rlens.ptr()),
+            )?;
+            gpu.launch_bhsd_f32_to_bshd_bf16(
+                d_kv_dst.ptr(), bs, h, cap, vlen, hd, Some(d_rlens.ptr()), d_sliced.ptr(),
+            )?;
+        }
+        let sliced_h = download_bf16(&d_sliced)?;
+        let row_lens_h = [3usize, 2usize];
+        let mut exp_sliced = vec![0.0f32; bs * vlen * h * hd];
+        for (bi, &row_len) in row_lens_h.iter().enumerate().take(bs) {
+            let limit = row_len.min(vlen);
+            for hi in 0..h {
+                for ti in 0..limit {
+                    for di in 0..hd {
+                        let src_idx = ((bi * h + hi) * cap + ti) * hd + di;
+                        let dst_idx = (bi * vlen + ti) * (h * hd) + hi * hd + di;
+                        exp_sliced[dst_idx] = bf16::from_f32(kv_src[src_idx]).to_f32();
+                    }
+                }
+            }
+        }
+        rows.push(SelfTestRow::from_slices("cuda_glue_kv_prefix_slice", "op", &sliced_h, &exp_sliced, TOL_FP32));
+
+        let d_pref = upload_bf16(&stream, &bshd)?;
+        let d_t0s = upload_i32(&stream, &[2i32, 3i32])?;
+        let d_zcur = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), bs * h * hd)?;
+        let d_dpref = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), bs * t * h * hd)?;
+        // SAFETY: Buffers match `[bs, t, h*hd]` and `[bs, h*hd]`.
+        unsafe {
+            gpu.launch_gather_prefix_last_bf16(d_pref.ptr(), d_t0s.ptr(), bs, t, h * hd, d_zcur.ptr())?;
+            gpu.launch_scatter_add_prefix_last_bf16(d_zcur.ptr(), d_t0s.ptr(), bs, t, h * hd, d_dpref.ptr())?;
+        }
+        let dpref_h = download_bf16(&d_dpref)?;
+        let zcur_h = download_bf16(&d_zcur)?;
+        let d_w = h * hd;
+        let t0s_h = [2usize, 3usize];
+        let mut exp_zcur = vec![0.0f32; bs * d_w];
+        let mut exp_dpref = vec![0.0f32; bs * t * d_w];
+        for (bi, &t0) in t0s_h.iter().enumerate().take(bs) {
+            let pos = t0 - 1;
+            let src_off = (bi * t + pos) * d_w;
+            let z_off = bi * d_w;
+            for j in 0..d_w {
+                let v = bf16::from_f32(bshd[src_off + j]).to_f32();
+                exp_zcur[z_off + j] = v;
+                exp_dpref[src_off + j] = v;
+            }
+        }
+        let (zg_err, zg_fin) = max_abs_diff_slice(&zcur_h, &exp_zcur);
+        let (dp_err, dp_fin) = max_abs_diff_slice(&dpref_h, &exp_dpref);
+        rows.push(SelfTestRow::from_finite_diff("cuda_glue_gather_scatter_last", "op", zg_err.max(dp_err), zg_fin && dp_fin, TOL_FP32));
+
+        let pm_h = [1u8, 0, 1, 1, 0, 0];
+        let d_xdrop = upload_bf16(&stream, &bshd)?;
+        let d_xdrop2 = upload_bf16(&stream, &bshd)?;
+        let d_pm = upload_u8(&stream, &pm_h)?;
+        let d_dm = DeviceBuf::<u8>::alloc_zeroed(Rc::clone(&stream), bs * t)?;
+        let d_dm2 = DeviceBuf::<u8>::alloc_zeroed(Rc::clone(&stream), bs * t)?;
+        // SAFETY: Buffers match `[bs * t, d_w]` and `[bs * t]`.
+        unsafe {
+            gpu.launch_context_dropout_bf16(
+                d_xdrop.ptr(), Some(d_pm.ptr()), None, Some(d_dm.ptr()), bs, t, d_w, 0.5, 42, 1, 0,
+            )?;
+            gpu.launch_context_dropout_bf16(
+                d_xdrop2.ptr(), Some(d_pm.ptr()), None, Some(d_dm2.ptr()), bs, t, d_w, 0.5, 42, 1, 0,
+            )?;
+        }
+        let xdrop_h = download_bf16(&d_xdrop)?;
+        let xdrop2_h = download_bf16(&d_xdrop2)?;
+        let mut dm_h = vec![0u8; bs * t];
+        let mut dm2_h = vec![0u8; bs * t];
+        d_dm.download(&mut dm_h)?;
+        d_dm2.download(&mut dm2_h)?;
+        let mut drop_ok = all_finite(&xdrop_h) && dm_h == dm2_h && xdrop_h == xdrop2_h;
+        let mut drop_max_err = 0.0f32;
+        for idx in 0..(bs * t) {
+            let off = idx * d_w;
+            if pm_h[idx] == 0 {
+                if dm_h[idx] != 0 {
+                    drop_ok = false;
+                }
+                let (err, fin) = max_abs_diff_slice(&xdrop_h[off..off + d_w], &exp_bshd[off..off + d_w]);
+                drop_ok &= fin;
+                drop_max_err = drop_max_err.max(err);
+            } else if dm_h[idx] != 0 {
+                for &v in &xdrop_h[off..off + d_w] {
+                    drop_max_err = drop_max_err.max(v.abs());
+                }
+            } else {
+                let (err, fin) = max_abs_diff_slice(&xdrop_h[off..off + d_w], &exp_bshd[off..off + d_w]);
+                drop_ok &= fin;
+                drop_max_err = drop_max_err.max(err);
+            }
+        }
+        rows.push(SelfTestRow::from_finite_diff("cuda_glue_context_dropout", "op", drop_max_err, drop_ok, TOL_FP32));
+
+        let (m_s, dim_s) = (2usize, 4usize);
+        let z_mid = fill_uniform(&mut rng, bs * m_s * dim_s, 1.0);
+        let p_ro = fill_uniform(&mut rng, bs * m_s * dim_s, 1.0);
+        let d_zm = upload_bf16(&stream, &z_mid)?;
+        let d_pr = upload_bf16(&stream, &p_ro)?;
+        let d_packed = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), bs * 2 * m_s * dim_s)?;
+        let d_packed_f32 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), bs * 2 * m_s * dim_s)?;
+        let d_um = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), bs * m_s * dim_s)?;
+        let d_up = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), bs * m_s * dim_s)?;
+        // SAFETY: Buffers match `[bs, m_s, dim_s]` and `[bs, 2*m_s, dim_s]`.
+        unsafe {
+            gpu.launch_pack_multilayer_bf16(d_zm.ptr(), d_pr.ptr(), bs, m_s, dim_s, d_packed.ptr())?;
+            gpu.launch_bf16_to_f32(d_packed.ptr(), bs * 2 * m_s * dim_s, d_packed_f32.ptr())?;
+            gpu.launch_unpack_multilayer_grad(d_packed_f32.ptr(), bs, m_s, dim_s, d_um.ptr(), d_up.ptr())?;
+        }
+        let exp_zm: Vec<f32> = z_mid.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let exp_pr: Vec<f32> = p_ro.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let (dm_err, fm) = max_abs_diff_slice(&download_f32(&d_um)?, &exp_zm);
+        let (dp_err, fp) = max_abs_diff_slice(&download_f32(&d_up)?, &exp_pr);
+        rows.push(SelfTestRow::from_finite_diff("cuda_glue_pack_unpack_ml", "op", dm_err.max(dp_err), fm && fp, TOL_FP32));
+    }
+
+    // 10. Review Focus #5 Stress Cases on GPU.
+    {
+        let (r, d) = (2usize, 16usize);
+        let mut x = vec![0.0f32; r * d];
+        for (j, slot) in x.iter_mut().enumerate().take(d) {
+            *slot = 1e-8f32 * ((j + 1) as f32);
+        }
+        let w = vec![1.0f32; d];
+        let d_out = fill_uniform(&mut rng, r * d, 0.5);
+        let dx_in = upload_bf16(&stream, &x)?;
+        let dw_in = upload_f32(&stream, &w)?;
+        let dd_out = upload_bf16(&stream, &d_out)?;
+        let dout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let dro = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let dinv = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r)?;
+        let dln = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), r)?;
+        let ddx = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), r * d)?;
+        let ddw = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), d)?;
+        // SAFETY: Buffers match `[r, d]`, `[d]`, `[r]`.
+        unsafe {
+            gpu.launch_hybridnorm_fwd(
+                dx_in.ptr(), dw_in.ptr(), r, d, eps, dout.ptr(), dro.ptr(), dinv.ptr(), dln.ptr(),
+            )?;
+            gpu.launch_hybridnorm_bwd(
+                dd_out.ptr(), dx_in.ptr(), dw_in.ptr(), dro.ptr(), dinv.ptr(), dln.ptr(), r, d,
+                eps, ddx.ptr(), ddw.ptr(),
+            )?;
+        }
+        let x_q: Vec<f32> = x.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let d_out_q: Vec<f32> = d_out.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let mut ref_out = vec![0.0f32; r * d];
+        let mut ref_ro = vec![0.0f32; r * d];
+        let mut ref_inv = vec![0.0f32; r];
+        let mut ref_ln = vec![0.0f32; r];
+        let mut ref_dx = vec![0.0f32; r * d];
+        let mut ref_dw = vec![0.0f32; d];
+        cpu.hybridnorm_fwd(
+            &x_q, &w, r, d, eps, &mut ref_out, &mut ref_ro, &mut ref_inv, &mut ref_ln,
+        )?;
+        cpu.hybridnorm_bwd(
+            &d_out_q, &x_q, &w, &ref_ro, &ref_inv, &ref_ln, r, d, eps, &mut ref_dx, &mut ref_dw,
+        )?;
+        let out_h = download_bf16(&dout)?;
+        let ro_h = download_f32(&dro)?;
+        let inv_h = download_f32(&dinv)?;
+        let ln_h = download_f32(&dln)?;
+        let dx_h = download_bf16(&ddx)?;
+        let dw_h = download_f32(&ddw)?;
+        // BF16 outputs on near-zero/exact-zero rows reach ~5e8 (BF16 ULP ~4e6), so check
+        // relative error against CPU ref alongside strict FP32 checks on FP32 buffers.
+        let mut dx_rel_err = 0.0f32;
+        let mut dx_fin = dx_h.len() == ref_dx.len();
+        if dx_fin {
+            for (&a, &b) in dx_h.iter().zip(ref_dx.iter()) {
+                if !a.is_finite() || !b.is_finite() {
+                    dx_fin = false;
+                    dx_rel_err = f32::INFINITY;
+                    break;
+                }
+                dx_rel_err = dx_rel_err.max((a - b).abs() / b.abs().max(1.0));
+            }
+        }
+        let mut inv_rel_err = 0.0f32;
+        let mut inv_fin = inv_h.len() == ref_inv.len();
+        if inv_fin {
+            for (&a, &b) in inv_h.iter().zip(ref_inv.iter()) {
+                if !a.is_finite() || !b.is_finite() {
+                    inv_fin = false;
+                    inv_rel_err = f32::INFINITY;
+                    break;
+                }
+                inv_rel_err = inv_rel_err.max((a - b).abs() / b.abs().max(1.0));
+            }
+        }
+        rows.push(SelfTestRow::from_slices("cuda_stress_hybridnorm_zero_out", "stress", &out_h, &ref_out, TOL_BF16_FWD));
+        rows.push(SelfTestRow::from_slices("cuda_stress_hybridnorm_zero_ro", "stress", &ro_h, &ref_ro, TOL_FP32));
+        rows.push(SelfTestRow::from_finite_diff("cuda_stress_hybridnorm_zero_inv", "stress", inv_rel_err, inv_fin, TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_stress_hybridnorm_zero_ln", "stress", &ln_h, &ref_ln, TOL_FP32));
+        rows.push(SelfTestRow::from_finite_diff("cuda_stress_hybridnorm_zero_dx", "stress", dx_rel_err, dx_fin, TOL_BF16_BWD));
+        rows.push(SelfTestRow::from_slices("cuda_stress_hybridnorm_zero_dw", "stress", &dw_h, &ref_dw, TOL_FP32));
+    }
+    {
+        let (n_tok, vocab) = (4usize, 32usize);
+        let mut logits = vec![-80.0f32; n_tok * vocab];
+        logits[0] = 80.0;
+        logits[vocab + 7] = 80.0;
+        logits[2 * vocab + 3] = 80.0;
+        logits[3 * vocab + 31] = 80.0;
+        let targets = vec![0i32, 0, IGNORE_INDEX, 31];
+        let (ref_loss, _ref_vc, ref_dl) =
+            chunked_cross_entropy_fwd_bwd(&logits, &targets, vocab, 0.05, 2);
+        let dlogits = upload_f32(&stream, &logits)?;
+        let dtgt = upload_i32(&stream, &targets)?;
+        let ddl = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n_tok * vocab)?;
+        let dloss = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n_tok, vocab]` FP32 and `[n_tok]` i32.
+        unsafe {
+            gpu.launch_chunked_ce_fwd_bwd(
+                dlogits.ptr(), dtgt.ptr(), n_tok, vocab, IGNORE_INDEX, 0.05, 1.0,
+                ddl.ptr(), Some(dloss.ptr()), None, None, None, None,
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_stress_ce_pm80_loss", "stress", &download_f32(&dloss)?, &[ref_loss], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_stress_ce_pm80_grad", "stress", &download_f32(&ddl)?, &ref_dl, TOL_FP32));
+    }
+    {
+        let (n, d) = (8usize, 16usize);
+        let mut z_same = vec![0.0f32; n * d];
+        for r in 0..n {
+            z_same[r * d] = 1.0;
+        }
+        let z_zero = vec![0.0f32; n * d];
+        let dirs = fill_uniform(&mut rng, d * 8, 1.0);
+        let (ref_sl, ref_sg) = sigreg_fwd_bwd(&z_same, n, d, None, &dirs, 8, 17, 3.0);
+        let (ref_vl, ref_vg) = vicreg_unif_fwd_bwd(&z_same, n, d, None, 25.0, 25.0, 1.5);
+        let (ref_zl, ref_zg) = vicreg_unif_fwd_bwd(&z_zero, n, d, None, 25.0, 25.0, 1.5);
+
+        let dz_s = upload_f32(&stream, &z_same)?;
+        let dz_z = upload_f32(&stream, &z_zero)?;
+        let ddirs = upload_f32(&stream, &dirs)?;
+        let dg_s = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n * d)?;
+        let dl_s = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        let dg_v = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n * d)?;
+        let dl_v = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        let dg_vz = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n * d)?;
+        let dl_vz = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n, d]` and `[d, 8]`.
+        unsafe {
+            gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                dz_s.ptr(), None, ddirs.ptr(), n, d, 8, 17, 3.0, 1.0, dg_s.ptr(), Some(dl_s.ptr()), None, None,
+            )?;
+            gpu.launch_vicreg_unif_fwd_bwd(
+                dz_s.ptr(), None, n, d, 25.0, 25.0, 1.5, dg_v.ptr(), Some(dl_v.ptr()), None, None,
+            )?;
+            gpu.launch_vicreg_unif_fwd_bwd(
+                dz_z.ptr(), None, n, d, 25.0, 25.0, 1.5, dg_vz.ptr(), Some(dl_vz.ptr()), None, None,
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices("cuda_stress_sigreg_collapsed", "stress", &download_f32(&dl_s)?, &[ref_sl], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_stress_sigreg_collapsed_g", "stress", &download_f32(&dg_s)?, &ref_sg, TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_stress_vicreg_collapsed", "stress", &download_f32(&dl_v)?, &[ref_vl], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_stress_vicreg_collapsed_g", "stress", &download_f32(&dg_v)?, &ref_vg, TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_stress_vicreg_zero", "stress", &download_f32(&dl_vz)?, &[ref_zl], TOL_FP32));
+        rows.push(SelfTestRow::from_slices("cuda_stress_vicreg_zero_g", "stress", &download_f32(&dg_vz)?, &ref_zg, TOL_FP32));
+    }
+
+    // 10d. New device glue kernels added for GPU-resident model loops.
+    {
+        let (bs, h, cap, hd) = (2usize, 2usize, 6usize, 8usize);
+        let d_w = h * hd;
+        let kv_f32 = fill_uniform(&mut rng, bs * h * cap * hd, 1.0);
+        let d_kv = upload_f32(&stream, &kv_f32)?;
+        let d_pos = upload_i32(&stream, &[3i32, 0i32])?;
+        let d_act = upload_i32(&stream, &[1i32, 0i32])?;
+        let d_out_kv = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), bs * d_w)?;
+        // SAFETY: Buffers match `[bs, h, cap, hd]` FP32 and `[bs, h, hd]` BF16.
+        unsafe {
+            gpu.launch_gather_kv_pos_f32_to_bf16(
+                d_kv.ptr(), d_pos.ptr(), Some(d_act.ptr()), bs, h, cap, hd, d_out_kv.ptr(),
+            )?;
+        }
+        let mut exp_kv = vec![0.0f32; bs * d_w];
+        for hi in 0..h {
+            for di in 0..hd {
+                let src_idx = (hi * cap + 3) * hd + di;
+                exp_kv[hi * hd + di] = bf16::from_f32(kv_f32[src_idx]).to_f32();
+            }
+        }
+        rows.push(SelfTestRow::from_slices(
+            "cuda_glue_gather_kv_pos",
+            "op",
+            &download_bf16(&d_out_kv)?,
+            &exp_kv,
+            TOL_FP32,
+        ));
+
+        let t_max = 4usize;
+        let pref = fill_uniform(&mut rng, bs * t_max * d_w, 1.0);
+        let d_pref = upload_bf16(&stream, &pref)?;
+        let d_lens = upload_i32(&stream, &[3i32, 2i32])?;
+        // SAFETY: Buffers match `[bs, t_max, d_w]` BF16 and `[bs]` i32.
+        unsafe {
+            gpu.launch_mask_prefix_rows_bf16(d_pref.ptr(), d_lens.ptr(), bs, t_max, d_w)?;
+        }
+        let mut exp_pref = vec![0.0f32; bs * t_max * d_w];
+        let lens_h = [3usize, 2usize];
+        for (bi, &len) in lens_h.iter().enumerate().take(bs) {
+            for ti in 0..len {
+                for j in 0..d_w {
+                    let idx = (bi * t_max + ti) * d_w + j;
+                    exp_pref[idx] = bf16::from_f32(pref[idx]).to_f32();
+                }
+            }
+        }
+        rows.push(SelfTestRow::from_slices(
+            "cuda_glue_mask_prefix_rows",
+            "op",
+            &download_bf16(&d_pref)?,
+            &exp_pref,
+            TOL_FP32,
+        ));
+
+        let row_vec = fill_uniform(&mut rng, bs * d_w, 1.0);
+        let d_rb = upload_bf16(&stream, &row_vec)?;
+        let d_rf = upload_f32(&stream, &row_vec)?;
+        let d_alpha = upload_f32(&stream, &[0.75f32])?;
+        let d_dot = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        let d_scaled = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), bs * d_w)?;
+        // SAFETY: Buffers match `[bs, d_w]` and 1-element scalar buffers.
+        unsafe {
+            gpu.launch_mask_active_rows_bf16(d_rb.ptr(), d_act.ptr(), bs, d_w)?;
+            gpu.launch_mask_active_rows_f32(d_rf.ptr(), d_act.ptr(), bs, d_w)?;
+            gpu.launch_scale_by_f32_ptr_bf16(d_rb.ptr(), d_alpha.ptr(), bs * d_w, d_scaled.ptr())?;
+            gpu.launch_dot_bf16_accum_f32(d_rb.ptr(), d_scaled.ptr(), bs * d_w, d_dot.ptr())?;
+        }
+        let mut exp_rf = vec![0.0f32; bs * d_w];
+        let mut exp_sc = vec![0.0f32; bs * d_w];
+        let mut exp_dot = 0.0f64;
+        for j in 0..d_w {
+            let v_q = bf16::from_f32(row_vec[j]).to_f32();
+            let s_q = bf16::from_f32(v_q * 0.75).to_f32();
+            exp_rf[j] = row_vec[j];
+            exp_sc[j] = s_q;
+            exp_dot += (v_q as f64) * (s_q as f64);
+        }
+        let (me1, mf1) = max_abs_diff_slice(&download_f32(&d_rf)?, &exp_rf);
+        let (me2, mf2) = max_abs_diff_slice(&download_bf16(&d_scaled)?, &exp_sc);
+        let (me3, mf3) = max_abs_diff_slice(&download_f32(&d_dot)?, &[exp_dot as f32]);
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_glue_mask_scale_dot",
+            "op",
+            me1.max(me2).max(me3),
+            mf1 && mf2 && mf3,
+            TOL_FP32,
+        ));
+
+        let m_steps = 3usize;
+        let d_roll_bf16 = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), bs * m_steps * d_w)?;
+        let d_roll_f32 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), bs * m_steps * d_w)?;
+        let d_step_dst = upload_bf16(&stream, &row_vec)?;
+        let d_offs_sh = upload_i32(&stream, &[1i32, 0i32])?;
+        let d_lens_sh = upload_i32(&stream, &[2i32, 1i32])?;
+        let d_shifted = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), bs * m_steps * d_w)?;
+        let d_pref_full = upload_bf16(&stream, &pref)?;
+        // SAFETY: Buffers match `[bs, m_steps, d_w]` and `[bs, t_max, d_w]`.
+        unsafe {
+            gpu.launch_scatter_rollout_step_bf16(
+                d_rb.ptr(), d_act.ptr(), bs, m_steps, 1, d_w, d_roll_bf16.ptr(),
+            )?;
+            gpu.launch_bf16_to_f32(d_roll_bf16.ptr(), bs * m_steps * d_w, d_roll_f32.ptr())?;
+            gpu.launch_gather_add_rollout_step_f32_to_bf16(
+                d_roll_f32.ptr(), d_act.ptr(), bs, m_steps, 1, d_w, d_step_dst.ptr(),
+            )?;
+            gpu.launch_build_shifted_targets_f32(
+                d_pref_full.ptr(), d_offs_sh.ptr(), d_lens_sh.ptr(), bs, t_max, m_steps, d_w,
+                d_shifted.ptr(),
+            )?;
+        }
+        let mut exp_step_dst = vec![0.0f32; bs * d_w];
+        for j in 0..d_w {
+            let v_q = bf16::from_f32(row_vec[j]).to_f32();
+            exp_step_dst[j] = bf16::from_f32(v_q + v_q).to_f32();
+        }
+        let mut exp_shifted = vec![0.0f32; bs * m_steps * d_w];
+        for j in 0..d_w {
+            exp_shifted[j] = bf16::from_f32(pref[d_w + j]).to_f32();
+            exp_shifted[d_w + j] = bf16::from_f32(pref[2 * d_w + j]).to_f32();
+            exp_shifted[m_steps * d_w + j] = bf16::from_f32(pref[t_max * d_w + j]).to_f32();
+        }
+        let (re1, rf1) = max_abs_diff_slice(&download_bf16(&d_step_dst)?, &exp_step_dst);
+        let (re2, rf2) = max_abs_diff_slice(&download_f32(&d_shifted)?, &exp_shifted);
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_glue_rollout_shift_ops",
+            "op",
+            re1.max(re2),
+            rf1 && rf2,
+            TOL_FP32,
+        ));
+    }
+
+    // 11. 2-step end-to-end GPU-vs-CPU parity checks on tiny models.
+    {
+        use crate::config::{ExperimentConfig, TrainConfig};
+        use crate::model::cuda_model::{
+            ema_update_backbone_cuda, CudaAdamW, CudaDualTalker, CudaLoRAAdapter, CudaMonoTalker,
+            CudaParam, CudaReasoner,
+        };
+        use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker};
+        use crate::train::build_param_group_meta;
+        use crate::train::cuda_trainer::{
+            evaluate_dual_qa_val_loss_cuda, phase2_answer_align_cuda, phase2_parallel_sst_cuda,
+            phase2_rollout_sst_cuda, run_collapse_probe_cuda,
+        };
+        use crate::train::dual::{
+            evaluate_dual_qa_val_loss, pack_reasoner_latents, split_multilayer_grad,
+        };
+        use crate::train::is_latent_bridge_param;
+        use crate::train::phase2::{
+            answer_align_step_with_dirs, parallel_sst_step_with_dirs, rollout_sst_step_with_dirs,
+            run_collapse_probe,
+        };
+        use crate::train::step_optimizer_masked;
+
+        let e2e_model_cfg = ModelConfig {
+            vocab_size: 32,
+            ctx_len: 8,
+            d_model: 16,
+            n_heads: 2,
+            d_ff: 32,
+            n_layers: 2,
+            mono_layers: 1,
+            dual_enc_layers: 1,
+            dual_dec_layers: 1,
+            latent_steps: 2,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            tie_embeddings: true,
+        };
+        let e2e_cfg = ExperimentConfig {
+            name: "self_test_e2e".to_string(),
+            tier: "test".to_string(),
+            model: e2e_model_cfg.clone(),
+            train: TrainConfig {
+                use_vicreg_reg: false,
+                use_sigreg: true,
+                lambda_sigreg: 0.1,
+                sigreg_num_slices: 8,
+                rollout_loss_weight: 0.65,
+                cosine_k: 4.0,
+                batch_size: 2,
+                grad_accum_steps: 1,
+                lr: 1e-3,
+                weight_decay: 0.01,
+                grad_clip: 1.0,
+                use_multilayer_latents: true,
+                reasoner_lora_rank: 2,
+                reasoner_lora_alpha: 4.0,
+                reasoner_lora_layers: 1,
+                reasoner_lora_lr_scale: 0.5,
+                latent_anchor_weight: 0.1,
+                context_dropout_p: 0.0,
+                ..TrainConfig::default()
+            },
+            data: None,
+        };
+
+        let mut e2e_gpu = CudaBackend::new(device_ordinal, &e2e_model_cfg, 2, GradCheckpointMode::Off)?;
+        let mut init_rng = ChaCha20Rng::new(9001);
+
+        // 11a. CudaReasoner 2-step Phase 2 (parallel SST -> rollout SST) + Answer-Align vs CPU.
+        {
+            let mut on_cpu = JEPAReasoner::new_phase2_sst(&e2e_model_cfg, &mut init_rng)?;
+            let mut tgt_cpu = on_cpu.clone();
+            let mut on_gpu = CudaReasoner::from_cpu(&e2e_gpu, &on_cpu, true)?;
+            let mut tgt_gpu = CudaReasoner::from_cpu(&e2e_gpu, &tgt_cpu, false)?;
+
+            let shapes_owned: Vec<(String, Vec<usize>)> = on_cpu
+                .named_shapes()
+                .into_iter()
+                .map(|(n, s)| (n.to_string(), s.to_vec()))
+                .collect();
+            let shapes_refs: Vec<(&str, &[usize])> = shapes_owned
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.as_slice()))
+                .collect();
+            let p_lens: Vec<usize> = on_cpu.named_params().into_iter().map(|(_, p)| p.len()).collect();
+            let meta = build_param_group_meta(&shapes_refs, e2e_cfg.train.weight_decay, 0.1, 2.0, 1.0);
+            let mut opt_cpu = {
+                let ps: Vec<&[f32]> = on_cpu.named_params().into_iter().map(|(_, p)| p).collect();
+                AdamWState::new(&ps, meta.clone())
+            };
+            let mut opt_gpu = CudaAdamW::new(&e2e_gpu.stream, &p_lens, meta)?;
+
+            let d_m = e2e_model_cfg.d_model;
+            let ns = e2e_cfg.train.sigreg_num_slices;
+            let dirs_e = fill_uniform(&mut rng, d_m * ns, 1.0);
+            let dirs_p = fill_uniform(&mut rng, d_m * ns, 1.0);
+            let ids = vec![1u32, 2, 3, 4, 5, 6, 7, 8, 2, 4, 6, 8, 10, 12, 0, 0];
+            let vlens = vec![8usize, 6];
+            let t0s = vec![5usize, 3];
+            let rks = vec![2usize, 2];
+            let mut dummy_rng = ChaCha20Rng::new(1);
+
+            // Step 1: parallel SST + AdamW + EMA
+            on_cpu.zero_grad();
+            on_gpu.zero_grad_async()?;
+            e2e_gpu.metrics.zero_async()?;
+            let m1_cpu = parallel_sst_step_with_dirs(
+                &e2e_cfg, &mut on_cpu, &tgt_cpu, &cpu, &ids, 2, 8, &vlens, 1.0, &mut dummy_rng,
+                Some((&dirs_e, &dirs_p, 17, 3.0)), None,
+            )?;
+            phase2_parallel_sst_cuda(
+                &e2e_cfg, &mut on_gpu, &mut tgt_gpu, &mut e2e_gpu, &ids, 2, 8, &vlens, 1.0,
+                &mut dummy_rng, Some((&dirs_e, &dirs_p, 17, 3.0)), false, true,
+            )?;
+            let mh1 = e2e_gpu.metrics.read_host()?;
+            let l1_gpu = mh1[MetricSlot::PrefixLoss as usize] + mh1[MetricSlot::RegLoss as usize];
+            {
+                let mut pg = on_cpu.named_params_grads_mut();
+                let mut ps: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                let mut gs: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                for (_, _, p, g) in &mut pg {
+                    ps.push(&mut **p);
+                    gs.push(&mut **g);
+                }
+                let _ = clip_grad_norm(&mut gs, e2e_cfg.train.grad_clip as f32);
+                let gr: Vec<&[f32]> = gs.iter().map(|g| &**g).collect();
+                adamw_step(&mut ps, &gr, &mut opt_cpu, 1.0, e2e_cfg.train.lr as f32);
+                let on_n = on_cpu.named_params();
+                let mut tg_n = tgt_cpu.named_params_mut();
+                ema_update_backbone(&on_n, &mut tg_n, 0.98);
+            }
+            {
+                let mut pm = on_gpu.params_mut();
+                opt_gpu.step_all(&e2e_gpu, &mut pm, 1.0, e2e_cfg.train.lr as f32, e2e_cfg.train.grad_clip as f32)?;
+            }
+            ema_update_backbone_cuda(&e2e_gpu, &on_gpu, &mut tgt_gpu, 0.98)?;
+
+            // Step 2: BPTT rollout SST + AdamW + EMA
+            on_cpu.zero_grad();
+            on_gpu.zero_grad_async()?;
+            e2e_gpu.metrics.zero_async()?;
+            let m2_cpu = rollout_sst_step_with_dirs(
+                &e2e_cfg, &mut on_cpu, &tgt_cpu, &cpu, &ids, 2, 8, &vlens, &t0s, &rks, 1.0,
+                &mut dummy_rng, Some((&dirs_e, &dirs_p, 17, 3.0)), None,
+            )?;
+            phase2_rollout_sst_cuda(
+                &e2e_cfg, &mut on_gpu, &mut tgt_gpu, &mut e2e_gpu, &ids, 2, 8, &vlens, &t0s, &rks,
+                1.0, &mut dummy_rng, Some((&dirs_e, &dirs_p, 17, 3.0)), false, true,
+            )?;
+            let mh2 = e2e_gpu.metrics.read_host()?;
+            let l2_gpu = mh2[MetricSlot::PrefixLoss as usize]
+                + mh2[MetricSlot::RolloutLoss as usize]
+                + mh2[MetricSlot::RegLoss as usize];
+            {
+                let mut pg = on_cpu.named_params_grads_mut();
+                let mut ps: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                let mut gs: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                for (_, _, p, g) in &mut pg {
+                    ps.push(&mut **p);
+                    gs.push(&mut **g);
+                }
+                let _ = clip_grad_norm(&mut gs, e2e_cfg.train.grad_clip as f32);
+                let gr: Vec<&[f32]> = gs.iter().map(|g| &**g).collect();
+                adamw_step(&mut ps, &gr, &mut opt_cpu, 1.0, e2e_cfg.train.lr as f32);
+                let on_n = on_cpu.named_params();
+                let mut tg_n = tgt_cpu.named_params_mut();
+                ema_update_backbone(&on_n, &mut tg_n, 0.99);
+            }
+            {
+                let mut pm = on_gpu.params_mut();
+                opt_gpu.step_all(&e2e_gpu, &mut pm, 1.0, e2e_cfg.train.lr as f32, e2e_cfg.train.grad_clip as f32)?;
+            }
+            ema_update_backbone_cuda(&e2e_gpu, &on_gpu, &mut tgt_gpu, 0.99)?;
+
+            let mut on_sync = on_cpu.clone();
+            let mut tgt_sync = tgt_cpu.clone();
+            on_gpu.sync_to_cpu(&mut on_sync)?;
+            tgt_gpu.sync_to_cpu(&mut tgt_sync)?;
+            let mut max_w_diff = 0.0f32;
+            let mut w_fin = true;
+            for ((_, a), (_, b)) in on_sync.named_params().into_iter().zip(on_cpu.named_params()) {
+                let (d, f) = max_abs_diff_slice(a, b);
+                w_fin &= f;
+                max_w_diff = max_w_diff.max(d);
+            }
+            for ((_, a), (_, b)) in tgt_sync.named_params().into_iter().zip(tgt_cpu.named_params()) {
+                let (d, f) = max_abs_diff_slice(a, b);
+                w_fin &= f;
+                max_w_diff = max_w_diff.max(d);
+            }
+            rows.push(SelfTestRow::from_slices("e2e_phase2_step1_loss", "e2e", &[l1_gpu], &[m1_cpu.total as f32], TOL_BF16_FWD));
+            rows.push(SelfTestRow::from_slices("e2e_phase2_step2_loss", "e2e", &[l2_gpu], &[m2_cpu.total as f32], TOL_BF16_FWD));
+            rows.push(SelfTestRow::from_finite_diff("e2e_phase2_2step_weights", "e2e", max_w_diff, w_fin, TOL_BF16_FWD));
+
+            // Answer-Align step (varlen + InfoNCE + SIGReg) + prefill checkpointing parity.
+            let p_pad = vec![1u32, 3, 5, 0, 2, 4, 6, 8];
+            let p_lens_aa = vec![3usize, 4];
+            let a_pad = vec![7u32, 9, 11, 13, 8, 10, 0, 0];
+            let a_lens_aa = vec![4usize, 2];
+            on_cpu.zero_grad();
+            on_gpu.zero_grad_async()?;
+            e2e_gpu.metrics.zero_async()?;
+            let aa_cpu = answer_align_step_with_dirs(
+                &e2e_cfg, &mut on_cpu, &tgt_cpu, &cpu, &p_pad, 2, 4, &p_lens_aa, &a_pad, 4, &a_lens_aa,
+                1.0, &mut dummy_rng, Some((&dirs_e, 17, 3.0)), None,
+            )?;
+            phase2_answer_align_cuda(
+                &e2e_cfg, &mut on_gpu, &mut tgt_gpu, &mut e2e_gpu, &p_pad, 2, 4, &p_lens_aa, &a_pad,
+                4, &a_lens_aa, 1.0, &mut dummy_rng, Some((&dirs_e, 17, 3.0)), true, true,
+            )?;
+            let mhaa = e2e_gpu.metrics.read_host()?;
+            let aa_gpu = mhaa[MetricSlot::AlignLoss as usize]
+                + mhaa[MetricSlot::InfoNceLoss as usize]
+                + mhaa[MetricSlot::RegLoss as usize];
+            rows.push(SelfTestRow::from_slices("e2e_answer_align_ckpt_loss", "e2e", &[aa_gpu], &[aa_cpu.total as f32], TOL_BF16_FWD));
+        }
+
+        // 11b. CudaMonoTalker 2-step parity vs CPU (t_tgt < m_steps + IGNORE_INDEX).
+        {
+            let mut m_cpu = MonoTalker::new(&e2e_model_cfg, &mut init_rng)?;
+            let mut m_gpu = CudaMonoTalker::from_cpu(&e2e_gpu, &m_cpu)?;
+            let shapes_owned: Vec<(String, Vec<usize>)> = m_cpu
+                .named_shapes()
+                .into_iter()
+                .map(|(n, s)| (n.to_string(), s.to_vec()))
+                .collect();
+            let shapes_refs: Vec<(&str, &[usize])> = shapes_owned
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.as_slice()))
+                .collect();
+            let lens: Vec<usize> = m_cpu.named_params().into_iter().map(|(_, p)| p.len()).collect();
+            let meta = build_param_group_meta(&shapes_refs, e2e_cfg.train.weight_decay, 1.0, 1.0, 1.0);
+            let mut opt_cpu = {
+                let ps: Vec<&[f32]> = m_cpu.named_params().into_iter().map(|(_, p)| p).collect();
+                AdamWState::new(&ps, meta.clone())
+            };
+            let mut opt_gpu = CudaAdamW::new(&e2e_gpu.stream, &lens, meta)?;
+
+            let lat = fill_uniform(&mut rng, 2 * 2 * e2e_model_cfg.d_model, 0.5);
+            let lat_dev = upload_bf16(&e2e_gpu.stream, &lat)?;
+            let tgts = vec![3i32, IGNORE_INDEX]; // [2, t_tgt=1] with t_tgt < m_steps=2
+            let mut losses_ok = true;
+            let mut max_l_diff = 0.0f32;
+            for _step in 0..2 {
+                m_cpu.zero_grad();
+                m_gpu.zero_grad_async()?;
+                e2e_gpu.metrics.zero_async()?;
+                let out_c = m_cpu.forward_bwd(&cpu, &lat, 2, 2, &tgts, 1, None)?;
+                let _ = m_gpu.forward_bwd(
+                    &mut e2e_gpu, &lat_dev, 2, 2, &tgts, 1, 1.0, None, true,
+                )?;
+                let mh = e2e_gpu.metrics.read_host()?;
+                let lg = mh[MetricSlot::CeLoss as usize];
+                losses_ok &= lg.is_finite() && out_c.loss.is_finite();
+                max_l_diff = max_l_diff.max((lg - out_c.loss).abs());
+                {
+                    let mut pg = m_cpu.named_params_grads_mut();
+                    let mut ps: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                    let mut gs: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                    for (_, _, p, g) in &mut pg {
+                        ps.push(&mut **p);
+                        gs.push(&mut **g);
+                    }
+                    let _ = clip_grad_norm(&mut gs, e2e_cfg.train.grad_clip as f32);
+                    let gr: Vec<&[f32]> = gs.iter().map(|g| &**g).collect();
+                    adamw_step(&mut ps, &gr, &mut opt_cpu, 1.0, e2e_cfg.train.lr as f32);
+                }
+                {
+                    let mut pm = m_gpu.params_mut();
+                    opt_gpu.step_all(&e2e_gpu, &mut pm, 1.0, e2e_cfg.train.lr as f32, e2e_cfg.train.grad_clip as f32)?;
+                }
+            }
+            let mut m_sync = m_cpu.clone();
+            m_gpu.sync_to_cpu(&mut m_sync)?;
+            let mut max_w_diff = 0.0f32;
+            let mut w_fin = true;
+            for ((_, a), (_, b)) in m_sync.named_params().into_iter().zip(m_cpu.named_params()) {
+                let (d, f) = max_abs_diff_slice(a, b);
+                w_fin &= f;
+                max_w_diff = max_w_diff.max(d);
+            }
+            rows.push(SelfTestRow::from_finite_diff("e2e_mono_2step_loss", "e2e", max_l_diff, losses_ok, TOL_BF16_FWD));
+            rows.push(SelfTestRow::from_finite_diff("e2e_mono_2step_weights", "e2e", max_w_diff, w_fin, TOL_BF16_FWD));
+        }
+
+        // 11c. CudaDualTalker + CudaLoRA (tied, multilayer, ls=0.05, anchor=0.1) 2-step + freeze check.
+        {
+            let mut d_cpu = DualTalker::new(&e2e_model_cfg, &mut init_rng)?;
+            let mut r_cpu = JEPAReasoner::new_phase2_sst(&e2e_model_cfg, &mut init_rng)?;
+            let ref_cpu = r_cpu.clone();
+            let mut l_cpu = LoRAAdapter::inject_top_n(&e2e_model_cfg, 2, 4.0, 1, 0.0, &mut init_rng)?;
+
+            let mut d_gpu = CudaDualTalker::from_cpu(&e2e_gpu, &d_cpu)?;
+            let mut r_gpu = CudaReasoner::from_cpu(&e2e_gpu, &r_cpu, false)?;
+            let mut ref_gpu = CudaReasoner::from_cpu(&e2e_gpu, &ref_cpu, false)?;
+            let mut l_gpu = CudaLoRAAdapter::from_cpu(&e2e_gpu, &l_cpu)?;
+
+            let d_shapes_owned: Vec<(String, Vec<usize>)> = d_cpu
+                .named_shapes()
+                .into_iter()
+                .map(|(n, s)| (n.to_string(), s.to_vec()))
+                .collect();
+            let d_shapes_refs: Vec<(&str, &[usize])> = d_shapes_owned
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.as_slice()))
+                .collect();
+            let mut meta = build_param_group_meta(&d_shapes_refs, e2e_cfg.train.weight_decay, 1.0, 1.0, 2.5);
+            let mut lens: Vec<usize> = d_cpu.named_params().into_iter().map(|(_, p)| p.len()).collect();
+            let mut bridge_active: Vec<bool> = d_shapes_owned
+                .iter()
+                .map(|(n, _)| is_latent_bridge_param(n))
+                .collect();
+            for (_, p) in l_cpu.named_params() {
+                lens.push(p.len());
+                meta.push(ParamGroupMeta {
+                    lr_scale: e2e_cfg.train.reasoner_lora_lr_scale as f32,
+                    weight_decay: 0.0,
+                });
+                bridge_active.push(false);
+            }
+            let all_active = vec![true; lens.len()];
+            let mut opt_cpu = {
+                let mut ps: Vec<&[f32]> = d_cpu.named_params().into_iter().map(|(_, p)| p).collect();
+                for (_, p) in l_cpu.named_params() {
+                    ps.push(p);
+                }
+                AdamWState::new(&ps, meta.clone())
+            };
+            let mut opt_gpu = CudaAdamW::new(&e2e_gpu.stream, &lens, meta)?;
+
+            let rp_pad = vec![1u32, 2, 3, 0, 4, 5, 6, 7];
+            let rp_lens = vec![3usize, 4];
+            let ctx_ids = vec![1u32, 2, 3, 4, 2, 6, 7, 8];
+            let tgts = vec![IGNORE_INDEX, IGNORE_INDEX, 4, 5, IGNORE_INDEX, 7, 8, IGNORE_INDEX];
+            let pm_b = vec![true, true, false, false, true, false, false, false];
+            let rks = vec![2usize, 2];
+            let m_s = e2e_model_cfg.latent_steps;
+            let m_lat = 2 * m_s;
+            let d_m = e2e_model_cfg.d_model;
+            let anc_w = e2e_cfg.train.latent_anchor_weight as f32;
+
+            // Freeze-warmup check: non-bridge Dual params & LoRA must change by exact 0.0.
+            let d_before = d_cpu.clone();
+            {
+                d_gpu.zero_grad_async()?;
+                let (ref_out, _) = r_gpu.prefill_and_rollout_fwd_cached(
+                    &mut e2e_gpu, &rp_pad, 2, 4, &rp_lens, &rp_lens, &rks, true, None, false, 0, 0, false,
+                )?;
+                let lat_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                // SAFETY: Pack `[z_mid, p_rollout]` -> `[2, 2*M, D]`.
+                unsafe {
+                    e2e_gpu.launch_pack_multilayer_bf16(
+                        ref_out.z_mid_rollout.as_ref().ok_or_else(|| AppError::InvalidInput("missing z_mid".to_string()))?.ptr(),
+                        ref_out.p_rollout.ptr(),
+                        2, m_s, d_m, lat_bf16.ptr(),
+                    )?;
+                }
+                let mut dummy_off = 0u64;
+                let _ = d_gpu.forward_bwd(
+                    &mut e2e_gpu, &ctx_ids, 2, 4, &lat_bf16, m_lat, &tgts, None, 0.0, 0.05, true,
+                    7, 1, &mut dummy_off, 1.0, None, false,
+                )?;
+                let mut dp = d_gpu.params_mut();
+                let mut lp = l_gpu.params_mut();
+                let mut all_p: Vec<&mut CudaParam> = Vec::with_capacity(dp.len() + lp.len());
+                all_p.append(&mut dp);
+                all_p.append(&mut lp);
+                opt_gpu.step_masked(&e2e_gpu, &mut all_p, &bridge_active, 1.0, e2e_cfg.train.lr as f32, 1.0)?;
+
+                let mut d_after_freeze = d_cpu.clone();
+                d_gpu.sync_to_cpu(&mut d_after_freeze)?;
+                let mut max_frozen_delta = 0.0f32;
+                for ((n, a), (_, b)) in d_after_freeze.named_params().into_iter().zip(d_before.named_params()) {
+                    if !is_latent_bridge_param(n) {
+                        let (diff, _) = max_abs_diff_slice(a, b);
+                        max_frozen_delta = max_frozen_delta.max(diff);
+                    }
+                }
+                rows.push(SelfTestRow::from_finite_diff("e2e_dual_freeze_warmup", "e2e", max_frozen_delta, true, TOL_FP32));
+            }
+
+            // Reset GPU dual/opt to match CPU cleanly for 2-step full Dual+LoRA parity.
+            let mut d_gpu = CudaDualTalker::from_cpu(&e2e_gpu, &d_cpu)?;
+            let mut l_gpu = CudaLoRAAdapter::from_cpu(&e2e_gpu, &l_cpu)?;
+            let mut opt_gpu = CudaAdamW::new(&e2e_gpu.stream, &lens, opt_cpu.meta.clone())?;
+            let mut max_l_diff = 0.0f32;
+            let mut losses_ok = true;
+            for step in 1..=2 {
+                d_cpu.zero_grad();
+                l_cpu.zero_grad();
+                d_gpu.zero_grad_async()?;
+                l_gpu.zero_grad_async()?;
+                e2e_gpu.metrics.zero_async()?;
+
+                // CPU step
+                let (rc_out, rc_cache) = r_cpu.prefill_and_rollout_fwd_cached(
+                    &cpu, &rp_pad, 2, 4, &rp_lens, &rp_lens, &rks, true, Some(&l_cpu), true, None,
+                )?;
+                let lat_c = pack_reasoner_latents(&rc_out, m_s, d_m, true)?;
+                let (zr_out, _) = ref_cpu.prefill_and_rollout_fwd_cached(
+                    &cpu, &rp_pad, 2, 4, &rp_lens, &rp_lens, &rks, true, None, false, None,
+                )?;
+                let zr_c = pack_reasoner_latents(&zr_out, m_s, d_m, true)?;
+                let mut d_lat_c = vec![0.0f32; 2 * m_lat * d_m];
+                let dc_out = d_cpu.forward_bwd(
+                    &cpu, &ctx_ids, 2, 4, &lat_c, m_lat, &tgts, Some(&pm_b), 0.0, 0.05, true,
+                    Some(&mut d_lat_c), None,
+                )?;
+                let (al_c, dal_c) = latent_anchor_fwd_bwd(
+                    &Tensor::from_vec(vec![2, m_lat, d_m], lat_c)?,
+                    &Tensor::from_vec(vec![2, m_lat, d_m], zr_c)?,
+                );
+                for (a, &b) in d_lat_c.iter_mut().zip(dal_c.data.iter()) {
+                    *a += anc_w * b;
+                }
+                let (dm_c, dp_c) = split_multilayer_grad(&d_lat_c, 2, m_s, d_m);
+                r_cpu.prefill_and_rollout_bwd(
+                    &cpu, &rc_cache, None, None, None, Some(&dp_c), Some(&dm_c), Some(&mut l_cpu),
+                )?;
+                let tot_c = dc_out.loss + anc_w * al_c;
+                {
+                    let mut dpg = d_cpu.named_params_grads_mut();
+                    let mut lpg = l_cpu.named_params_grads_mut();
+                    let mut ps: Vec<&mut [f32]> = Vec::with_capacity(dpg.len() + lpg.len());
+                    let mut gs: Vec<&mut [f32]> = Vec::with_capacity(dpg.len() + lpg.len());
+                    for (_, _, p, g) in &mut dpg {
+                        ps.push(&mut **p);
+                        gs.push(&mut **g);
+                    }
+                    for (_, _, p, g) in &mut lpg {
+                        ps.push(&mut **p);
+                        gs.push(&mut **g);
+                    }
+                    let _ = step_optimizer_masked(&mut ps, &mut gs, &all_active, &mut opt_cpu, 1.0, e2e_cfg.train.lr as f32, 1.0)?;
+                }
+
+                // GPU step (run ref_gpu before r_gpu so kv_arena holds r_gpu's cache!)
+                let (zrg_out, _) = ref_gpu.prefill_and_rollout_fwd_cached(
+                    &mut e2e_gpu, &rp_pad, 2, 4, &rp_lens, &rp_lens, &rks, true, None, false, 0, 0, false,
+                )?;
+                let zrg_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                // SAFETY: Pack `[z_mid, p_rollout]` on ref reasoner.
+                unsafe {
+                    e2e_gpu.launch_pack_multilayer_bf16(
+                        zrg_out.z_mid_rollout.as_ref().ok_or_else(|| AppError::InvalidInput("missing z_mid".to_string()))?.ptr(),
+                        zrg_out.p_rollout.ptr(),
+                        2, m_s, d_m, zrg_bf16.ptr(),
+                    )?;
+                }
+                let zrg_f32 = DeviceBuf::<f32>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                // SAFETY: Convert ref latents BF16 -> FP32.
+                unsafe { e2e_gpu.launch_bf16_to_f32(zrg_bf16.ptr(), zrg_bf16.len(), zrg_f32.ptr())? };
+
+                let (rg_out, rg_cache) = r_gpu.prefill_and_rollout_fwd_cached(
+                    &mut e2e_gpu, &rp_pad, 2, 4, &rp_lens, &rp_lens, &rks, true, Some(&l_gpu), true, 7, step as u64, false,
+                )?;
+                let latg_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                // SAFETY: Pack `[z_mid, p_rollout]` on adapted reasoner.
+                unsafe {
+                    e2e_gpu.launch_pack_multilayer_bf16(
+                        rg_out.z_mid_rollout.as_ref().ok_or_else(|| AppError::InvalidInput("missing z_mid".to_string()))?.ptr(),
+                        rg_out.p_rollout.ptr(),
+                        2, m_s, d_m, latg_bf16.ptr(),
+                    )?;
+                }
+                let mut d_latg = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                let mut dummy_off = 0u64;
+                let _ = d_gpu.forward_bwd(
+                    &mut e2e_gpu, &ctx_ids, 2, 4, &latg_bf16, m_lat, &tgts, None, 0.0, 0.05, true,
+                    7, step as u64, &mut dummy_off, 1.0, Some(&mut d_latg), true,
+                )?;
+                let latg_f32 = DeviceBuf::<f32>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                let d_anc = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                let d_mid = DeviceBuf::<f32>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_s * d_m)?;
+                let d_p = DeviceBuf::<f32>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_s * d_m)?;
+                // SAFETY: Anchor loss + unpack multilayer grads.
+                unsafe {
+                    e2e_gpu.launch_bf16_to_f32(latg_bf16.ptr(), latg_bf16.len(), latg_f32.ptr())?;
+                    e2e_gpu.launch_latent_anchor_fwd_bwd(
+                        latg_f32.ptr(), zrg_f32.ptr(), 2 * m_lat, d_m, anc_w, 1e-8, d_anc.ptr(),
+                        None, Some(&e2e_gpu.metrics), Some(MetricSlot::AnchorLoss),
+                    )?;
+                    e2e_gpu.launch_add_scaled_f32(d_latg.ptr(), d_anc.ptr(), 1.0, d_latg.len())?;
+                    e2e_gpu.launch_unpack_multilayer_grad(d_latg.ptr(), 2, m_s, d_m, d_mid.ptr(), d_p.ptr())?;
+                }
+                r_gpu.prefill_and_rollout_bwd(
+                    &mut e2e_gpu, &rg_cache, None, None, None, Some(&d_p), Some(&d_mid), Some(&mut l_gpu),
+                )?;
+                let mh = e2e_gpu.metrics.read_host()?;
+                let tot_g = mh[MetricSlot::CeLoss as usize] + mh[MetricSlot::AnchorLoss as usize];
+                losses_ok &= tot_g.is_finite() && tot_c.is_finite();
+                max_l_diff = max_l_diff.max((tot_g - tot_c).abs());
+
+                let mut dp = d_gpu.params_mut();
+                let mut lp = l_gpu.params_mut();
+                let mut all_p: Vec<&mut CudaParam> = Vec::with_capacity(dp.len() + lp.len());
+                all_p.append(&mut dp);
+                all_p.append(&mut lp);
+                opt_gpu.step_masked(&e2e_gpu, &mut all_p, &all_active, 1.0, e2e_cfg.train.lr as f32, 1.0)?;
+            }
+
+            let mut d_sync = d_cpu.clone();
+            let mut l_sync = l_cpu.clone();
+            d_gpu.sync_to_cpu(&mut d_sync)?;
+            l_gpu.sync_to_cpu(&mut l_sync)?;
+            let mut max_w_diff = 0.0f32;
+            let mut w_fin = true;
+            for ((_, a), (_, b)) in d_sync.named_params().into_iter().zip(d_cpu.named_params()) {
+                let (d, f) = max_abs_diff_slice(a, b);
+                w_fin &= f;
+                max_w_diff = max_w_diff.max(d);
+            }
+            for ((_, a), (_, b)) in l_sync.named_params().into_iter().zip(l_cpu.named_params()) {
+                let (d, f) = max_abs_diff_slice(a, b);
+                w_fin &= f;
+                max_w_diff = max_w_diff.max(d);
+            }
+            rows.push(SelfTestRow::from_finite_diff("e2e_dual_lora_2step_loss", "e2e", max_l_diff, losses_ok, TOL_BF16_FWD));
+            rows.push(SelfTestRow::from_finite_diff("e2e_dual_lora_2step_weights", "e2e", max_w_diff, w_fin, TOL_BF16_FWD));
+
+            // 12. GPU collapse probe and Dual val-loss parity vs CPU (`< 2e-2`).
+            let probe_cpu = run_collapse_probe(&r_cpu, &cpu, &rp_pad, 2, 4, &rp_lens)?;
+            let probe_gpu = run_collapse_probe_cuda(&mut r_gpu, &mut e2e_gpu, &rp_pad, 2, 4, &rp_lens)?;
+            let (probe_diff, probe_fin) = match (probe_cpu, probe_gpu) {
+                (Some(c), Some(g)) => (
+                    (c.std_per_dim - g.std_per_dim)
+                        .abs()
+                        .max((c.avg_pairwise_cos - g.avg_pairwise_cos).abs())
+                        .max((c.effective_rank - g.effective_rank).abs()),
+                    c.std_per_dim.is_finite()
+                        && g.std_per_dim.is_finite()
+                        && c.avg_pairwise_cos.is_finite()
+                        && g.avg_pairwise_cos.is_finite()
+                        && c.effective_rank.is_finite()
+                        && g.effective_rank.is_finite(),
+                ),
+                (None, None) => (0.0, true),
+                _ => (f32::INFINITY, false),
+            };
+            rows.push(SelfTestRow::from_finite_diff(
+                "cuda_collapse_probe_parity",
+                "e2e",
+                probe_diff,
+                probe_fin,
+                2e-2,
+            ));
+
+            let val_records = vec![
+                crate::io::qa_pack::QaDualRecord {
+                    rp_ids: vec![1, 2, 3],
+                    ctx_ids: vec![1, 2, 3, 4],
+                    tgt_ids: vec![IGNORE_INDEX, IGNORE_INDEX, 4, 5],
+                    prompt_len: 2,
+                },
+                crate::io::qa_pack::QaDualRecord {
+                    rp_ids: vec![4, 5, 6, 7],
+                    ctx_ids: vec![2, 6, 7, 8],
+                    tgt_ids: vec![IGNORE_INDEX, 7, 8, IGNORE_INDEX],
+                    prompt_len: 1,
+                },
+            ];
+            let val_cpu = evaluate_dual_qa_val_loss(
+                &d_sync,
+                &r_cpu,
+                Some(&l_sync),
+                &val_records,
+                &e2e_cfg,
+                &cpu,
+                true,
+            )?;
+            let val_gpu = evaluate_dual_qa_val_loss_cuda(
+                &mut d_gpu,
+                &mut r_gpu,
+                Some(&l_gpu),
+                &val_records,
+                &e2e_cfg,
+                &mut e2e_gpu,
+                true,
+            )?;
+            let val_diff = (val_gpu - val_cpu).abs() as f32;
+            rows.push(SelfTestRow::from_finite_diff(
+                "cuda_dual_val_eval_parity",
+                "e2e",
+                val_diff,
+                val_cpu.is_finite() && val_gpu.is_finite(),
+                2e-2,
+            ));
+        }
+    }
+
+    Ok(rows)
 }

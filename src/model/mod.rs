@@ -1,3 +1,5 @@
+#[cfg(feature = "cuda")]
+pub mod cuda_model;
 pub mod dual_talker;
 pub mod lora;
 pub mod mono_talker;

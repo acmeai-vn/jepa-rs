@@ -213,3 +213,29 @@ fn test_resolve_cuda_arch_flags_default_native_custom_and_invalid() {
         );
     }
 }
+
+use jepa_rs::backend::plan_sigreg_smem;
+
+#[test]
+fn test_plan_sigreg_smem_adapts_to_sm86_99kb_and_sm80_163kb_caps() {
+    let sm86_cap: u32 = 99 * 1024;
+    let sm80_cap: u32 = 163 * 1024;
+
+    // Small batch (n_samples = 1024, knots = 17): (32 + 34 + 1024) * 8 = 8720 B -> cached on sm_86
+    let (cached, bytes) = plan_sigreg_smem(1024, 17, sm86_cap).unwrap();
+    assert!(cached);
+    assert_eq!(bytes, ((32 + 34 + 1024) * 8) as u32);
+
+    // Constrained opt-in smem (e.g. 16 KB cap with n_samples = 3000): falls back to uncached (528 B)
+    let (cached_tight, bytes_tight) = plan_sigreg_smem(3000, 17, 16 * 1024).unwrap();
+    assert!(!cached_tight);
+    assert_eq!(bytes_tight, ((32 + 34) * 8) as u32);
+
+    // > 4096 samples never caches s_u even on A100
+    let (cached_large, bytes_large) = plan_sigreg_smem(8192, 17, sm80_cap).unwrap();
+    assert!(!cached_large);
+    assert_eq!(bytes_large, ((32 + 34) * 8) as u32);
+
+    // Pathological num_knots exceeding device opt-in smem errors cleanly
+    assert!(plan_sigreg_smem(64, 10_000, sm86_cap).is_err());
+}

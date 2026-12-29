@@ -1,4 +1,6 @@
 pub mod collapse;
+#[cfg(feature = "cuda")]
+pub mod cuda_trainer;
 pub mod dual;
 pub mod mono;
 pub mod phase2;

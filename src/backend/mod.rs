@@ -1,4 +1,8 @@
 pub mod cpu;
+#[cfg(feature = "cuda")]
+pub mod cuda;
+#[cfg(feature = "cuda")]
+pub mod cuda_ffi;
 
 pub use cpu::CpuBackend;
 
@@ -14,6 +18,47 @@ pub const CE_TOKEN_CHUNK: usize = 1024;
 
 /// Auto activation checkpoint threshold (80% of total GPU VRAM).
 pub const AUTO_CKPT_VRAM_PERCENT: usize = 80;
+
+const SIGREG_MAX_WARPS_PER_BLOCK: usize = 32;
+const SIGREG_CACHE_U_MAX_SAMPLES: usize = 4096;
+
+/// Plans SIGReg Epps-Pulley dynamic shared memory (`(cache_u, smem_bytes)`) against a GPU's
+/// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN` limit.
+///
+/// Falls back to `cache_u = false` when caching `n_samples` FP64 projections would exceed
+/// `max_optin_smem_bytes` or when `n_samples > 4096`. Errors if even the uncached
+/// `(32 + 2 * num_knots) * 8` bytes exceed `max_optin_smem_bytes`.
+pub fn plan_sigreg_smem(
+    n_samples: usize,
+    num_knots: usize,
+    max_optin_smem_bytes: u32,
+) -> Result<(bool, u32)> {
+    let cap = max_optin_smem_bytes as usize;
+    let base_doubles = SIGREG_MAX_WARPS_PER_BLOCK
+        .checked_add(num_knots.checked_mul(2).ok_or_else(|| {
+            AppError::InvalidInput("sigreg smem num_knots overflow".to_string())
+        })?)
+        .ok_or_else(|| AppError::InvalidInput("sigreg smem overflow".to_string()))?;
+    let base_bytes = base_doubles
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or_else(|| AppError::InvalidInput("sigreg smem byte overflow".to_string()))?;
+    if base_bytes > cap {
+        return Err(AppError::InvalidInput(format!(
+            "sigreg requires at least {base_bytes} bytes of dynamic smem (> device opt-in cap {max_optin_smem_bytes})"
+        )));
+    }
+    if n_samples <= SIGREG_CACHE_U_MAX_SAMPLES {
+        if let Some(cached_bytes) = base_doubles
+            .checked_add(n_samples)
+            .and_then(|d| d.checked_mul(std::mem::size_of::<f64>()))
+        {
+            if cached_bytes <= cap {
+                return Ok((true, cached_bytes as u32));
+            }
+        }
+    }
+    Ok((false, base_bytes as u32))
+}
 
 // Per-token activation slot counts (mirroring FlashAttention-2 + RMSNorm/SwiGLU saved state).
 const PREFILL_BF16_D_SLOTS: usize = 8;

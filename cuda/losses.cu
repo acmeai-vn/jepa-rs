@@ -409,7 +409,7 @@ extern "C" __global__ void cosine_sst_fwd_bwd_kernel(
 // 3. SIGReg Epps-Pulley ECF fwd+bwd
 // ---------------------------------------------------------------------------
 // Dynamic smem required:
-//   (JEPA_MAX_WARPS_PER_BLOCK + 2 * num_knots + (n_samples <= 4096 ? n_samples : 0)) * sizeof(double).
+//   (JEPA_MAX_WARPS_PER_BLOCK + 2 * num_knots + (cache_u != 0 ? n_samples : 0)) * sizeof(double).
 // `dirs` is row-major [dim, num_slices], L2-normalized per column with eps=1e-12.
 // `d_z` is accumulated (+= via atomicAdd) — caller must zero before launch.
 // `nv < 2` returns 0 loss and leaves `d_z` untouched.
@@ -421,6 +421,7 @@ extern "C" __global__ void sigreg_epps_pulley_fwd_bwd_kernel(
     int dim,
     int num_slices,
     int num_knots,
+    int cache_u,
     float t_max,
     float loss_scale,
     float* __restrict__ d_z,
@@ -436,8 +437,8 @@ extern "C" __global__ void sigreg_epps_pulley_fwd_bwd_kernel(
     double* s_red = smem;
     double* s_coeff_c = s_red + JEPA_MAX_WARPS_PER_BLOCK;
     double* s_coeff_s = s_coeff_c + num_knots;
-    const bool cache_u = (n_samples <= 4096);
-    double* s_u = cache_u ? (s_coeff_s + num_knots) : nullptr;
+    const bool use_cache_u = (cache_u != 0);
+    double* s_u = use_cache_u ? (s_coeff_s + num_knots) : nullptr;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int bdim = static_cast<int>(blockDim.x);
@@ -471,7 +472,7 @@ extern "C" __global__ void sigreg_epps_pulley_fwd_bwd_kernel(
         const double inv_dir_norm = 1.0 / fmax(dir_norm, dir_eps);
 
         // Cache projected values u[r] = sqrt(dim) * dot(z[r], d_hat[:, s]) when n_samples <= 4096.
-        if (cache_u) {
+        if (use_cache_u) {
             for (int r = tid; r < n_samples; r += bdim) {
                 if (valid_mask != nullptr && valid_mask[r] == 0u) {
                     s_u[r] = 0.0;
@@ -502,7 +503,7 @@ extern "C" __global__ void sigreg_epps_pulley_fwd_bwd_kernel(
                     continue;
                 }
                 double urs;
-                if (cache_u) {
+                if (use_cache_u) {
                     urs = s_u[r];
                 } else {
                     const size_t z_off = static_cast<size_t>(r) * u_dim;
@@ -539,7 +540,7 @@ extern "C" __global__ void sigreg_epps_pulley_fwd_bwd_kernel(
             }
             const size_t z_off = static_cast<size_t>(r) * u_dim;
             double urs;
-            if (cache_u) {
+            if (use_cache_u) {
                 urs = s_u[r];
             } else {
                 double acc = 0.0;
