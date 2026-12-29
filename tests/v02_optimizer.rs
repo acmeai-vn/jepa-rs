@@ -708,14 +708,14 @@ fn test_phase1_phase2_mono_dual_cpu_smoke_with_asm_muon() {
         max_steps: Some(2),
         resume: false,
     };
-    let p1_ckpt = run_phase1(&cfg, &p1_args_2, &backend).unwrap();
+    let _ = run_phase1(&cfg, &p1_args_2, &backend).unwrap();
     check_ckpt(&p1_dir, 2);
     let p1_args_3 = Phase1Args {
         max_steps: Some(3),
         resume: true,
         ..p1_args_2
     };
-    let p1_ckpt = run_phase1(&cfg, &p1_args_3, &backend).unwrap_or(p1_ckpt);
+    let p1_ckpt = run_phase1(&cfg, &p1_args_3, &backend).unwrap();
     check_ckpt(&p1_dir, 3);
 
     // Phase 2: 2 steps + resume to step 3
