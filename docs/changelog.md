@@ -2,7 +2,7 @@
 
 # Version & Technology History — `jepa-rs`
 
-This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to the standalone open-source release (**`v0.1.0`**). Each milestone records:
+This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to the **`v0.2.0`** release. Each milestone records:
 1. **Technologies & techniques applied** (with links to primary papers, standards, and internal modules).
 2. **Problems & bottlenecks solved**.
 3. **Verification results & real-world measurements**.
@@ -11,14 +11,15 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Evolution Summary (`v0.0.1` → `v0.1.0`)
+## Evolution Summary (`v0.0.1` → `v0.2.0`)
 
 | Version | Scope / Architecture | Verification / Performance | Key Milestone |
 |---|---|---|---|
 | **`v0.0.1`** *(CPU Reference Core)* | Pure-`std` Rust `FP32` · `0` proc-macro | PyTorch & finite-diff parity **`< 1e-4`** | Built-in YAML, JSON, `.safetensors`, `JEPQ` v1 `.jbin`, `ChaCha20Rng`, hand-written forward/backward for `JEPAReasoner`, `MonoTalker`, `DualTalker`, `LoRA`, `VICReg`, `SIGReg`, `InfoNCE`, `AdamW`, `EMA` |
 | **`v0.0.2`** *(CUDA `sm_80` — V3.0)* | Single-arch NVIDIA A100 `sm_80` | **`89/89`** CUDA self-tests · **>20×** speedup vs PyTorch on A100 (>13h → <1h) | Direct CUDA Driver API (`libcuda`) + `cuBLASLt` BF16→FP32, 6 custom `.cu` modules, `StaticKvArena` 0-copy BPTT rollout, Batched Masked Varlen QA, `MetricsDevBuf` 0-sync inner loop, `--warm-resume-weights` |
 | **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | 12-layer `DualTalker` decoder (`dual_decoder_lr_scale`), LS-JEPA Phase 2B replay (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, per-parameter `__meta__.steps` AdamW), 9 multi-CTA tiled `VICReg`/`Uniformity` kernels |
-| **`v0.1.0`** *(Open-Source `jepa-rs`)* | **Current release** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · Linux + Windows CI | Multi-arch `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic per-GPU opt-in shared memory (`plan_sigreg_smem`), `CudaDualTalker` block gradient checkpointing (16–24 GB GPUs), native **`jepa-rs phase1`** completing the 4-stage CLI, domain-agnostic presets & bilingual docs |
+| **`v0.1.0`** *(Open-Source `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · Linux + Windows CI | Multi-arch `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic per-GPU opt-in shared memory (`plan_sigreg_smem`), `CudaDualTalker` block gradient checkpointing (16–24 GB GPUs), native **`jepa-rs phase1`** completing the 4-stage CLI, domain-agnostic presets & bilingual docs |
+| **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | **Current release** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | All CPU unit/integration tests + `JEPA_CUDA_CHECK_ONLY=1` clippy clean · `0` new crates | Opt-in Hybrid **`ASM-Muon` + `AdamW`** optimizer (50% less 2D state VRAM), pure-`FP32` **`Weak-SIGReg`** & Thrust-free **`PolarReg`**, **`LS-JEPA`** multi-horizon rollout drift telemetry (`K=1,4,8,16`) & convex endpoint anchor, and **`NumericBridge`** per-layer **`jepa-rs parity`** CLI (6th subcommand) |
 
 ---
 
@@ -95,10 +96,20 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Roadmap (`v0.2.0+`)
+### `v0.2.0` — Hybrid `ASM-Muon`, `Weak-SIGReg` / `PolarReg`, `LS-JEPA` Drift & `jepa-rs parity` CLI
+- **Technologies & techniques applied:**
+  - **Hybrid `ASM-Muon` + `AdamW` Optimizer ([`arXiv:2612.34357`](https://arxiv.org/abs/2612.34357), [`src/optim/muon.rs`](../src/optim/muon.rs), [`cuda/optim_ema.cu`](../cuda/optim_ema.cu)):** Opt-in via `train.optimizer: asm_muon` (`muon_momentum`, `muon_nesterov`, `muon_ns_steps`, `muon_theta_peak`). Routes 2D hidden matrices to single-buffer `ASM-Muon` (quintic Newton–Schulz with short-side Gram optimization, BF16-operand / FP32-accumulate contract, angle-scheduled step with Frobenius norm floor, decoupled weight decay scaled by `lr_eff * wd`), while keeping embeddings, 1D norms, scalars, and LoRA adapters on `AdamW`. Supported uniformly across `phase1`, `phase2`, `mono`, and `dual` (including Stage 3A masked freeze) with `__meta__.optimizer_kind` in `optimizer.safetensors` and zero inner-loop D2H syncs.
+  - **`Weak-SIGReg` ([`arXiv:2603.05924`](https://arxiv.org/abs/2603.05924), [`src/losses/weak_sigreg.rs`](../src/losses/weak_sigreg.rs)) & `PolarReg` ([`arXiv:2611.31216`](https://arxiv.org/abs/2611.31216), [`src/losses/polarreg.rs`](../src/losses/polarreg.rs), [`cuda/losses.cu`](../cuda/losses.cu)):** Opt-in via `train.reg_mode: sigreg | weak_sigreg | polarreg`. `Weak-SIGReg` replaces `FP64` `sin`/`cos` Epps–Pulley loops with pure-`FP32` sketched covariance matching against exact Gram target $G = \hat{D}^T \hat{D}$. `PolarReg` decouples hypersphere directional quantile matching ($\mathcal{C}_d$ via Student-$t_\nu$ / Hill Cornish–Fisher) from pre-L2 `Predictor` radial quantile matching ($\tilde{Q}_{\chi_d}$ via Wilson–Hilferty + Acklam `normal_icdf`) using a Thrust-free power-of-2 bitonic sort over capped-512 even-stride subsamples so $\langle \nabla \mathcal{L}_{\text{SST}}, \nabla \ell_{\text{rad}} \rangle \equiv 0$.
+  - **`LS-JEPA` Multi-Horizon Rollout Drift Telemetry & Endpoint Anchor ([`arXiv:2612.40732`](https://arxiv.org/abs/2612.40732), [`src/train/collapse.rs`](../src/train/collapse.rs)):** Logs `drift_loss_k{k}`, `rel_drift_k{k}_pct`, and `rel_drift_pct` across `K = [1, 4, 8, 16]` on Phase 2 checkpoint saves against the EMA target reasoner (zero inner-loop overhead). Adds opt-in `train.endpoint_loss_weight` (default `0.0`) blending the final rollout step `s = rollout_ks[b] - 1` strictly inside `rollout_loss_weight` without overwriting trajectory gradients.
+  - **`NumericBridge` Per-Layer Cross-Backend Parity CLI ([`arXiv:2612.41334`](https://arxiv.org/abs/2612.41334), [`src/train/parity.rs`](../src/train/parity.rs)):** Adds the 6th public CLI subcommand `jepa-rs parity --config <yaml> [--ckpt <safetensors>] [--target-ckpt <safetensors>] [--mode phase1|phase2|mono|dual] [--device cuda|cuda:<N>|cpu] [--seed 20261229] [--cos-tol 1e-3] [--abs-tol 5e-2] [--json-out <path>]`. Pure-`std` (`0` `unsafe`, `f64` accumulation), traces forward layers, rollout steps, loss, per-parameter `grad.<name>`, and `param_grads.all`, pinpointing `first_divergent_stage` and classifying `nan_or_inf`, `layout_or_indexing`, `norm_or_scale_mismatch`, or `bf16_rounding_drift`.
+- **Backward compatibility:** Default values (`optimizer: adamw`, `reg_mode: sigreg`, `endpoint_loss_weight: 0.0`) preserve exact `v0.1.0` math, YAML configs, and `optimizer.safetensors` wire compatibility.
+- **Verification note:** CPU test suite, `jepa-rs self-test --device cpu`, `jepa-rs parity --device cpu`, and `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings` pass with `0` warnings and `0` new crates; full `nvcc` `.fatbin` compilation and live GPU `jepa-rs self-test --device cuda` / `jepa-rs parity --device cuda` require an `sm_80+` CUDA host.
+
+---
+
+## Roadmap (`v0.3.0+`)
 
 | Target Version | Planned Scope | Goal |
 |---|---|---|
-| **`v0.2.0`** | **Hybrid `ASM-Muon` + `AdamW` optimizer** ([`arXiv:2612.34357`](https://arxiv.org/abs/2612.34357)), **`Weak-SIGReg`** ([`arXiv:2603.05924`](https://arxiv.org/abs/2603.05924)) & **`PolarReg`** ([`arXiv:2611.31216`](https://arxiv.org/abs/2611.31216)) anti-collapse regularizers, **`LS-JEPA`** multi-horizon rollout drift telemetry (`K=1,4,8,16`) & endpoint anchor ([`arXiv:2612.40732`](https://arxiv.org/abs/2612.40732)), and **`NumericBridge`** per-layer cross-backend `jepa-rs parity` CLI ([`arXiv:2612.41334`](https://arxiv.org/abs/2612.41334)) | Cut 2D optimizer VRAM by 50% & accelerate convergence, eliminate `FP64` `sin`/`cos` bottlenecks on 1:64-throttled consumer/cloud GPUs (`sm_86`/`sm_89`) while removing isotropic norm-direction gradient conflict, stabilize deep rollouts, and automate layer-by-layer CPU vs CUDA parity diagnostics |
 | **`v0.3.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + `uint32` token shards (`128k–256k` vocab), native Rust `.bin`/`.jbin` packer, and **`LR-JEPA`** ([`arXiv:2612.35332`](https://arxiv.org/abs/2612.35332)) / **`S²-JEPA`** ([`arXiv:2612.29447`](https://arxiv.org/abs/2612.29447)) action-conditioned & self-sparsifying extensions following research ablation | Eliminate global logit buffers for large-vocab tokenizers, remove Python data-packing steps, and support latent planning & sparse representations |
 | **`v0.4.0`** | Hybrid-granularity **`FP8` Tensor-Core training** on `sm_89+` ([`arXiv:2509.22536`](https://arxiv.org/abs/2509.22536)), Multi-GPU Data Parallelism (DDP / NCCL), and GGUF inference export bridge | Unlock Ada/Hopper/Blackwell FP8 training throughput, scale across multi-GPU nodes, and export directly to local inference engines |

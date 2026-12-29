@@ -419,4 +419,176 @@ impl MonoTalker {
             valid_tokens,
         })
     }
+
+    /// Dedicated read-only parity trace forward+backward pass (zero overhead on `forward_bwd`).
+    /// Returns `(stages, TalkerOutput)` with `latent_in`, `blocks.{i}.post_attn`,
+    /// `blocks.{i}.post_mlp`, `logits`, `loss`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_forward_bwd<B: Backend>(
+        &mut self,
+        backend: &B,
+        latents: &[f32],
+        batch_size: usize,
+        m_steps: usize,
+        targets: &[i32],
+        t_tgt: usize,
+        d_latents_opt: Option<&mut [f32]>,
+    ) -> Result<(super::NamedTraceStages, TalkerOutput)> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let rows = batch_size * m_steps;
+        let mut stages: Vec<(String, Vec<f32>)> = Vec::with_capacity(3 + self.blocks.len() * 2);
+        stages.push(("latent_in".to_string(), latents.to_vec()));
+
+        let mut rope_scratch = None;
+        let (cos_tab, sin_tab) = get_rope_tables(
+            self.rope_max_len,
+            &self.rope_cos,
+            &self.rope_sin,
+            hd,
+            self.cfg.rope_theta as f32,
+            m_steps,
+            &mut rope_scratch,
+        );
+
+        let mut x = latents.to_vec();
+        let mut caches = Vec::with_capacity(self.blocks.len());
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let (x_next, bc) = blk.forward_prefill(
+                backend,
+                &x,
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                self.cfg.norm_eps as f32,
+                true,
+                None,
+                cos_tab,
+                sin_tab,
+                0,
+                None,
+                None,
+                None,
+                true,
+                None,
+            )?;
+            stages.push((format!("blocks.{i}.post_attn"), bc.x_mid.clone()));
+            stages.push((format!("blocks.{i}.post_mlp"), x_next.clone()));
+            x = x_next;
+            caches.push(bc);
+        }
+
+        let mut norm_out = vec![0.0f32; rows * d_model];
+        let mut inv_rms = vec![0.0f32; rows];
+        backend.rmsnorm_fwd(
+            &x,
+            &self.norm_f_weight.data,
+            rows,
+            d_model,
+            self.cfg.norm_eps as f32,
+            &mut norm_out,
+            &mut inv_rms,
+        )?;
+        let mut logits = vec![0.0f32; rows * vocab];
+        linear_fwd(backend, &norm_out, &self.lm_head, rows, &mut logits)?;
+        stages.push(("logits".to_string(), logits.clone()));
+
+        let mut logits_slice = Vec::with_capacity(batch_size * t_tgt * vocab);
+        for bi in 0..batch_size {
+            let start = bi * m_steps * vocab;
+            logits_slice.extend_from_slice(&logits[start..start + t_tgt * vocab]);
+        }
+
+        let (loss, valid_tokens, d_logits_slice) = chunked_cross_entropy_fwd_bwd(
+            &logits_slice,
+            targets,
+            vocab,
+            0.0,
+            DEFAULT_CE_CHUNK_TOKENS,
+        );
+        stages.push(("loss".to_string(), vec![loss]));
+
+        if valid_tokens == 0 {
+            if let Some(dl) = d_latents_opt {
+                dl.fill(0.0);
+            }
+            return Ok((
+                stages,
+                TalkerOutput {
+                    logits,
+                    loss: 0.0,
+                    valid_tokens: 0,
+                },
+            ));
+        }
+
+        let mut d_logits = vec![0.0f32; rows * vocab];
+        for bi in 0..batch_size {
+            let src = bi * t_tgt * vocab;
+            let dst = bi * m_steps * vocab;
+            d_logits[dst..dst + t_tgt * vocab]
+                .copy_from_slice(&d_logits_slice[src..src + t_tgt * vocab]);
+        }
+
+        let mut d_norm_out = vec![0.0f32; rows * d_model];
+        linear_bwd(
+            backend,
+            &d_logits,
+            &norm_out,
+            &mut self.lm_head,
+            rows,
+            &mut d_norm_out,
+            true,
+        )?;
+
+        let mut d_x = vec![0.0f32; rows * d_model];
+        backend.rmsnorm_bwd(
+            &d_norm_out,
+            &x,
+            &self.norm_f_weight.data,
+            &inv_rms,
+            rows,
+            d_model,
+            &mut d_x,
+            &mut self.norm_f_weight.grad,
+        )?;
+
+        for layer_idx in (0..self.blocks.len()).rev() {
+            d_x = self.blocks[layer_idx].backward_prefill(
+                backend,
+                &d_x,
+                &caches[layer_idx],
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                true,
+                None,
+                cos_tab,
+                sin_tab,
+                None,
+                None,
+                true,
+                None,
+            )?;
+        }
+
+        if let Some(dl) = d_latents_opt {
+            dl.copy_from_slice(&d_x);
+        }
+
+        Ok((
+            stages,
+            TalkerOutput {
+                logits,
+                loss,
+                valid_tokens,
+            },
+        ))
+    }
 }

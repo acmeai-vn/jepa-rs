@@ -2,7 +2,7 @@
 
 # Lịch sử phiên bản & Công nghệ — `jepa-rs`
 
-Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản phát hành mã nguồn mở **`v0.1.0`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản phát hành **`v0.2.0`**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm liên kết bài báo gốc, đặc tả chuẩn & mã nguồn nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
 3. **Kết quả kiểm chứng & đo thực tế**.
@@ -11,14 +11,15 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.1.0`)
+## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.2.0`)
 
 | Phiên bản | Phạm vi / Kiến trúc | Kết quả kiểm chứng / Hiệu năng | Cột mốc chính |
 |---|---|---|---|
 | **`v0.0.1`** *(CPU Reference Core)* | Pure-`std` Rust `FP32` · `0` proc-macro | Khớp PyTorch & finite-diff **`< 1e-4`** | Bộ đọc/ghi YAML, JSON, `.safetensors`, `JEPQ` v1 `.jbin`, `ChaCha20Rng`, forward/backward viết tay cho `JEPAReasoner`, `MonoTalker`, `DualTalker`, `LoRA`, `VICReg`, `SIGReg`, `InfoNCE`, `AdamW`, `EMA` |
 | **`v0.0.2`** *(CUDA `sm_80` — V3.0)* | Single-arch NVIDIA A100 `sm_80` | **`89/89`** CUDA self-tests · **>20×** nhanh hơn PyTorch trên A100 (từ >13h xuống dưới 1 giờ) | CUDA Driver API (`libcuda`) + `cuBLASLt` BF16→FP32, 6 module `.cu`, `StaticKvArena` 0-copy BPTT rollout, Batched Masked Varlen QA, `MetricsDevBuf` 0-sync inner loop, `--warm-resume-weights` |
 | **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | Decoder `DualTalker` 12 tầng (`dual_decoder_lr_scale`), LS-JEPA replay Phase 2B (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, `__meta__.steps` AdamW), 9 kernel multi-CTA tiled `VICReg`/`Uniformity` |
-| **`v0.1.0`** *(Mã nguồn mở `jepa-rs`)* | **Bản hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · CI Linux + Windows | Đa kiến trúc `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic opt-in shared memory (`plan_sigreg_smem`), block gradient checkpointing cho `CudaDualTalker` (GPU 16–24 GB), lệnh **`jepa-rs phase1`** trọn vẹn 4 giai đoạn, cấu hình trung lập & tài liệu song ngữ |
+| **`v0.1.0`** *(Mã nguồn mở `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · CI Linux + Windows | Đa kiến trúc `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic opt-in shared memory (`plan_sigreg_smem`), block gradient checkpointing cho `CudaDualTalker` (GPU 16–24 GB), lệnh **`jepa-rs phase1`** trọn vẹn 4 giai đoạn, cấu hình trung lập & tài liệu song ngữ |
+| **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | **Bản hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Toàn bộ test CPU + `JEPA_CUDA_CHECK_ONLY=1` clippy sạch · `0` crate mới | Bộ tối ưu lai **`ASM-Muon` + `AdamW`** (giảm 50% VRAM trạng thái 2D), **`Weak-SIGReg`** thuần `FP32` & **`PolarReg`** không Thrust, đo độ trôi đa chân trời **`LS-JEPA`** (`K=1,4,8,16`) & neo điểm cuối, cùng CLI đối chiếu số học từng tầng **`jepa-rs parity`** (lệnh thứ 6) |
 
 ---
 
@@ -95,10 +96,20 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Định hướng tiếp theo (Roadmap `v0.2.0+`)
+### `v0.2.0` — `ASM-Muon` lai, `Weak-SIGReg` / `PolarReg`, `LS-JEPA` Drift & CLI `jepa-rs parity`
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **Bộ tối ưu lai `ASM-Muon` + `AdamW` ([`arXiv:2612.34357`](https://arxiv.org/abs/2612.34357), [`src/optim/muon.rs`](../src/optim/muon.rs), [`cuda/optim_ema.cu`](../cuda/optim_ema.cu)):** Bật tùy chọn qua `train.optimizer: asm_muon` (`muon_momentum`, `muon_nesterov`, `muon_ns_steps`, `muon_theta_peak`). Đưa các ma trận 2D ẩn sang `ASM-Muon` 1 bộ đệm (Newton–Schulz bậc 5 tối ưu cạnh ngắn, chuẩn BF16-operand / FP32-accumulate, bước góc có sàn chuẩn Frobenius, weight decay tách rời theo `lr_eff * wd`), giữ embedding, norm 1D, scalar và LoRA trên `AdamW`. Hỗ trợ đồng nhất `phase1`, `phase2`, `mono`, `dual` (gồm khóa mặt nạ Stage 3A), lưu `__meta__.optimizer_kind` trong `optimizer.safetensors` và 0 đồng bộ D2H vòng lặp trong.
+  - **`Weak-SIGReg` ([`arXiv:2603.05924`](https://arxiv.org/abs/2603.05924), [`src/losses/weak_sigreg.rs`](../src/losses/weak_sigreg.rs)) & `PolarReg` ([`arXiv:2611.31216`](https://arxiv.org/abs/2611.31216), [`src/losses/polarreg.rs`](../src/losses/polarreg.rs), [`cuda/losses.cu`](../cuda/losses.cu)):** Bật qua `train.reg_mode: sigreg | weak_sigreg | polarreg`. `Weak-SIGReg` thay thế vòng lặp `FP64` `sin`/`cos` bằng khớp hiệp phương sai ngẫu nhiên thuần `FP32` theo đích Gram chính xác $G = \hat{D}^T \hat{D}$. `PolarReg` tách bạch điều chuẩn góc ($\mathcal{C}_d$ qua Student-$t_\nu$ / Hill Cornish–Fisher) và điều chuẩn bán kính pre-L2 `Predictor` ($\tilde{Q}_{\chi_d}$ qua Wilson–Hilferty + Acklam `normal_icdf`) bằng bitonic sort không Thrust trên mẫu đều tối đa 512 hàng, đảm bảo $\langle \nabla \mathcal{L}_{\text{SST}}, \nabla \ell_{\text{rad}} \rangle \equiv 0$.
+  - **Đo độ trôi đa chân trời & neo điểm cuối `LS-JEPA` ([`arXiv:2612.40732`](https://arxiv.org/abs/2612.40732), [`src/train/collapse.rs`](../src/train/collapse.rs)):** Ghi `drift_loss_k{k}`, `rel_drift_k{k}_pct` và `rel_drift_pct` tại `K = [1, 4, 8, 16]` mỗi khi lưu checkpoint Phase 2 đối chiếu EMA target reasoner (0 overhead vòng lặp trong). Thêm `train.endpoint_loss_weight` (mặc định `0.0`) pha trộn lồi bước cuối `s = rollout_ks[b] - 1` bên trong `rollout_loss_weight` mà không ghi đè gradient quỹ đạo.
+  - **CLI đối chiếu số học từng tầng `jepa-rs parity` kiểu `NumericBridge` ([`arXiv:2612.41334`](https://arxiv.org/abs/2612.41334), [`src/train/parity.rs`](../src/train/parity.rs)):** Lệnh thứ 6 `jepa-rs parity --config <yaml> [--ckpt <safetensors>] [--target-ckpt <safetensors>] [--mode phase1|phase2|mono|dual] [--device cuda|cuda:<N>|cpu] [--seed 20261229] [--cos-tol 1e-3] [--abs-tol 5e-2] [--json-out <path>]`. Thuần `std` (`0` `unsafe`, tích lũy `f64`), theo dõi từng tầng forward, `rollout_step_{s}`, `loss`, `grad.<name>` và `param_grads.all`, chỉ đích danh `first_divergent_stage` và phân loại nguyên nhân gốc.
+- **Tương thích ngược:** Giá trị mặc định (`optimizer: adamw`, `reg_mode: sigreg`, `endpoint_loss_weight: 0.0`) giữ nguyên 100% toán học, YAML và định dạng `optimizer.safetensors` của `v0.1.0`.
+- **Lưu ý kiểm chứng:** Bộ test CPU, `jepa-rs self-test --device cpu`, `jepa-rs parity --device cpu` và `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings` đạt `0` cảnh báo và `0` crate mới; biên dịch `.fatbin` qua `nvcc` cùng kiểm chứng trực tiếp `jepa-rs self-test --device cuda` / `jepa-rs parity --device cuda` cần máy chủ có GPU NVIDIA `sm_80+`.
+
+---
+
+## Định hướng tiếp theo (Roadmap `v0.3.0+`)
 
 | Phiên bản dự kiến | Hạng mục chính | Mục tiêu |
 |---|---|---|
-| **`v0.2.0`** | **Bộ tối ưu lai `ASM-Muon` + `AdamW`** ([`arXiv:2612.34357`](https://arxiv.org/abs/2612.34357)), bộ điều chuẩn chống sụp đổ **`Weak-SIGReg`** ([`arXiv:2603.05924`](https://arxiv.org/abs/2603.05924)) & **`PolarReg`** ([`arXiv:2611.31216`](https://arxiv.org/abs/2611.31216)), đo độ trôi đa chân trời (`K=1,4,8,16`) & neo điểm cuối **`LS-JEPA`** ([`arXiv:2612.40732`](https://arxiv.org/abs/2612.40732)), cùng CLI đối chiếu số học từng tầng **`jepa-rs parity`** kiểu **`NumericBridge`** ([`arXiv:2612.41334`](https://arxiv.org/abs/2612.41334)) | Giảm 50% VRAM trạng thái optimizer 2D & tăng tốc hội tụ, xóa nút thắt `FP64` `sin`/`cos` trên GPU tiêu dùng/cloud bị bóp `1:64` (`sm_86`/`sm_89`) đồng thời gỡ xung đột gradient đẳng hướng, ổn định rollout sâu và tự động khoanh vùng lệch số học CPU vs CUDA |
 | **`v0.3.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + shard `uint32` cho từ vựng lớn (`128k–256k`), công cụ đóng gói `.bin`/`.jbin` thuần Rust, và mở rộng **`LR-JEPA`** ([`arXiv:2612.35332`](https://arxiv.org/abs/2612.35332)) / **`S²-JEPA`** ([`arXiv:2612.29447`](https://arxiv.org/abs/2612.29447)) sau kiểm chứng thực nghiệm | Xóa bỏ bộ đệm logit toàn cục cho từ điển lớn, bỏ phụ thuộc Python khi đóng gói dữ liệu và hỗ trợ lập kế hoạch latent / biểu diễn thưa |
 | **`v0.4.0`** | Huấn luyện **`FP8` độ mịn lai trên Tensor Core `sm_89+`** ([`arXiv:2509.22536`](https://arxiv.org/abs/2509.22536)), huấn luyện đa GPU (DDP / NCCL) và cầu xuất trọng số GGUF | Mở khóa thông lượng FP8 trên Ada/Hopper/Blackwell, mở rộng cụm nhiều GPU và tích hợp trực tiếp với engine suy luận |

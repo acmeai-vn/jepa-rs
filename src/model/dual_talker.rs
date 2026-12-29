@@ -1404,4 +1404,263 @@ impl DualTalker {
             valid_tokens,
         })
     }
+
+    /// Dedicated read-only parity trace forward+backward pass with `context_dropout_p = 0.0`.
+    /// Returns `(stages, TalkerOutput)` with `enc_out`, `dec_blocks.{i}.post_attn`,
+    /// `dec_blocks.{i}.post_cross_attn`, `dec_blocks.{i}.post_mlp`, `logits`, `loss`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_forward_bwd<B: Backend>(
+        &mut self,
+        backend: &B,
+        ctx_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        latents: &[f32],
+        m_steps: usize,
+        targets: &[i32],
+        label_smoothing: f32,
+        training: bool,
+        d_latents_opt: Option<&mut [f32]>,
+    ) -> Result<(super::NamedTraceStages, TalkerOutput)> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let eps = self.cfg.norm_eps as f32;
+        let q_rows = batch_size * seq_len;
+        let kv_rows = batch_size * m_steps;
+        let mut stages: Vec<(String, Vec<f32>)> =
+            Vec::with_capacity(3 + self.decoder_blocks.len() * 3);
+
+        let mut x = vec![0.0f32; q_rows * d_model];
+        backend.embedding_fwd(&self.tok_emb.data, ctx_ids, d_model, &mut x)?;
+
+        let mut enc_scratch = None;
+        let (enc_cos, enc_sin) = get_rope_tables(
+            self.enc_rope_max_len,
+            &self.enc_rope_cos,
+            &self.enc_rope_sin,
+            hd,
+            self.cfg.rope_theta as f32,
+            m_steps,
+            &mut enc_scratch,
+        );
+        let mut h_lat = latents.to_vec();
+        let mut enc_caches = Vec::with_capacity(self.enc_blocks.len());
+        for blk in &self.enc_blocks {
+            let (next, bc) = blk.forward_prefill(
+                backend,
+                &h_lat,
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                false,
+                None,
+                enc_cos,
+                enc_sin,
+                0,
+                None,
+                None,
+                None,
+                training,
+                None,
+            )?;
+            h_lat = next;
+            enc_caches.push(bc);
+        }
+        let mut h_lat_norm = vec![0.0f32; kv_rows * d_model];
+        let mut enc_inv_rms = vec![0.0f32; kv_rows];
+        backend.rmsnorm_fwd(
+            &h_lat,
+            &self.enc_norm_weight.data,
+            kv_rows,
+            d_model,
+            eps,
+            &mut h_lat_norm,
+            &mut enc_inv_rms,
+        )?;
+        stages.push(("enc_out".to_string(), h_lat_norm.clone()));
+
+        let mut dec_scratch = None;
+        let (dec_cos, dec_sin) = get_rope_tables(
+            self.dec_rope_max_len,
+            &self.dec_rope_cos,
+            &self.dec_rope_sin,
+            hd,
+            self.cfg.rope_theta as f32,
+            seq_len,
+            &mut dec_scratch,
+        );
+        let mut dec_caches = Vec::with_capacity(self.decoder_blocks.len());
+        for (i, blk) in self.decoder_blocks.iter().enumerate() {
+            let (next, bc) = blk.forward(
+                backend,
+                &x,
+                &h_lat_norm,
+                batch_size,
+                seq_len,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                dec_cos,
+                dec_sin,
+            )?;
+            stages.push((format!("dec_blocks.{i}.post_attn"), bc.x_after_self.clone()));
+            stages.push((
+                format!("dec_blocks.{i}.post_cross_attn"),
+                bc.x_after_cross.clone(),
+            ));
+            stages.push((format!("dec_blocks.{i}.post_mlp"), next.clone()));
+            x = next;
+            dec_caches.push(bc);
+        }
+
+        let mut norm_out = vec![0.0f32; q_rows * d_model];
+        let mut norm_inv_rms = vec![0.0f32; q_rows];
+        backend.rmsnorm_fwd(
+            &x,
+            &self.norm_f_weight.data,
+            q_rows,
+            d_model,
+            eps,
+            &mut norm_out,
+            &mut norm_inv_rms,
+        )?;
+        let mut logits = vec![0.0f32; q_rows * vocab];
+        {
+            let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_emb);
+            linear_fwd(backend, &norm_out, head_w, q_rows, &mut logits)?;
+        }
+        stages.push(("logits".to_string(), logits.clone()));
+
+        let effective_ls = if training { label_smoothing } else { 0.0 };
+        let (loss, valid_tokens, d_logits) = chunked_cross_entropy_fwd_bwd(
+            &logits,
+            targets,
+            vocab,
+            effective_ls,
+            DEFAULT_CE_CHUNK_TOKENS,
+        );
+        stages.push(("loss".to_string(), vec![loss]));
+
+        if valid_tokens == 0 {
+            if let Some(dl) = d_latents_opt {
+                dl.fill(0.0);
+            }
+            return Ok((
+                stages,
+                TalkerOutput {
+                    logits,
+                    loss: 0.0,
+                    valid_tokens: 0,
+                },
+            ));
+        }
+
+        let mut d_norm_out = vec![0.0f32; q_rows * d_model];
+        if let Some(ref mut lh) = self.lm_head {
+            linear_bwd(
+                backend,
+                &d_logits,
+                &norm_out,
+                lh,
+                q_rows,
+                &mut d_norm_out,
+                true,
+            )?;
+        } else {
+            linear_bwd(
+                backend,
+                &d_logits,
+                &norm_out,
+                &mut self.tok_emb,
+                q_rows,
+                &mut d_norm_out,
+                true,
+            )?;
+        }
+
+        let mut d_x = vec![0.0f32; q_rows * d_model];
+        backend.rmsnorm_bwd(
+            &d_norm_out,
+            &x,
+            &self.norm_f_weight.data,
+            &norm_inv_rms,
+            q_rows,
+            d_model,
+            &mut d_x,
+            &mut self.norm_f_weight.grad,
+        )?;
+
+        let mut d_h_lat_norm = vec![0.0f32; kv_rows * d_model];
+        for layer_idx in (0..self.decoder_blocks.len()).rev() {
+            d_x = self.decoder_blocks[layer_idx].backward(
+                backend,
+                &d_x,
+                &h_lat_norm,
+                &dec_caches[layer_idx],
+                batch_size,
+                seq_len,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                dec_cos,
+                dec_sin,
+                &mut d_h_lat_norm,
+            )?;
+        }
+        backend.embedding_bwd(&d_x, ctx_ids, d_model, &mut self.tok_emb.grad)?;
+
+        let mut d_h_lat = vec![0.0f32; kv_rows * d_model];
+        backend.rmsnorm_bwd(
+            &d_h_lat_norm,
+            &h_lat,
+            &self.enc_norm_weight.data,
+            &enc_inv_rms,
+            kv_rows,
+            d_model,
+            &mut d_h_lat,
+            &mut self.enc_norm_weight.grad,
+        )?;
+
+        for layer_idx in (0..self.enc_blocks.len()).rev() {
+            d_h_lat = self.enc_blocks[layer_idx].backward_prefill(
+                backend,
+                &d_h_lat,
+                &enc_caches[layer_idx],
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                false,
+                None,
+                enc_cos,
+                enc_sin,
+                None,
+                None,
+                true,
+                None,
+            )?;
+        }
+
+        if let Some(dl) = d_latents_opt {
+            dl.copy_from_slice(&d_h_lat);
+        }
+
+        Ok((
+            stages,
+            TalkerOutput {
+                logits,
+                loss,
+                valid_tokens,
+            },
+        ))
+    }
 }

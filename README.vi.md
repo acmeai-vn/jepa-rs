@@ -69,7 +69,11 @@ Với pretraining LLM thông thường, các phép nhân ma trận song song l�
   - **Phase 2 (`phase2`)**: `JEPAReasoner` Self-Supervised Thinking (SST) với cặp backbone online/EMA target, rollout song song + BPTT, chống sụp đổ biểu diễn bằng VICReg + SIGReg Epps-Pulley, căn chỉnh QA InfoNCE + Cosine và replay Phase 2B.
   - **Mono-Talker (`mono`)**: Bộ giải mã nhẹ ánh xạ chuỗi trạng thái tiềm ẩn của Reasoner sang token.
   - **Dual-Talker (`dual`)**: Bộ mã hóa-giải mã Skydive Duo V3.1 dùng cross-attention lên biểu diễn đa tầng của Reasoner, tinh chỉnh Top-K LoRA trên Reasoner, ràng buộc Latent Anchor và huấn luyện 2 chặng (Stage 3A/3B).
-- **Bộ tự kiểm tra đối chiếu CPU/CUDA tích hợp (`self-test`)**: Kiểm chứng độ chính xác số học và các trường hợp biên cho mọi phép toán CPU/CUDA.
+- **Bộ tự kiểm tra & đối chiếu số học từng tầng (`self-test` & `parity`)**: `self-test` kiểm chứng phép toán CPU, kernel CUDA và các ca biên số học; `parity` chạy đối chiếu từng tầng kiểu `NumericBridge` (`phase1|phase2|mono|dual`), tự chỉ đích danh `first_divergent_stage`, phân loại nguyên nhân gốc (`nan_or_inf`, `layout_or_indexing`, `norm_or_scale_mismatch`, `bf16_rounding_drift`) và hỗ trợ `--json-out`.
+- **Nâng cấp tùy chọn `v0.2.0`** (giá trị mặc định giữ nguyên 100% hành vi `v0.1.0`):
+  - **Bộ tối ưu lai `ASM-Muon` + `AdamW`** (`train.optimizer: asm_muon`, `muon_momentum`, `muon_nesterov`, `muon_ns_steps`, `muon_theta_peak`): giảm một nửa VRAM trạng thái optimizer 2D (`4 B/param` so với `8 B/param`), không đồng bộ D2H trong vòng lặp trong.
+  - **`Weak-SIGReg` & `PolarReg`** (`train.reg_mode: sigreg | weak_sigreg | polarreg`): thay thế vòng lặp `FP64` `sin`/`cos` bằng khớp hiệp phương sai ngẫu nhiên thuần `FP32` (`Weak-SIGReg`) hoặc khớp phân vị góc + bán kính pre-L2 không Thrust (`PolarReg`).
+  - **Đo độ trôi đa chân trời & neo điểm cuối `LS-JEPA`** (`train.endpoint_loss_weight: 0.0..1.0`): ghi `drift_loss_k{1,4,8,16}` và `rel_drift_pct` khi lưu checkpoint Phase 2 và ổn định rollout sâu bằng neo điểm cuối lồi.
 
 ---
 
@@ -194,9 +198,18 @@ jepa-rs dual \
   --reasoner-ckpt ./runs/phase2/reasoner_phase2.safetensors \
   --ckpt-dir ./runs/dual \
   --device cuda
+
+# 5. Đối chiếu số học từng tầng chéo backend (CPU FP32 oracle vs CUDA BF16)
+jepa-rs parity \
+  --config configs/base_40gb_gpu.yaml \
+  --mode phase2 \
+  --device cuda \
+  --cos-tol 1e-3 \
+  --abs-tol 5e-2 \
+  --json-out ./runs/parity_phase2.json
 ```
 
-Chạy `jepa-rs --help` để xem toàn bộ tham số tùy chọn (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`).
+Chạy `jepa-rs --help` để xem toàn bộ tham số tùy chọn (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`, `--ckpt`, `--target-ckpt`, `--seed`, `--cos-tol`, `--abs-tol`, `--json-out`).
 
 ---
 

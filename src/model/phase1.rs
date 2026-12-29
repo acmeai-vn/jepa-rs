@@ -545,4 +545,168 @@ impl ReasonerPhase1 {
 
         Ok(((total_nll / (total_valid as f64)) as f32, total_valid))
     }
+
+    /// Dedicated read-only parity trace forward+backward pass (zero overhead on `forward_bwd`).
+    /// Returns `(stages, unscaled_mean_loss, valid_tokens)` where `stages` contains
+    /// `embed`, `blocks.{i}.post_attn`, `blocks.{i}.post_mlp`, `norm_f`, `logits`, `loss`.
+    pub fn trace_forward_bwd<B: Backend>(
+        &mut self,
+        backend: &B,
+        input_ids: &[u32],
+        targets: &[i32],
+        batch_size: usize,
+        seq_len: usize,
+        loss_scale: f32,
+    ) -> Result<(super::NamedTraceStages, f32, usize)> {
+        let rows = self.validate_io(
+            "ReasonerPhase1::trace_forward_bwd",
+            input_ids,
+            targets,
+            batch_size,
+            seq_len,
+        )?;
+        let total_valid = targets.iter().filter(|&&t| t != IGNORE_INDEX).count();
+        if rows == 0 || total_valid == 0 {
+            return Ok((vec![("loss".to_string(), vec![0.0])], 0.0, 0));
+        }
+
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let eps = self.cfg.norm_eps as f32;
+        let n = rows * d_model;
+        let mut stages: Vec<(String, Vec<f32>)> = Vec::with_capacity(4 + self.blocks.len() * 2);
+
+        let mut x = vec![0.0f32; n];
+        backend.embedding_fwd(&self.tok_emb.data, input_ids, d_model, &mut x)?;
+        stages.push(("embed".to_string(), x.clone()));
+
+        let mut rope_scratch = None;
+        let (cos_tab, sin_tab) = get_rope_tables(
+            self.rope_max_len,
+            &self.rope_cos,
+            &self.rope_sin,
+            hd,
+            self.cfg.rope_theta as f32,
+            seq_len,
+            &mut rope_scratch,
+        );
+        let mut block_caches = Vec::with_capacity(self.blocks.len());
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let (next, bc) = blk.forward_prefill(
+                backend,
+                &x,
+                batch_size,
+                seq_len,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                true,
+                None,
+                cos_tab,
+                sin_tab,
+                0,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )?;
+            stages.push((format!("blocks.{i}.post_attn"), bc.x_mid.clone()));
+            stages.push((format!("blocks.{i}.post_mlp"), next.clone()));
+            x = next;
+            block_caches.push(bc);
+        }
+
+        let mut norm_out = vec![0.0f32; n];
+        let mut inv_rms = vec![0.0f32; rows];
+        backend.rmsnorm_fwd(
+            &x,
+            &self.norm_f_weight.data,
+            rows,
+            d_model,
+            eps,
+            &mut norm_out,
+            &mut inv_rms,
+        )?;
+        stages.push(("norm_f".to_string(), norm_out.clone()));
+
+        let mut logits_full = vec![0.0f32; rows * vocab];
+        {
+            let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_emb);
+            linear_fwd(backend, &norm_out, head_w, rows, &mut logits_full)?;
+        }
+        stages.push(("logits".to_string(), logits_full.clone()));
+
+        let (loss, _, mut d_logits) =
+            chunked_cross_entropy_fwd_bwd(&logits_full, targets, vocab, 0.0, rows);
+        stages.push(("loss".to_string(), vec![loss]));
+
+        if (loss_scale - 1.0).abs() > f32::EPSILON {
+            for g in &mut d_logits {
+                *g *= loss_scale;
+            }
+        }
+        let mut d_norm_out = vec![0.0f32; n];
+        if let Some(ref mut lh) = self.lm_head {
+            linear_bwd(
+                backend,
+                &d_logits,
+                &norm_out,
+                lh,
+                rows,
+                &mut d_norm_out,
+                true,
+            )?;
+        } else {
+            linear_bwd(
+                backend,
+                &d_logits,
+                &norm_out,
+                &mut self.tok_emb,
+                rows,
+                &mut d_norm_out,
+                true,
+            )?;
+        }
+
+        let mut d_x = vec![0.0f32; n];
+        backend.rmsnorm_bwd(
+            &d_norm_out,
+            &x,
+            &self.norm_f_weight.data,
+            &inv_rms,
+            rows,
+            d_model,
+            &mut d_x,
+            &mut self.norm_f_weight.grad,
+        )?;
+
+        for layer_idx in (0..self.blocks.len()).rev() {
+            d_x = self.blocks[layer_idx].backward_prefill(
+                backend,
+                &d_x,
+                &block_caches[layer_idx],
+                batch_size,
+                seq_len,
+                h,
+                hd,
+                self.cfg.d_ff,
+                true,
+                None,
+                cos_tab,
+                sin_tab,
+                None,
+                None,
+                true,
+                None,
+            )?;
+        }
+
+        backend.embedding_bwd(&d_x, input_ids, d_model, &mut self.tok_emb.grad)?;
+
+        Ok((stages, loss, total_valid))
+    }
 }

@@ -10,6 +10,7 @@ use jepa_rs::train::cuda_trainer::{
 };
 use jepa_rs::train::dual::{DualArgs, run_dual};
 use jepa_rs::train::mono::{MonoArgs, run_mono};
+use jepa_rs::train::parity::{ParityArgs, ParityMode, run_parity};
 use jepa_rs::train::phase1::{Phase1Args, run_phase1};
 use jepa_rs::train::phase2::{Phase2Args, run_phase2};
 use jepa_rs::train::self_test::run_self_test;
@@ -37,6 +38,10 @@ Usage:
       [--stage3a-steps N] [--stage3b-steps N] [--eval-every 100] \\
       [--label-smoothing 0.05] [--grad-checkpointing auto|on|off] \\
       [--device cpu|cuda|cuda:<N>] [--log-every 50] [--resume]
+
+  jepa-rs parity --config <yaml> [--ckpt <safetensors>] [--target-ckpt <safetensors>] \\
+      [--mode phase1|phase2|mono|dual] [--device cuda|cuda:<N>|cpu] \\
+      [--seed 20261229] [--cos-tol 1e-3] [--abs-tol 5e-2] [--json-out <path>]
 ";
 
 struct ParsedFlags {
@@ -122,6 +127,24 @@ fn opt_f32(flags: &ParsedFlags, key: &str, default_val: f32) -> Result<f32> {
     }
 }
 
+fn opt_f64(flags: &ParsedFlags, key: &str, default_val: f64) -> Result<f64> {
+    match flags.values.get(key) {
+        Some(s) => s
+            .parse::<f64>()
+            .map_err(|_| AppError::InvalidInput(format!("invalid float for '{key}': '{s}'"))),
+        None => Ok(default_val),
+    }
+}
+
+fn opt_u64(flags: &ParsedFlags, key: &str, default_val: u64) -> Result<u64> {
+    match flags.values.get(key) {
+        Some(s) => s
+            .parse::<u64>()
+            .map_err(|_| AppError::InvalidInput(format!("invalid u64 for '{key}': '{s}'"))),
+        None => Ok(default_val),
+    }
+}
+
 fn parse_device(flags: &ParsedFlags) -> Result<(String, bool)> {
     let dev = flags
         .values
@@ -154,7 +177,7 @@ fn run_cli(args: &[String]) -> Result<()> {
     let rest = &args[1..];
     if matches!(
         cmd.as_str(),
-        "phase1" | "phase2" | "mono" | "dual" | "self-test"
+        "phase1" | "phase2" | "mono" | "dual" | "self-test" | "parity"
     ) && rest.iter().any(|a| a == "--help" || a == "-h")
     {
         print!("{USAGE}");
@@ -373,8 +396,56 @@ fn run_cli(args: &[String]) -> Result<()> {
             let (device, _) = parse_device(&flags)?;
             run_self_test(&device)
         }
+        "parity" => {
+            let flags = parse_flags(
+                rest,
+                &[
+                    "--config",
+                    "--ckpt",
+                    "--target-ckpt",
+                    "--mode",
+                    "--device",
+                    "--seed",
+                    "--cos-tol",
+                    "--abs-tol",
+                    "--json-out",
+                ],
+                &[],
+            )?;
+            let cfg_path = req_path(&flags, "--config")?;
+            let cfg = load_config(&cfg_path)?;
+            let mode = match flags.values.get("--mode") {
+                Some(raw) => ParityMode::parse(raw)?,
+                None => ParityMode::Phase2,
+            };
+            let device = flags
+                .values
+                .get("--device")
+                .map(String::as_str)
+                .unwrap_or("cuda")
+                .to_string();
+            let p_args = ParityArgs {
+                mode,
+                device,
+                ckpt_path: flags.values.get("--ckpt").map(PathBuf::from),
+                target_ckpt_path: flags.values.get("--target-ckpt").map(PathBuf::from),
+                seed: opt_u64(&flags, "--seed", 20261229)?,
+                cos_tol: opt_f64(&flags, "--cos-tol", 1e-3)?,
+                abs_tol: opt_f32(&flags, "--abs-tol", 5e-2)?,
+                json_out: flags.values.get("--json-out").map(PathBuf::from),
+            };
+            let report = run_parity(&cfg, &p_args)?;
+            print!("{}", report.format_table());
+            if !report.passed {
+                return Err(AppError::Format(format!(
+                    "parity check failed for mode={} ({} vs {})",
+                    report.mode, report.ref_backend, report.cand_backend
+                )));
+            }
+            Ok(())
+        }
         other => Err(AppError::InvalidInput(format!(
-            "unknown subcommand '{other}' (expected self-test, phase1, phase2, mono, or dual)"
+            "unknown subcommand '{other}' (expected self-test, phase1, phase2, mono, dual, or parity)"
         ))),
     }
 }

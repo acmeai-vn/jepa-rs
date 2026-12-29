@@ -3,6 +3,7 @@ pub mod collapse;
 pub mod cuda_trainer;
 pub mod dual;
 pub mod mono;
+pub mod parity;
 pub mod phase1;
 pub mod phase2;
 pub mod self_test;

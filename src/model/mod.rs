@@ -22,6 +22,12 @@ use crate::rng::ChaCha20Rng;
 /// Borrowed parameter tuple: `(name, shape, data, grad)`.
 pub type ParamGradRef<'a> = (&'a str, &'a [usize], &'a mut [f32], &'a mut [f32]);
 
+/// Named stage trace entries `(stage_name, flattened_f32_values)` for parity inspection.
+pub type NamedTraceStages = Vec<(String, Vec<f32>)>;
+
+/// Prefix backbone trace `(embed, per_block(post_attn, post_mlp))`.
+pub type PrefixLayerTrace = (Vec<f32>, Vec<(Vec<f32>, Vec<f32>)>);
+
 /// Shared output struct for talker forward/backward passes.
 #[derive(Debug, Clone)]
 pub struct TalkerOutput {

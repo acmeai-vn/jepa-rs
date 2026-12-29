@@ -351,12 +351,13 @@ fn test_cli_help_and_rejection_of_removed_or_bad_device_flags() {
         "jepa-rs mono",
         "jepa-rs dual",
         "jepa-rs self-test",
+        "jepa-rs parity",
     ] {
         assert!(help_txt.contains(cmd), "missing {cmd} in --help");
     }
     assert!(!help_txt.contains("parity-dump"));
 
-    for sub in ["phase1", "phase2", "mono", "dual", "self-test"] {
+    for sub in ["phase1", "phase2", "mono", "dual", "self-test", "parity"] {
         for flag in ["--help", "-h"] {
             let sub_help = Command::new(exe).args([sub, flag]).output().unwrap();
             assert!(

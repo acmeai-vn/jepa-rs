@@ -425,6 +425,12 @@ fn backward_rollout_sst<B: Backend>(
     )
 }
 
+/// Captured per-layer prefix + rollout trace emitted by `rollout_sst_step_traced`.
+#[derive(Debug, Clone)]
+pub struct Phase2LayerTrace {
+    pub stages: Vec<(String, Vec<f32>)>,
+}
+
 /// Shared batched varlen BPTT rollout SST step allowing fixed SIGReg directions and output capture.
 #[allow(clippy::too_many_arguments)]
 pub fn rollout_sst_step_with_dirs<B: Backend>(
@@ -442,6 +448,69 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
     rng: &mut ChaCha20Rng,
     fixed_dirs: Option<(&[f32], &[f32], usize, f32)>,
     capture: Option<&mut crate::model::RolloutOutput>,
+) -> Result<SstStepMetrics> {
+    rollout_sst_step_inner(
+        cfg, online, target, backend, padded_ids, batch_size, t_max, valid_lens, t0s, rollout_ks,
+        loss_scale, rng, fixed_dirs, capture, None,
+    )
+}
+
+/// Parity-traced rollout SST step returning `embed`, `blocks.{i}.post_attn`,
+/// `blocks.{i}.post_mlp`, `norm_f`, `predictor`, `rollout_step_{s}`, `loss`.
+#[allow(clippy::too_many_arguments)]
+pub fn rollout_sst_step_traced<B: Backend>(
+    cfg: &ExperimentConfig,
+    online: &mut JEPAReasoner,
+    target: &JEPAReasoner,
+    backend: &B,
+    padded_ids: &[u32],
+    batch_size: usize,
+    t_max: usize,
+    valid_lens: &[usize],
+    t0s: &[usize],
+    rollout_ks: &[usize],
+    loss_scale: f32,
+    rng: &mut ChaCha20Rng,
+    fixed_dirs: Option<(&[f32], &[f32], usize, f32)>,
+) -> Result<(SstStepMetrics, Phase2LayerTrace)> {
+    let mut trace = Phase2LayerTrace { stages: Vec::new() };
+    let m = rollout_sst_step_inner(
+        cfg,
+        online,
+        target,
+        backend,
+        padded_ids,
+        batch_size,
+        t_max,
+        valid_lens,
+        t0s,
+        rollout_ks,
+        loss_scale,
+        rng,
+        fixed_dirs,
+        None,
+        Some(&mut trace),
+    )?;
+    Ok((m, trace))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rollout_sst_step_inner<B: Backend>(
+    cfg: &ExperimentConfig,
+    online: &mut JEPAReasoner,
+    target: &JEPAReasoner,
+    backend: &B,
+    padded_ids: &[u32],
+    batch_size: usize,
+    t_max: usize,
+    valid_lens: &[usize],
+    t0s: &[usize],
+    rollout_ks: &[usize],
+    loss_scale: f32,
+    rng: &mut ChaCha20Rng,
+    fixed_dirs: Option<(&[f32], &[f32], usize, f32)>,
+    capture: Option<&mut crate::model::RolloutOutput>,
+    trace_out: Option<&mut Phase2LayerTrace>,
 ) -> Result<SstStepMetrics> {
     let d_model = cfg.model.d_model;
     let r_w = cfg.train.rollout_loss_weight as f32;
@@ -464,6 +533,26 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
     )?;
     if let Some(slot) = capture {
         *slot = out.clone();
+    }
+    if let Some(tr) = trace_out {
+        let (embed, blocks) = cache.extract_prefix_trace();
+        tr.stages.push(("embed".to_string(), embed));
+        for (i, (pa, pm)) in blocks.into_iter().enumerate() {
+            tr.stages.push((format!("blocks.{i}.post_attn"), pa));
+            tr.stages.push((format!("blocks.{i}.post_mlp"), pm));
+        }
+        tr.stages
+            .push(("norm_f".to_string(), out.z_enc_prefix.clone()));
+        tr.stages
+            .push(("predictor".to_string(), out.p_prefix.clone()));
+        for s in 0..out.max_steps {
+            let mut step_vec = Vec::with_capacity(batch_size * d_model);
+            for bi in 0..batch_size {
+                let off = (bi * out.max_steps + s) * d_model;
+                step_vec.extend_from_slice(&out.p_rollout[off..off + d_model]);
+            }
+            tr.stages.push((format!("rollout_step_{s}"), step_vec));
+        }
     }
 
     let max_steps = out.max_steps;

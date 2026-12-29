@@ -129,6 +129,25 @@ impl RolloutCache {
         }
         out
     }
+
+    /// Read-only parity trace of the prefix backbone: returns `(embed, per_block(post_attn, post_mlp))`.
+    pub fn extract_prefix_trace(&self) -> super::PrefixLayerTrace {
+        let embed = self
+            .prefix_blocks
+            .first()
+            .map(|b| b.x_in.clone())
+            .unwrap_or_else(|| self.prefix_norm_f.x_in.clone());
+        let mut blocks = Vec::with_capacity(self.prefix_blocks.len());
+        for (i, bc) in self.prefix_blocks.iter().enumerate() {
+            let post_mlp = if i + 1 < self.prefix_blocks.len() {
+                self.prefix_blocks[i + 1].x_in.clone()
+            } else {
+                self.prefix_norm_f.x_in.clone()
+            };
+            blocks.push((bc.x_mid.clone(), post_mlp));
+        }
+        (embed, blocks)
+    }
 }
 
 /// Saved forward state for parallel `forward_encode_latents_with_cache`.

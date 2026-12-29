@@ -433,6 +433,91 @@ pub(crate) fn phase2_rollout_sst_cuda(
     prefill_ckpt: bool,
     with_metrics: bool,
 ) -> Result<()> {
+    phase2_rollout_sst_cuda_inner(
+        cfg,
+        online,
+        target,
+        gpu,
+        padded_ids,
+        batch_size,
+        t_max,
+        valid_lens,
+        t0s,
+        rollout_ks,
+        loss_scale,
+        rng,
+        fixed_dirs,
+        prefill_ckpt,
+        with_metrics,
+        None,
+    )
+}
+
+/// Parity-traced GPU rollout SST step returning `embed`, `blocks.{i}.post_attn`,
+/// `blocks.{i}.post_mlp`, `norm_f`, `predictor`, `rollout_step_{s}`, `loss`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn phase2_rollout_sst_cuda_traced(
+    cfg: &ExperimentConfig,
+    online: &mut CudaReasoner,
+    target: &mut CudaReasoner,
+    gpu: &mut CudaBackend,
+    padded_ids: &[u32],
+    batch_size: usize,
+    t_max: usize,
+    valid_lens: &[usize],
+    t0s: &[usize],
+    rollout_ks: &[usize],
+    loss_scale: f32,
+    rng: &mut ChaCha20Rng,
+    fixed_dirs: Option<(&[f32], &[f32], usize, f32)>,
+) -> Result<crate::train::phase2::Phase2LayerTrace> {
+    gpu.metrics.zero_async()?;
+    let mut trace = crate::train::phase2::Phase2LayerTrace { stages: Vec::new() };
+    phase2_rollout_sst_cuda_inner(
+        cfg,
+        online,
+        target,
+        gpu,
+        padded_ids,
+        batch_size,
+        t_max,
+        valid_lens,
+        t0s,
+        rollout_ks,
+        loss_scale,
+        rng,
+        fixed_dirs,
+        false,
+        true,
+        Some(&mut trace),
+    )?;
+    let m_host = gpu.metrics.read_host()?;
+    let total_loss = m_host[MetricSlot::PrefixLoss as usize]
+        + m_host[MetricSlot::RolloutLoss as usize]
+        + m_host[MetricSlot::RegLoss as usize];
+    trace.stages.push(("loss".to_string(), vec![total_loss]));
+    Ok(trace)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phase2_rollout_sst_cuda_inner(
+    cfg: &ExperimentConfig,
+    online: &mut CudaReasoner,
+    target: &mut CudaReasoner,
+    gpu: &mut CudaBackend,
+    padded_ids: &[u32],
+    batch_size: usize,
+    t_max: usize,
+    valid_lens: &[usize],
+    t0s: &[usize],
+    rollout_ks: &[usize],
+    loss_scale: f32,
+    rng: &mut ChaCha20Rng,
+    fixed_dirs: Option<(&[f32], &[f32], usize, f32)>,
+    prefill_ckpt: bool,
+    with_metrics: bool,
+    trace_out: Option<&mut crate::train::phase2::Phase2LayerTrace>,
+) -> Result<()> {
     let d_model = cfg.model.d_model;
     let r_w = cfg.train.rollout_loss_weight as f32;
     let p_w = 1.0 - r_w;
@@ -460,6 +545,27 @@ pub(crate) fn phase2_rollout_sst_cuda(
         0,
         prefill_ckpt,
     )?;
+    if let Some(tr) = trace_out {
+        let (embed, blocks) = cache.extract_prefix_trace()?;
+        tr.stages.push(("embed".to_string(), embed));
+        for (i, (pa, pm)) in blocks.into_iter().enumerate() {
+            tr.stages.push((format!("blocks.{i}.post_attn"), pa));
+            tr.stages.push((format!("blocks.{i}.post_mlp"), pm));
+        }
+        let z_enc_host = crate::model::cuda_model::download_bf16_to_f32(&out.z_enc_prefix)?;
+        let p_pref_host = crate::model::cuda_model::download_bf16_to_f32(&out.p_prefix)?;
+        let p_roll_host = crate::model::cuda_model::download_bf16_to_f32(&out.p_rollout)?;
+        tr.stages.push(("norm_f".to_string(), z_enc_host));
+        tr.stages.push(("predictor".to_string(), p_pref_host));
+        for s in 0..out.max_steps {
+            let mut step_vec = Vec::with_capacity(batch_size * d_model);
+            for bi in 0..batch_size {
+                let off = (bi * out.max_steps + s) * d_model;
+                step_vec.extend_from_slice(&p_roll_host[off..off + d_model]);
+            }
+            tr.stages.push((format!("rollout_step_{s}"), step_vec));
+        }
+    }
 
     let max_steps = out.max_steps;
     let pref_rows = batch_size * t_max;

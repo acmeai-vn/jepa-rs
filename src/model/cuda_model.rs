@@ -2387,6 +2387,43 @@ impl CudaRolloutCache {
         }
         Ok(out)
     }
+
+    /// Read-only parity trace of the uncheckpointed prefix backbone:
+    /// returns `(embed, per_block(post_attn, post_mlp))`.
+    pub fn extract_prefix_trace(&self) -> Result<super::PrefixLayerTrace> {
+        let saved = match &self.prefix_blocks {
+            CudaPrefillBlockState::Saved(v) => v,
+            CudaPrefillBlockState::Checkpointed { .. } => {
+                return Err(AppError::InvalidInput(
+                    "extract_prefix_trace requires prefill_checkpoint=false".to_string(),
+                ));
+            }
+        };
+        let embed = match saved.first() {
+            Some(b) => download_bf16_to_f32(&b.x_in)?,
+            None => download_bf16_to_f32(&self.prefix_norm_f.x_in)?,
+        };
+        let mut blocks = Vec::with_capacity(saved.len());
+        for (i, bc) in saved.iter().enumerate() {
+            let post_attn = download_bf16_to_f32(&bc.x_mid)?;
+            let post_mlp = if i + 1 < saved.len() {
+                download_bf16_to_f32(&saved[i + 1].x_in)?
+            } else {
+                download_bf16_to_f32(&self.prefix_norm_f.x_in)?
+            };
+            blocks.push((post_attn, post_mlp));
+        }
+        Ok((embed, blocks))
+    }
+}
+
+pub(crate) fn download_bf16_to_f32(buf: &DeviceBuf<u16>) -> Result<Vec<f32>> {
+    let mut raw = vec![0u16; buf.len()];
+    buf.download(&mut raw)?;
+    Ok(raw
+        .into_iter()
+        .map(|b| half::bf16::from_bits(b).to_f32())
+        .collect())
 }
 
 pub struct CudaReasoner {
@@ -5064,6 +5101,176 @@ impl CudaReasonerPhase1 {
 
         Ok(valid_tokens)
     }
+
+    /// Dedicated parity trace forward+backward pass (zero overhead on `forward_bwd`).
+    /// Returns `(stages, valid_tokens)` with `embed`, `blocks.{i}.post_attn`,
+    /// `blocks.{i}.post_mlp`, `norm_f`, `logits`, `loss`.
+    pub fn trace_forward_bwd(
+        &mut self,
+        gpu: &mut CudaBackend,
+        input_ids: &[u32],
+        targets_host: &[i32],
+        batch_size: usize,
+        seq_len: usize,
+        loss_scale: f32,
+    ) -> Result<(super::NamedTraceStages, usize)> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let eps = self.cfg.norm_eps as f32;
+        let rows = batch_size * seq_len;
+        let n = rows * d_model;
+        let mut stages: Vec<(String, Vec<f32>)> = Vec::with_capacity(4 + self.blocks.len() * 2);
+
+        gpu.metrics.zero_async()?;
+        self.rope.ensure_len(&gpu.stream, seq_len)?;
+        let input_ids_dev = upload_u32_buf(&gpu.stream, input_ids)?;
+        let zero_pos_offsets = upload_i32_buf(&gpu.stream, &vec![0i32; batch_size])?;
+
+        let mut x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let emb_ptr = self.tok_emb.bf16_ptr()?;
+        // SAFETY: Embedding lookup `[vocab, d_model] x [rows]` in BF16.
+        unsafe {
+            gpu.launch_embedding_fwd(emb_ptr, input_ids_dev.ptr(), vocab, rows, d_model, x.ptr())?;
+        }
+        stages.push(("embed".to_string(), download_bf16_to_f32(&x)?));
+
+        let mut block_caches = Vec::with_capacity(self.blocks.len());
+        let mut dummy_off = 0u64;
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let (next, bc) = blk.forward_prefill(
+                gpu,
+                &x,
+                batch_size,
+                seq_len,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                true,
+                None,
+                &self.rope,
+                &zero_pos_offsets,
+                0,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                &mut dummy_off,
+            )?;
+            stages.push((
+                format!("blocks.{i}.post_attn"),
+                download_bf16_to_f32(&bc.x_mid)?,
+            ));
+            stages.push((format!("blocks.{i}.post_mlp"), download_bf16_to_f32(&next)?));
+            x = next;
+            block_caches.push(bc);
+        }
+
+        let norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), rows)?;
+        // SAFETY: Final RMSNorm over `[rows, d_model]`.
+        unsafe {
+            gpu.launch_rmsnorm_fwd(
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                rows,
+                d_model,
+                eps,
+                norm_out.ptr(),
+                inv_rms.ptr(),
+            )?;
+        }
+        stages.push(("norm_f".to_string(), download_bf16_to_f32(&norm_out)?));
+
+        let logits_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), rows * vocab)?;
+        {
+            let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_emb);
+            linear_fwd_bf16(gpu, norm_out.ptr(), head_w, rows, logits_bf16.ptr())?;
+        }
+        stages.push(("logits".to_string(), download_bf16_to_f32(&logits_bf16)?));
+
+        let head_w = self.lm_head.as_mut().unwrap_or(&mut self.tok_emb);
+        let (valid_tokens, d_norm_out) = chunked_lm_head_ce_bwd(
+            gpu,
+            &norm_out,
+            head_w,
+            rows,
+            d_model,
+            vocab,
+            targets_host,
+            0.0,
+            loss_scale,
+            true,
+            Some(MetricSlot::CeLoss),
+            Some(MetricSlot::ValidTokens),
+        )?;
+        let m_host = gpu.metrics.read_host()?;
+        let ce_loss = m_host[MetricSlot::CeLoss as usize];
+        stages.push(("loss".to_string(), vec![ce_loss]));
+
+        if valid_tokens == 0 {
+            return Ok((stages, 0));
+        }
+
+        let mut d_x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let nf_g = self.norm_f_weight.grad_ptr()?;
+        // SAFETY: Final RMSNorm backward.
+        unsafe {
+            gpu.launch_rmsnorm_bwd(
+                d_norm_out.ptr(),
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                inv_rms.ptr(),
+                None,
+                rows,
+                d_model,
+                d_x.ptr(),
+                nf_g,
+            )?;
+        }
+
+        for layer_idx in (0..self.blocks.len()).rev() {
+            d_x = self.blocks[layer_idx].backward_prefill(
+                gpu,
+                &d_x,
+                &block_caches[layer_idx],
+                batch_size,
+                seq_len,
+                h,
+                hd,
+                self.cfg.d_ff,
+                true,
+                None,
+                &self.rope,
+                &zero_pos_offsets,
+                None,
+                None,
+                0,
+                true,
+                &self.zero_norm_dw,
+                None,
+            )?;
+        }
+
+        let emb_g_ptr = self.tok_emb.grad_ptr()?;
+        // SAFETY: Accumulate embedding gradients into tied/untied `tok_emb.grad_f32`.
+        unsafe {
+            gpu.launch_embedding_bwd(
+                d_x.ptr(),
+                input_ids_dev.ptr(),
+                vocab,
+                rows,
+                d_model,
+                emb_g_ptr,
+            )?;
+        }
+
+        Ok((stages, valid_tokens))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5325,6 +5532,190 @@ impl CudaMonoTalker {
             unsafe { gpu.launch_bf16_to_f32(d_x.ptr(), rows * d_model, dl.ptr())? };
         }
         Ok(valid_tokens)
+    }
+
+    /// Dedicated parity trace forward+backward pass (zero overhead on `forward_bwd`).
+    /// Returns `(stages, valid_tokens)` with `latent_in`, `blocks.{i}.post_attn`,
+    /// `blocks.{i}.post_mlp`, `logits`, `loss`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_forward_bwd(
+        &mut self,
+        gpu: &mut CudaBackend,
+        latents_bf16: &DeviceBuf<u16>,
+        batch_size: usize,
+        m_steps: usize,
+        targets_host: &[i32],
+        t_tgt: usize,
+        grad_scale: f32,
+    ) -> Result<(super::NamedTraceStages, usize)> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let eps = self.cfg.norm_eps as f32;
+        let rows = batch_size * m_steps;
+        let mut stages: Vec<(String, Vec<f32>)> = Vec::with_capacity(3 + self.blocks.len() * 2);
+
+        gpu.metrics.zero_async()?;
+        self.rope.ensure_len(&gpu.stream, m_steps)?;
+        let zero_pos_offsets = upload_i32_buf(&gpu.stream, &vec![0i32; batch_size])?;
+
+        let mut x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), rows * d_model)?;
+        // SAFETY: Copy input latents `[B, M, D]` BF16.
+        unsafe {
+            gpu.stream
+                .memcpy_d2d_async(x.ptr(), latents_bf16.ptr(), rows * d_model * 2)?;
+        }
+        stages.push(("latent_in".to_string(), download_bf16_to_f32(&x)?));
+
+        let mut caches = Vec::with_capacity(self.blocks.len());
+        let mut dummy_off = 0u64;
+        for (i, blk) in self.blocks.iter().enumerate() {
+            let (next, bc) = blk.forward_prefill(
+                gpu,
+                &x,
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                true,
+                None,
+                &self.rope,
+                &zero_pos_offsets,
+                0,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                &mut dummy_off,
+            )?;
+            stages.push((
+                format!("blocks.{i}.post_attn"),
+                download_bf16_to_f32(&bc.x_mid)?,
+            ));
+            stages.push((format!("blocks.{i}.post_mlp"), download_bf16_to_f32(&next)?));
+            x = next;
+            caches.push(bc);
+        }
+
+        let norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), rows * d_model)?;
+        let inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), rows)?;
+        // SAFETY: Final RMSNorm over `[rows, d_model]`.
+        unsafe {
+            gpu.launch_rmsnorm_fwd(
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                rows,
+                d_model,
+                eps,
+                norm_out.ptr(),
+                inv_rms.ptr(),
+            )?;
+        }
+        let logits_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), rows * vocab)?;
+        linear_fwd_bf16(gpu, norm_out.ptr(), &self.lm_head, rows, logits_bf16.ptr())?;
+        stages.push(("logits".to_string(), download_bf16_to_f32(&logits_bf16)?));
+
+        let (valid_tokens, d_norm_out) = if t_tgt == m_steps {
+            chunked_lm_head_ce_bwd(
+                gpu,
+                &norm_out,
+                &mut self.lm_head,
+                rows,
+                d_model,
+                vocab,
+                targets_host,
+                0.0,
+                grad_scale,
+                true,
+                Some(MetricSlot::CeLoss),
+                Some(MetricSlot::ValidTokens),
+            )?
+        } else {
+            let sliced_n = batch_size * t_tgt;
+            let norm_sliced = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), sliced_n * d_model)?;
+            let row_bytes = t_tgt * d_model * 2;
+            for bi in 0..batch_size {
+                let src_p = bf16_ptr_offset(norm_out.ptr(), bi * m_steps * d_model)?;
+                let dst_p = bf16_ptr_offset(norm_sliced.ptr(), bi * t_tgt * d_model)?;
+                // SAFETY: Non-overlapping `[bi, 0..t_tgt]` slice copy.
+                unsafe { gpu.stream.memcpy_d2d_async(dst_p, src_p, row_bytes)? };
+            }
+            let (vc, d_sliced) = chunked_lm_head_ce_bwd(
+                gpu,
+                &norm_sliced,
+                &mut self.lm_head,
+                sliced_n,
+                d_model,
+                vocab,
+                targets_host,
+                0.0,
+                grad_scale,
+                true,
+                Some(MetricSlot::CeLoss),
+                Some(MetricSlot::ValidTokens),
+            )?;
+            let d_full = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&gpu.stream), rows * d_model)?;
+            for bi in 0..batch_size {
+                let src_p = bf16_ptr_offset(d_sliced.ptr(), bi * t_tgt * d_model)?;
+                let dst_p = bf16_ptr_offset(d_full.ptr(), bi * m_steps * d_model)?;
+                // SAFETY: Scatter gradient back to `[bi, 0..t_tgt]`, leaving `[t_tgt..m_steps]` zero.
+                unsafe { gpu.stream.memcpy_d2d_async(dst_p, src_p, row_bytes)? };
+            }
+            (vc, d_full)
+        };
+        let m_host = gpu.metrics.read_host()?;
+        let ce_loss = m_host[MetricSlot::CeLoss as usize];
+        stages.push(("loss".to_string(), vec![ce_loss]));
+
+        if valid_tokens == 0 {
+            return Ok((stages, 0));
+        }
+
+        let mut d_x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), rows * d_model)?;
+        let nf_g = self.norm_f_weight.grad_ptr()?;
+        // SAFETY: Final RMSNorm backward.
+        unsafe {
+            gpu.launch_rmsnorm_bwd(
+                d_norm_out.ptr(),
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                inv_rms.ptr(),
+                None,
+                rows,
+                d_model,
+                d_x.ptr(),
+                nf_g,
+            )?;
+        }
+
+        for layer_idx in (0..self.blocks.len()).rev() {
+            d_x = self.blocks[layer_idx].backward_prefill(
+                gpu,
+                &d_x,
+                &caches[layer_idx],
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                true,
+                None,
+                &self.rope,
+                &zero_pos_offsets,
+                None,
+                None,
+                0,
+                true,
+                &self.zero_norm_dw,
+                None,
+            )?;
+        }
+        Ok((stages, valid_tokens))
     }
 }
 
@@ -6626,6 +7017,271 @@ impl CudaDualTalker {
             unsafe { gpu.launch_bf16_to_f32(d_h_lat.ptr(), kvn, dl.ptr())? };
         }
         Ok(valid_tokens)
+    }
+
+    /// Dedicated parity trace forward+backward pass with `context_dropout_p = 0.0`.
+    /// Returns `(stages, valid_tokens)` with `enc_out`, `dec_blocks.{i}.post_attn`,
+    /// `dec_blocks.{i}.post_cross_attn`, `dec_blocks.{i}.post_mlp`, `logits`, `loss`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn trace_forward_bwd(
+        &mut self,
+        gpu: &mut CudaBackend,
+        ctx_ids: &[u32],
+        batch_size: usize,
+        seq_len: usize,
+        latents_bf16: &DeviceBuf<u16>,
+        m_steps: usize,
+        targets_host: &[i32],
+        label_smoothing: f32,
+        training: bool,
+        grad_scale: f32,
+    ) -> Result<(super::NamedTraceStages, usize)> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let eps = self.cfg.norm_eps as f32;
+        let q_rows = batch_size * seq_len;
+        let kv_rows = batch_size * m_steps;
+        let qn = q_rows * d_model;
+        let kvn = kv_rows * d_model;
+        let mut stages: Vec<(String, Vec<f32>)> =
+            Vec::with_capacity(3 + self.decoder_blocks.len() * 3);
+
+        gpu.metrics.zero_async()?;
+        self.enc_rope.ensure_len(&gpu.stream, m_steps)?;
+        self.dec_rope.ensure_len(&gpu.stream, seq_len)?;
+
+        let ctx_ids_dev = upload_u32_buf(&gpu.stream, ctx_ids)?;
+        let zero_pos_offsets = upload_i32_buf(&gpu.stream, &vec![0i32; batch_size])?;
+
+        let mut x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
+        let emb_ptr = self.tok_emb.bf16_ptr()?;
+        // SAFETY: Embedding lookup `[vocab, d_model] x [q_rows]` (`context_dropout_p = 0.0`).
+        unsafe {
+            gpu.launch_embedding_fwd(emb_ptr, ctx_ids_dev.ptr(), vocab, q_rows, d_model, x.ptr())?;
+        }
+
+        let mut h_lat = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
+        // SAFETY: Copy input latents `[B, M, D]` BF16.
+        unsafe {
+            gpu.stream
+                .memcpy_d2d_async(h_lat.ptr(), latents_bf16.ptr(), kvn * 2)?;
+        }
+        let mut enc_caches = Vec::with_capacity(self.enc_blocks.len());
+        let mut dummy_off = 0u64;
+        for blk in &self.enc_blocks {
+            let (next, bc) = blk.forward_prefill(
+                gpu,
+                &h_lat,
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                false,
+                None,
+                &self.enc_rope,
+                &zero_pos_offsets,
+                0,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                &mut dummy_off,
+            )?;
+            h_lat = next;
+            enc_caches.push(bc);
+        }
+        let h_lat_norm = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
+        let enc_inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), kv_rows)?;
+        // SAFETY: LatentEncoder final RMSNorm.
+        unsafe {
+            gpu.launch_rmsnorm_fwd(
+                h_lat.ptr(),
+                self.enc_norm_weight.f32_master.ptr(),
+                kv_rows,
+                d_model,
+                eps,
+                h_lat_norm.ptr(),
+                enc_inv_rms.ptr(),
+            )?;
+        }
+        stages.push(("enc_out".to_string(), download_bf16_to_f32(&h_lat_norm)?));
+
+        let mut dec_caches = Vec::with_capacity(self.decoder_blocks.len());
+        for (i, blk) in self.decoder_blocks.iter().enumerate() {
+            let (next, bc) = blk.forward(
+                gpu,
+                &x,
+                &h_lat_norm,
+                batch_size,
+                seq_len,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                &self.dec_rope,
+                &zero_pos_offsets,
+            )?;
+            stages.push((
+                format!("dec_blocks.{i}.post_attn"),
+                download_bf16_to_f32(&bc.x_after_self)?,
+            ));
+            stages.push((
+                format!("dec_blocks.{i}.post_cross_attn"),
+                download_bf16_to_f32(&bc.x_after_cross)?,
+            ));
+            stages.push((
+                format!("dec_blocks.{i}.post_mlp"),
+                download_bf16_to_f32(&next)?,
+            ));
+            x = next;
+            dec_caches.push(bc);
+        }
+
+        let norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
+        let norm_inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), q_rows)?;
+        // SAFETY: Final decoder RMSNorm.
+        unsafe {
+            gpu.launch_rmsnorm_fwd(
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                q_rows,
+                d_model,
+                eps,
+                norm_out.ptr(),
+                norm_inv_rms.ptr(),
+            )?;
+        }
+
+        let logits_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), q_rows * vocab)?;
+        {
+            let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_emb);
+            linear_fwd_bf16(gpu, norm_out.ptr(), head_w, q_rows, logits_bf16.ptr())?;
+        }
+        stages.push(("logits".to_string(), download_bf16_to_f32(&logits_bf16)?));
+
+        let effective_ls = if training { label_smoothing } else { 0.0 };
+        let head_w = self.lm_head.as_mut().unwrap_or(&mut self.tok_emb);
+        let (valid_tokens, d_norm_out) = chunked_lm_head_ce_bwd(
+            gpu,
+            &norm_out,
+            head_w,
+            q_rows,
+            d_model,
+            vocab,
+            targets_host,
+            effective_ls,
+            grad_scale,
+            true,
+            Some(MetricSlot::CeLoss),
+            Some(MetricSlot::ValidTokens),
+        )?;
+        let m_host = gpu.metrics.read_host()?;
+        let ce_loss = m_host[MetricSlot::CeLoss as usize];
+        stages.push(("loss".to_string(), vec![ce_loss]));
+
+        if valid_tokens == 0 {
+            return Ok((stages, 0));
+        }
+
+        let mut d_x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
+        let nf_g = self.norm_f_weight.grad_ptr()?;
+        // SAFETY: Final decoder RMSNorm backward.
+        unsafe {
+            gpu.launch_rmsnorm_bwd(
+                d_norm_out.ptr(),
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                norm_inv_rms.ptr(),
+                None,
+                q_rows,
+                d_model,
+                d_x.ptr(),
+                nf_g,
+            )?;
+        }
+
+        let d_h_lat_norm_f32 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), kvn)?;
+        for layer_idx in (0..self.decoder_blocks.len()).rev() {
+            d_x = self.decoder_blocks[layer_idx].backward(
+                gpu,
+                &d_x,
+                &h_lat_norm,
+                &dec_caches[layer_idx],
+                batch_size,
+                seq_len,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                &self.dec_rope,
+                &zero_pos_offsets,
+                &d_h_lat_norm_f32,
+            )?;
+        }
+
+        let emb_g_ptr = self.tok_emb.grad_ptr()?;
+        // SAFETY: Embedding backward into tied/untied `tok_emb`.
+        unsafe {
+            gpu.launch_embedding_bwd(
+                d_x.ptr(),
+                ctx_ids_dev.ptr(),
+                vocab,
+                q_rows,
+                d_model,
+                emb_g_ptr,
+            )?;
+        }
+
+        let d_h_lat_norm_bf16 = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
+        let mut d_h_lat = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
+        let enc_nf_g = self.enc_norm_weight.grad_ptr()?;
+        // SAFETY: Cast accumulated FP32 `d_h_lat_norm` to BF16 and backprop encoder final RMSNorm.
+        unsafe {
+            gpu.launch_f32_to_bf16(d_h_lat_norm_f32.ptr(), kvn, d_h_lat_norm_bf16.ptr())?;
+            gpu.launch_rmsnorm_bwd(
+                d_h_lat_norm_bf16.ptr(),
+                h_lat.ptr(),
+                self.enc_norm_weight.f32_master.ptr(),
+                enc_inv_rms.ptr(),
+                None,
+                kv_rows,
+                d_model,
+                d_h_lat.ptr(),
+                enc_nf_g,
+            )?;
+        }
+
+        for layer_idx in (0..self.enc_blocks.len()).rev() {
+            d_h_lat = self.enc_blocks[layer_idx].backward_prefill(
+                gpu,
+                &d_h_lat,
+                &enc_caches[layer_idx],
+                batch_size,
+                m_steps,
+                h,
+                hd,
+                self.cfg.d_ff,
+                false,
+                None,
+                &self.enc_rope,
+                &zero_pos_offsets,
+                None,
+                None,
+                0,
+                true,
+                &self.zero_norm_dw,
+                None,
+            )?;
+        }
+
+        Ok((stages, valid_tokens))
     }
 
     /// Forward-only evaluation returning `(nll_sum, valid_tokens)` with zero backward compute,

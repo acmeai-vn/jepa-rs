@@ -4,7 +4,7 @@
 
 ## Overview
 
-`jepa-rs` compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
+`jepa-rs` (`v0.2.0`) compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test` and `parity`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
 
 - Repository: https://github.com/acmeai-vn/jepa-rs
 - License: `AGPL-3.0-only`
@@ -21,12 +21,22 @@
 - `jepa-rs mono` — Lightweight `MonoTalker` latent-to-token probe decoder (`mono_talker.safetensors`).
 - `jepa-rs dual` — 12-layer Skydive Duo V3.1 `DualTalker` encoder-decoder with cross-attention over multi-layer latents, Top-N LoRA adaptation, Stage 3A masked backbone freeze, and Latent Anchor regularization (`dual_talker.safetensors` + `reasoner_adapted.safetensors`).
 - `jepa-rs self-test` — Built-in numerical parity and stress test suite (`--device cpu|cuda[:N]`).
+- `jepa-rs parity` — `NumericBridge`-style per-layer cross-backend parity CLI comparing `CpuBackend` (`FP32` oracle) vs `CudaBackend` (`BF16`) or CPU self-consistency across `phase1|phase2|mono|dual`, reporting `first_divergent_stage`, root-cause category, per-parameter `grad.*` diffs, and optional `--json-out`.
+
+## `v0.2.0` Opt-In YAML Keys
+
+All defaults match `v0.1.0` verbatim:
+
+- `train.optimizer`: `adamw` *(default)* | `asm_muon` (hybrid `ASM-Muon` + `AdamW`, 50% less 2D optimizer state VRAM)
+- `train.muon_momentum` (`0.95`), `train.muon_nesterov` (`true`), `train.muon_ns_steps` (`5`), `train.muon_theta_peak` (`0.016`)
+- `train.reg_mode`: `sigreg` *(default)* | `weak_sigreg` (pure-`FP32` sketched covariance matching) | `polarreg` (Thrust-free directional + pre-L2 radial quantile matching)
+- `train.endpoint_loss_weight` (`0.0`, range `[0.0, 1.0]`): convex endpoint anchor on the final rollout step inside `rollout_loss_weight`
 
 ## Documentation
 
 - [README (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.md): Build instructions, GPU matrix, 4-stage quickstart, comparison table, and FAQ.
 - [README (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.vi.md): Full Vietnamese documentation companion.
-- [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.1.0` open-source release.
+- [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.2.0` release.
 - [Version & Technology History (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.vi.md): Vietnamese changelog and citations.
 - [Binary Data Formats](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/data-formats.md): Byte-level `.bin` (`uint16` LE) and `.jbin` (`JEPQ` v1) wire specification with reference Python packer snippet.
 

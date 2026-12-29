@@ -69,7 +69,11 @@ Standard LLM pretraining is mostly large parallel matrix multiplications where P
   - **Phase 2 (`phase2`)**: `JEPAReasoner` Self-Supervised Thinking (SST) with online/EMA target backbones, parallel + BPTT latent rollouts, VICReg + SIGReg Epps-Pulley collapse prevention, InfoNCE + Cosine QA alignment, and Phase 2B pretraining replay.
   - **Mono-Talker (`mono`)**: Lightweight latent-to-token probe decoder conditioned on frozen Reasoner rollouts.
   - **Dual-Talker (`dual`)**: Skydive Duo V3.1 encoder-decoder with cross-attention over multi-layer Reasoner latents, Top-K Reasoner LoRA adaptation, Latent Anchor regularization, and two-stage training (Stage 3A/3B).
-- **Built-in parity & stress verifier (`self-test`)**: Verifies CPU math and every CUDA kernel + end-to-end step against CPU FP32 references and numerical edge cases.
+- **Built-in parity & stress verifiers (`self-test` & `parity`)**: `self-test` verifies CPU math, CUDA kernels, and numerical edge cases; `parity` runs `NumericBridge`-style per-layer cross-backend tracing (`phase1|phase2|mono|dual`) pinpointing `first_divergent_stage` and root causes (`nan_or_inf`, `layout_or_indexing`, `norm_or_scale_mismatch`, `bf16_rounding_drift`) with optional `--json-out`.
+- **`v0.2.0` Opt-In Training & Regularization Upgrades** (all defaults preserve exact `v0.1.0` behavior):
+  - **Hybrid `ASM-Muon` + `AdamW` optimizer** (`train.optimizer: asm_muon`, `muon_momentum`, `muon_nesterov`, `muon_ns_steps`, `muon_theta_peak`): cuts 2D optimizer state VRAM in half (`4 B/param` vs `8 B/param`) with zero inner-loop D2H syncs.
+  - **`Weak-SIGReg` & `PolarReg`** (`train.reg_mode: sigreg | weak_sigreg | polarreg`): replaces `FP64` `sin`/`cos` Epps–Pulley loops with pure-`FP32` sketched covariance matching (`Weak-SIGReg`) or Thrust-free directional + pre-L2 radial quantile matching (`PolarReg`).
+  - **`LS-JEPA` multi-horizon drift telemetry & endpoint anchor** (`train.endpoint_loss_weight: 0.0..1.0`): logs `drift_loss_k{1,4,8,16}` and `rel_drift_pct` on Phase 2 checkpoints and stabilizes deep rollouts with a convex endpoint anchor.
 
 ---
 
@@ -194,9 +198,18 @@ jepa-rs dual \
   --reasoner-ckpt ./runs/phase2/reasoner_phase2.safetensors \
   --ckpt-dir ./runs/dual \
   --device cuda
+
+# 5. Per-layer cross-backend parity check (CPU FP32 oracle vs CUDA BF16)
+jepa-rs parity \
+  --config configs/base_40gb_gpu.yaml \
+  --mode phase2 \
+  --device cuda \
+  --cos-tol 1e-3 \
+  --abs-tol 5e-2 \
+  --json-out ./runs/parity_phase2.json
 ```
 
-Run `jepa-rs --help` to inspect all flags (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`).
+Run `jepa-rs --help` to inspect all flags (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`, `--ckpt`, `--target-ckpt`, `--seed`, `--cos-tol`, `--abs-tol`, `--json-out`).
 
 ---
 
