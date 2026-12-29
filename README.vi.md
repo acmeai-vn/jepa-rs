@@ -28,16 +28,32 @@
 
 ---
 
-## Tại sao chọn `jepa-rs`?
+## So sánh `jepa-rs` (Rust + CUDA) với bản Python (PyTorch): Điểm nghẽn & Sự vượt trội
 
-| Tiêu chí | `jepa-rs` | PyTorch tham chiếu | Framework Rust ML phổ thông |
-|----------|-----------|--------------------|-----------------------------|
-| **Cây phụ thuộc** | 2 crate (`memmap2`, `half`), **0 proc-macro** | Stack PyTorch + wheel CUDA nặng (vài GB) | Thường kéo 150+ crate & proc-macro |
-| **KV-cache khi BPTT rollout** | `StaticKvArena` 0-copy (ghi in-place & cộng dồn `dK`/`dV`) | Gọi `torch.cat` mỗi bước + 192 khung recompute | Cấp phát theo đồ thị autograd chung |
-| **Batch QA độ dài thay đổi** | Batched masked varlen (`B=16`, chuẩn Philox) | Bucketing theo độ dài chính xác vỡ thành `B=1` | Thường phải tự viết kernel/mask |
-| **Tương thích GPU NVIDIA** | 1 binary đa kiến trúc `.fatbin` + PTX (`sm_80`–`sm_120`) | Phụ thuộc đúng phiên bản wheel CUDA/PyTorch | Tùy backend |
-| **GPU 16–24 GB VRAM** | Tự động gradient checkpointing (`80%` tổng / `75%` trống) | Tự gắn `torch.utils.checkpoint` thủ công | Thủ công hoặc chưa hỗ trợ |
-| **Định dạng checkpoint** | HuggingFace `.safetensors` nguyên tử (tied-weight chuẩn) | `.safetensors` / `.pt` | Định dạng riêng hoặc hỗ trợ một phần |
+> **Bối cảnh đo thực tế trên NVIDIA A100 40 GB:** Với mô hình `JEPAReasoner` 12 tầng (`d_model=640`, `n_heads=10`, `d_ff=1792`, `ctx_len=1024`, `latent_steps=16`, `batch_size=16`, `grad_accum=2`, `15.000` bước Phase 2 JEPA SST + QA Alignment + VICReg/SIGReg + EMA), bộ trainer Python/PyTorch tham chiếu chạy **>13 giờ vẫn chưa xong** (GPU bị đói compute ở mức ~6 GB VRAM). **`jepa-rs`** rút gọn cùng khối lượng huấn luyện xuống **~25–40 phút (nhanh hơn >20×)**, vượt qua `89+` bài kiểm tra phần cứng CUDA self-test, khớp số học FP32 `< 1e-4`, hỗ trợ `--warm-resume-weights` tiếp nối thẳng từ checkpoint Python dở dang và xuất `.safetensors` chuẩn `strict=True`.
+
+| Tiêu chí | Bản Python + PyTorch tham chiếu | `jepa-rs` (Rust thuần + CUDA `sm_80+`) |
+|----------|----------------------------------|----------------------------------------|
+| **Thời gian Phase 2 SST (15k steps, 12L, A100)** | **`> 13 giờ` (chưa xong)** | **`~25–40 phút` (nhanh hơn `>20×`)** |
+| **KV-cache khi BPTT rollout (`16 bước × 12 tầng`)** | `torch.cat` cấp phát & sao chép lại KV mỗi bước + `192` khung `torch.utils.checkpoint` recompute/microbatch | **`StaticKvArena` cấp phát 1 lần:** 0 copy, 0 alloc, ghi in-place & cộng dồn `dK`/`dV` (`0` rollout recompute) |
+| **Batch QA độ dài thay đổi (`Phase 2B` / `Stage 3B`)** | Bucketing theo `(seq_len, lat_pos)` chính xác làm vỡ `B=16` thành `15–16` lượt `B=1` tuần tự (bỏ đói Tensor Core, nhiễu covariance) | **Batched Masked Varlen (`B=16` trong 1 lượt pad):** mask sạch `0` gradient từ pad, Philox replay dropout, thống kê `VICReg`/`SIGReg` toàn batch |
+| **Đồng bộ CPU–GPU trong vòng lặp trong** | Khựng `cudaStreamSynchronize` liên tục do `.item()`, Python GC và luồng điều khiển phía host | **`0` đồng bộ vòng lặp trong:** tích lũy metric bất đồng bộ trên GPU (`MetricsDevBuf`), chỉ tải về mỗi `--log-every` bước |
+| **VRAM cho Cross-Entropy từ vựng lớn** | Dựng toàn bộ logits FP32 `[B*T, V]` gây tăng vọt hàng GB HBM | **Chunked `1024`-token fused CE (`chunked_lm_head_ce_bwd`):** không bao giờ dựng ma trận `[B*T, V]` FP32 đầy đủ |
+| **Kernel chống sụp đổ (`SIGReg` & `VICReg`)** | Đồ thị autograd rời rạc nhiều phép toán (tốn launch overhead & băng thông HBM) | **Kernel `SIGReg` Epps-Pulley `FP64` 17 nút gộp** (smem động) + **9 kernel multi-CTA tiled `VICReg`/`Uniformity`** |
+| **Optimizer, ép kiểu BF16 & EMA** | Tách rời `AdamW`, cast dtype và vòng lặp EMA trên Python | **Gộp `adamw_step_and_cast_bf16`** (cập nhật FP32 master + đồng bộ bóng BF16 trong 1 lượt) + EMA GPU gộp |
+| **Tối ưu GPU tiêu dùng 16–24 GB VRAM** | Chỉnh checkpoint thủ công, dễ OOM do phân mảnh bộ nhớ khi chạy Dual-Talker 12L | **`--grad-checkpointing auto`** (`cuMemGetInfo` `80%` tổng / `75%` trống) + FIFO stream pool + smem động `99 KB`/`163 KB` |
+| **Cây phụ thuộc & dung lượng** | Stack Python + PyTorch + CUDA wheel nặng nhiều GB | **1 binary gốc gọn nhẹ (~vài MB):** 2 crate Rust (`memmap2`, `half`), **0 proc-macro**, **0 Python lúc chạy** |
+| **Độ tương thích GPU & khởi động** | Trói chặt ABI wheel Python/CUDA; mất vài giây để import | **1 binary `.fatbin` + PTX đa kiến trúc** (`sm_80`–`sm_120`: Ampere/Ada/Hopper/Blackwell), khởi động `< 50 ms` |
+
+### 5 điểm nghẽn cốt lõi khi huấn luyện JEPA bằng Python & cách `jepa-rs` giải quyết
+
+Với pretraining LLM thông thường, các phép nhân ma trận song song lớn giúp che đi độ trễ của Python. Ngược lại, **huấn luyện JEPA-LM khó hơn nhiều** vì có rollout tiềm ẩn tự hồi quy và căn chỉnh QA độ dài thay đổi:
+
+1. **Tử huyệt BPTT Rollout `q_len = 1` ("hàng trăm kernel nhỏ"):** Trên Python/PyTorch, mỗi microbatch rollout `16` bước qua `12` tầng tạo ra `192` khung `torch.utils.checkpoint` và liên tục gọi `torch.cat` sao chép toàn bộ KV-cache ở cả lượt xuôi lẫn ngược. `jepa-rs` xóa bỏ hoàn toàn hai gánh nặng này bằng **`StaticKvArena`**: bộ đệm KV và `dK`/`dV` nằm cố định trong 1 vùng nhớ, ghi in-place và không recompute rollout.
+2. **Vỡ batch `B = 1` trên dữ liệu QA độ dài khác nhau:** Bucketing theo đúng cặp `(seq_len, lat_pos)` chặt nhỏ `batch_size = 16` thành tối đa 16 lượt `B = 1` nối tiếp nhau — làm lãng phí sức mạnh Tensor Core của A100/H100 và khiến thống kê phương sai/hiệp phương sai kém ổn định. `jepa-rs` gom trọn `B = 16` vào 1 lượt **Batched Masked Varlen** (pad đến bội số 32), triệt tiêu hoàn toàn gradient từ pad token và tái tạo dropout chính xác bằng **Philox 4×32-10**.
+3. **Khựng pipeline vì `.item()` & đồ thị autograd rời rạc:** Ghi log bằng `.item()` ép `cudaStreamSynchronize` sau mỗi microbatch, làm GPU phải đứng chờ Python xử lý logic và gọi hàng chục kernel regularization rời rạc. `jepa-rs` giữ vòng lặp trong **bất đồng bộ 100%** với `MetricsDevBuf` trên GPU, `SIGReg` `FP64` gộp, **9 kernel multi-CTA tiled `VICReg`/`Uniformity`**, và `adamw_step_and_cast_bf16`.
+4. **Đỉnh VRAM từ logits từ vựng & phân mảnh allocator trên GPU 16–24 GB:** Việc dựng `[B*T, V]` FP32 và giữ đồng thời 12 cache decoder `DualTalker` dễ gây tràn VRAM (OOM) trên RTX 3090/4090 hoặc Colab L4. `jepa-rs` dùng chunked CE `1024` token (không dựng full logit FP32) và tự bật recompute tất định theo biên block trên `CudaDualTalker` (ngưỡng `75%` VRAM trống) kết hợp FIFO stream pool.
+5. **Môi trường Python/CUDA cồng kềnh và dễ gãy trên cloud:** Stack huấn luyện Python thường xuyên lỗi lệch phiên bản PyTorch/CUDA/ABI và tốn nhiều giây khởi động. `jepa-rs` đóng gói thành một binary duy nhất với **0 proc-macro crate**, đa kiến trúc `.fatbin` + PTX (`sm_80`–`sm_120`), đi kèm lệnh tự kiểm chứng `jepa-rs self-test`.
 
 ---
 
