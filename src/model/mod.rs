@@ -3,11 +3,13 @@ pub mod cuda_model;
 pub mod dual_talker;
 pub mod lora;
 pub mod mono_talker;
+pub mod phase1;
 pub mod reasoner;
 
 pub use dual_talker::DualTalker;
 pub use lora::{LoRAAdapter, LoRALinear};
 pub use mono_talker::MonoTalker;
+pub use phase1::ReasonerPhase1;
 pub use reasoner::{JEPAReasoner, RolloutCache, RolloutOutput};
 
 use std::collections::{BTreeMap, BTreeSet};

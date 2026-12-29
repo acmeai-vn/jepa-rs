@@ -1041,3 +1041,135 @@ fn test_backend_shape_and_input_validation() {
     assert!(backend.dropout_fwd(&os, 1.0, &mut m, &mut o, &mut rng).is_err());
     assert!(backend.dropout_fwd(&os, -0.1, &mut m, &mut o, &mut rng).is_err());
 }
+
+#[test]
+fn test_reasoner_phase1_tied_and_untied_gradcheck() {
+    use jepa_rs::config::ModelConfig;
+    use jepa_rs::model::ReasonerPhase1;
+
+    let backend = CpuBackend;
+    let input_ids = vec![2u32, 5, 7, 1, 3, 4, 6, 8, 9, 2]; // [2, 5]
+    let targets = vec![5i32, 7, -100, 3, 10, 6, 8, 9, -100, 11]; // [2, 5], 8 valid
+    let (b, t) = (2usize, 5usize);
+    let d = 8usize;
+
+    for &tie_embeddings in &[true, false] {
+        let cfg = ModelConfig {
+            vocab_size: 24,
+            ctx_len: 16,
+            d_model: d,
+            n_heads: 2,
+            d_ff: 16,
+            n_layers: 2,
+            mono_layers: 2,
+            dual_enc_layers: 1,
+            dual_dec_layers: 2,
+            latent_steps: 4,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            tie_embeddings,
+        };
+        let mut rng = ChaCha20Rng::new(if tie_embeddings { 501 } else { 502 });
+        let mut model = ReasonerPhase1::new(&cfg, &mut rng).unwrap();
+
+        let (nll_eval, valid_eval) = model
+            .forward_loss_only(&backend, &input_ids, &targets, b, t)
+            .unwrap();
+        assert_eq!(valid_eval, 8);
+        let loss_eval = (nll_eval / valid_eval as f64) as f32;
+
+        model.zero_grad();
+        let (loss_bwd, valid_bwd) = model
+            .forward_bwd(&backend, &input_ids, &targets, b, t, 1.0)
+            .unwrap();
+        assert_eq!(valid_bwd, 8);
+        assert!(
+            (loss_eval - loss_bwd).abs() < 1e-5,
+            "tie={tie_embeddings}: loss_only={loss_eval} vs forward_bwd={loss_bwd}"
+        );
+
+        let mut probes: Vec<(&str, usize)> = vec![
+            // token 2 appears as input AND token 10 appears only as target (tests tied lm_head grad)
+            ("tok_emb.weight", 2 * d + 3),
+            ("tok_emb.weight", 10 * d + 5),
+            ("blocks.0.attn_norm.weight", 2),
+            ("blocks.0.attn.q_proj.weight", 11),
+            ("blocks.0.attn.k_proj.weight", 19),
+            ("blocks.0.attn.v_proj.weight", 23),
+            ("blocks.0.attn.o_proj.weight", 5),
+            ("blocks.0.mlp.down_proj.weight", 7),
+            ("norm_f.weight", 4),
+        ];
+        if !tie_embeddings {
+            probes.push(("lm_head.weight", 10 * d + 5));
+        }
+
+        let eps = 1e-3f32;
+        for (target_name, idx) in probes {
+            let ana_grad = model
+                .named_grads()
+                .into_iter()
+                .find(|(n, _)| *n == target_name)
+                .unwrap()
+                .1[idx] as f64;
+            assert!(ana_grad.is_finite(), "tie={tie_embeddings} {target_name}[{idx}] non-finite");
+
+            let mut m_plus = model.clone();
+            m_plus
+                .named_params_mut()
+                .into_iter()
+                .find(|(n, _)| *n == target_name)
+                .unwrap()
+                .1[idx] += eps;
+            let (nll_p, vp) = m_plus
+                .forward_loss_only(&backend, &input_ids, &targets, b, t)
+                .unwrap();
+
+            let mut m_minus = model.clone();
+            m_minus
+                .named_params_mut()
+                .into_iter()
+                .find(|(n, _)| *n == target_name)
+                .unwrap()
+                .1[idx] -= eps;
+            let (nll_m, vm) = m_minus
+                .forward_loss_only(&backend, &input_ids, &targets, b, t)
+                .unwrap();
+
+            let fd = (nll_p / vp as f64 - nll_m / vm as f64) / (2.0 * eps as f64);
+            let tol = 5e-3f64.max(fd.abs() * 2e-2);
+            assert!(
+                (ana_grad - fd).abs() < tol,
+                "ReasonerPhase1 gradcheck failed (tie={tie_embeddings}) for {target_name}[{idx}]: ana={ana_grad}, fd={fd}, tol={tol}"
+            );
+        }
+
+        // Verify loss_scale = 0.5 scales gradients by exactly 0.5 while returning unscaled mean loss.
+        let unscaled_q = model
+            .named_grads()
+            .into_iter()
+            .find(|(n, _)| *n == "blocks.0.attn.q_proj.weight")
+            .unwrap()
+            .1
+            .to_vec();
+        model.zero_grad();
+        let (loss_scaled, valid_scaled) = model
+            .forward_bwd(&backend, &input_ids, &targets, b, t, 0.5)
+            .unwrap();
+        assert_eq!(valid_scaled, 8);
+        assert!((loss_scaled - loss_bwd).abs() < 1e-6);
+        let half_q = model
+            .named_grads()
+            .into_iter()
+            .find(|(n, _)| *n == "blocks.0.attn.q_proj.weight")
+            .unwrap()
+            .1;
+        for (i, (&u, &h)) in unscaled_q.iter().zip(half_q.iter()).enumerate() {
+            assert!(
+                (h - 0.5 * u).abs() < 1e-6,
+                "tie={tie_embeddings} loss_scale mismatch at [{i}]: half={h}, 0.5*u={}",
+                0.5 * u
+            );
+        }
+    }
+}

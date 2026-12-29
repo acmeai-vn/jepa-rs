@@ -3,6 +3,7 @@ pub mod collapse;
 pub mod cuda_trainer;
 pub mod dual;
 pub mod mono;
+pub mod phase1;
 pub mod phase2;
 pub mod self_test;
 
@@ -83,6 +84,38 @@ impl ShardCursor {
             ds.get_window(win_idx, &mut batch[row_start..row_start + ctx_len], &mut y_scratch)?;
         }
         Ok(batch)
+    }
+
+    pub(crate) fn next_xy_batch(
+        &mut self,
+        ds: &MemmapShardDataset,
+        batch_size: usize,
+    ) -> Result<(Vec<u32>, Vec<i32>)> {
+        let ctx_len = ds.ctx_len();
+        let mut x_batch = vec![0u32; batch_size * ctx_len];
+        let mut y_batch = vec![0i32; batch_size * ctx_len];
+        let mut y_scratch = vec![0u32; ctx_len];
+        for bi in 0..batch_size {
+            if self.pos >= self.order.len() {
+                self.rng.shuffle(&mut self.order);
+                self.pos = 0;
+            }
+            let win_idx = self.order[self.pos];
+            self.pos += 1;
+            let row_start = bi * ctx_len;
+            ds.get_window(
+                win_idx,
+                &mut x_batch[row_start..row_start + ctx_len],
+                &mut y_scratch,
+            )?;
+            for (dst, &src) in y_batch[row_start..row_start + ctx_len]
+                .iter_mut()
+                .zip(y_scratch.iter())
+            {
+                *dst = src as i32;
+            }
+        }
+        Ok((x_batch, y_batch))
     }
 }
 

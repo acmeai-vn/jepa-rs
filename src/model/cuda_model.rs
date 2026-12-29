@@ -23,7 +23,7 @@ use crate::error::{AppError, Result};
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::model::dual_talker::CrossDecoderBlock;
 use crate::model::lora::{LoRAAdapter, LoRALinear};
-use crate::model::{DualTalker, JEPAReasoner, MonoTalker, Param, TransformerBlock};
+use crate::model::{DualTalker, JEPAReasoner, MonoTalker, Param, ReasonerPhase1, TransformerBlock};
 use crate::optim::adamw::{AdamWState, ParamGroupMeta};
 
 const ADAMW_BETA1: f32 = 0.9;
@@ -3930,6 +3930,409 @@ fn chunked_lm_head_ce_bwd(
     }
 
     Ok((total_valid, d_norm_out))
+}
+
+// ---------------------------------------------------------------------------
+// GPU-resident ReasonerPhase1
+// ---------------------------------------------------------------------------
+
+pub struct CudaReasonerPhase1 {
+    pub cfg: ModelConfig,
+    pub tok_emb: CudaParam,
+    pub blocks: Vec<CudaTransformerBlock>,
+    pub norm_f_weight: CudaParam,
+    pub lm_head: Option<CudaParam>,
+    rope: CudaRopeTables,
+    zero_norm_dw: DeviceBuf<f32>,
+}
+
+impl CudaReasonerPhase1 {
+    pub fn from_cpu(gpu: &CudaBackend, cpu: &ReasonerPhase1) -> Result<Self> {
+        let head_dim = cpu.cfg.d_model / cpu.cfg.n_heads;
+        let tok_emb = CudaParam::from_param(gpu, &cpu.tok_emb, true, true)?;
+        let mut blocks = Vec::with_capacity(cpu.blocks.len());
+        for blk in &cpu.blocks {
+            blocks.push(CudaTransformerBlock::from_cpu(gpu, blk, true)?);
+        }
+        let norm_f_weight = CudaParam::from_param(gpu, &cpu.norm_f_weight, false, true)?;
+        let lm_head = match &cpu.lm_head {
+            Some(lh) => Some(CudaParam::from_param(gpu, lh, true, true)?),
+            None => None,
+        };
+        let rope =
+            CudaRopeTables::new(&gpu.stream, cpu.cfg.ctx_len, head_dim, cpu.cfg.rope_theta as f32)?;
+        let zero_norm_dw = DeviceBuf::alloc_zeroed(Rc::clone(&gpu.stream), cpu.cfg.d_model)?;
+        Ok(Self {
+            cfg: cpu.cfg.clone(),
+            tok_emb,
+            blocks,
+            norm_f_weight,
+            lm_head,
+            rope,
+            zero_norm_dw,
+        })
+    }
+
+    pub fn sync_to_cpu(&self, dst: &mut ReasonerPhase1) -> Result<()> {
+        self.tok_emb.download_to_param(&mut dst.tok_emb)?;
+        for (sb, db) in self.blocks.iter().zip(dst.blocks.iter_mut()) {
+            sb.sync_to_cpu(db)?;
+        }
+        self.norm_f_weight.download_to_param(&mut dst.norm_f_weight)?;
+        if let (Some(slh), Some(dlh)) = (&self.lm_head, &mut dst.lm_head) {
+            slh.download_to_param(dlh)?;
+        }
+        Ok(())
+    }
+
+    pub fn params(&self) -> Vec<&CudaParam> {
+        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 2);
+        out.push(&self.tok_emb);
+        for blk in &self.blocks {
+            out.extend_from_slice(&blk.params());
+        }
+        out.push(&self.norm_f_weight);
+        if let Some(ref lh) = self.lm_head {
+            out.push(lh);
+        }
+        out
+    }
+
+    pub fn params_mut(&mut self) -> Vec<&mut CudaParam> {
+        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 2);
+        out.push(&mut self.tok_emb);
+        for blk in &mut self.blocks {
+            out.extend(blk.params_mut());
+        }
+        out.push(&mut self.norm_f_weight);
+        if let Some(ref mut lh) = self.lm_head {
+            out.push(lh);
+        }
+        out
+    }
+
+    pub fn zero_grad_async(&self) -> Result<()> {
+        for p in self.params() {
+            p.zero_grad_async()?;
+        }
+        self.zero_norm_dw.zero_async()
+    }
+
+    /// Forward-only chunked next-token CE evaluation returning `(total_nll, total_valid_tokens)`.
+    /// Does not write gradients or mutate `gpu.metrics`.
+    pub fn forward_loss_only(
+        &mut self,
+        gpu: &mut CudaBackend,
+        input_ids: &[u32],
+        targets_host: &[i32],
+        batch_size: usize,
+        seq_len: usize,
+        _prefill_checkpoint: bool,
+    ) -> Result<(f64, usize)> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let eps = self.cfg.norm_eps as f32;
+        let rows = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| AppError::InvalidInput("CudaReasonerPhase1 rows overflow".to_string()))?;
+        if input_ids.len() != rows || targets_host.len() != rows {
+            return Err(AppError::ShapeMismatch {
+                name: "CudaReasonerPhase1::forward_loss_only.input_ids/targets".to_string(),
+                expected: vec![batch_size, seq_len],
+                got: vec![input_ids.len(), targets_host.len()],
+            });
+        }
+        let n = rows.checked_mul(d_model).ok_or_else(|| {
+            AppError::InvalidInput("CudaReasonerPhase1 activation size overflow".to_string())
+        })?;
+        if rows == 0 {
+            return Ok((0.0, 0));
+        }
+
+        self.rope.ensure_len(&gpu.stream, seq_len)?;
+        let input_ids_dev = upload_u32_buf(&gpu.stream, input_ids)?;
+        let zero_pos_offsets = upload_i32_buf(&gpu.stream, &vec![0i32; batch_size])?;
+
+        let mut x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let emb_ptr = self.tok_emb.bf16_ptr()?;
+        // SAFETY: Embedding lookup `[vocab, d_model] x [rows]` in BF16.
+        unsafe {
+            gpu.launch_embedding_fwd(emb_ptr, input_ids_dev.ptr(), vocab, rows, d_model, x.ptr())?;
+        }
+
+        let mut dummy_off = 0u64;
+        for blk in &self.blocks {
+            let (next, _bc) = blk.forward_prefill(
+                gpu,
+                &x,
+                batch_size,
+                seq_len,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                true,
+                None,
+                &self.rope,
+                &zero_pos_offsets,
+                0,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                &mut dummy_off,
+            )?;
+            x = next;
+        }
+
+        let norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), rows)?;
+        // SAFETY: Final RMSNorm over `[rows, d_model]`.
+        unsafe {
+            gpu.launch_rmsnorm_fwd(
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                rows,
+                d_model,
+                eps,
+                norm_out.ptr(),
+                inv_rms.ptr(),
+            )?;
+        }
+
+        let head_w = self.lm_head.as_ref().unwrap_or(&self.tok_emb);
+        chunked_lm_head_ce_loss_only(gpu, &norm_out, head_w, rows, d_model, vocab, targets_host)
+    }
+
+    /// Chunked forward + backward pass for next-token CE (`label_smoothing = 0.0`).
+    /// Supports both uncheckpointed caches and block-boundary gradient checkpointing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_bwd(
+        &mut self,
+        gpu: &mut CudaBackend,
+        input_ids: &[u32],
+        targets_host: &[i32],
+        batch_size: usize,
+        seq_len: usize,
+        loss_scale: f32,
+        prefill_checkpoint: bool,
+        with_metrics: bool,
+    ) -> Result<usize> {
+        let d_model = self.cfg.d_model;
+        let vocab = self.cfg.vocab_size;
+        let h = self.cfg.n_heads;
+        let hd = d_model / h;
+        let eps = self.cfg.norm_eps as f32;
+        let rows = batch_size
+            .checked_mul(seq_len)
+            .ok_or_else(|| AppError::InvalidInput("CudaReasonerPhase1 rows overflow".to_string()))?;
+        if input_ids.len() != rows || targets_host.len() != rows {
+            return Err(AppError::ShapeMismatch {
+                name: "CudaReasonerPhase1::forward_bwd.input_ids/targets".to_string(),
+                expected: vec![batch_size, seq_len],
+                got: vec![input_ids.len(), targets_host.len()],
+            });
+        }
+        let n = rows.checked_mul(d_model).ok_or_else(|| {
+            AppError::InvalidInput("CudaReasonerPhase1 activation size overflow".to_string())
+        })?;
+        if rows == 0 {
+            return Ok(0);
+        }
+
+        self.rope.ensure_len(&gpu.stream, seq_len)?;
+        let input_ids_dev = upload_u32_buf(&gpu.stream, input_ids)?;
+        let zero_pos_offsets = upload_i32_buf(&gpu.stream, &vec![0i32; batch_size])?;
+
+        let mut x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let emb_ptr = self.tok_emb.bf16_ptr()?;
+        // SAFETY: Embedding lookup `[vocab, d_model] x [rows]` in BF16.
+        unsafe {
+            gpu.launch_embedding_fwd(emb_ptr, input_ids_dev.ptr(), vocab, rows, d_model, x.ptr())?;
+        }
+
+        let mut block_caches = if prefill_checkpoint {
+            None
+        } else {
+            Some(Vec::with_capacity(self.blocks.len()))
+        };
+        let mut block_inputs = if prefill_checkpoint {
+            Some(Vec::with_capacity(self.blocks.len()))
+        } else {
+            None
+        };
+        let mut dummy_off = 0u64;
+        for blk in &self.blocks {
+            if let Some(ref mut ins) = block_inputs {
+                let copy = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+                // SAFETY: Save block input BF16 boundary for checkpointed recompute.
+                unsafe {
+                    gpu.stream.memcpy_d2d_async(copy.ptr(), x.ptr(), n * 2)?;
+                }
+                ins.push(copy);
+            }
+            let (next, bc) = blk.forward_prefill(
+                gpu,
+                &x,
+                batch_size,
+                seq_len,
+                h,
+                hd,
+                self.cfg.d_ff,
+                eps,
+                true,
+                None,
+                &self.rope,
+                &zero_pos_offsets,
+                0,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                &mut dummy_off,
+            )?;
+            x = next;
+            if let Some(ref mut caches) = block_caches {
+                caches.push(bc);
+            }
+        }
+
+        let norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), rows)?;
+        // SAFETY: Final RMSNorm over `[rows, d_model]`.
+        unsafe {
+            gpu.launch_rmsnorm_fwd(
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                rows,
+                d_model,
+                eps,
+                norm_out.ptr(),
+                inv_rms.ptr(),
+            )?;
+        }
+
+        let head_w = self.lm_head.as_mut().unwrap_or(&mut self.tok_emb);
+        let (valid_tokens, d_norm_out) = chunked_lm_head_ce_bwd(
+            gpu,
+            &norm_out,
+            head_w,
+            rows,
+            d_model,
+            vocab,
+            targets_host,
+            0.0,
+            loss_scale,
+            with_metrics,
+            Some(MetricSlot::CeLoss),
+            Some(MetricSlot::ValidTokens),
+        )?;
+        if valid_tokens == 0 {
+            return Ok(0);
+        }
+
+        let mut d_x = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
+        let nf_g = self.norm_f_weight.grad_ptr()?;
+        // SAFETY: Final RMSNorm backward.
+        unsafe {
+            gpu.launch_rmsnorm_bwd(
+                d_norm_out.ptr(),
+                x.ptr(),
+                self.norm_f_weight.f32_master.ptr(),
+                inv_rms.ptr(),
+                None,
+                rows,
+                d_model,
+                d_x.ptr(),
+                nf_g,
+            )?;
+        }
+
+        for layer_idx in (0..self.blocks.len()).rev() {
+            d_x = if let Some(ref caches) = block_caches {
+                self.blocks[layer_idx].backward_prefill(
+                    gpu,
+                    &d_x,
+                    &caches[layer_idx],
+                    batch_size,
+                    seq_len,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    true,
+                    None,
+                    &self.rope,
+                    &zero_pos_offsets,
+                    None,
+                    None,
+                    0,
+                    true,
+                    &self.zero_norm_dw,
+                    None,
+                )?
+            } else {
+                let blk_in = &block_inputs.as_ref().ok_or_else(|| {
+                    AppError::InvalidInput("missing Phase 1 checkpoint inputs".to_string())
+                })?[layer_idx];
+                let (_next, bc) = self.blocks[layer_idx].forward_prefill(
+                    gpu,
+                    blk_in,
+                    batch_size,
+                    seq_len,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    eps,
+                    true,
+                    None,
+                    &self.rope,
+                    &zero_pos_offsets,
+                    0,
+                    None,
+                    None,
+                    None,
+                    false,
+                    0,
+                    0,
+                    &mut dummy_off,
+                )?;
+                self.blocks[layer_idx].backward_prefill(
+                    gpu,
+                    &d_x,
+                    &bc,
+                    batch_size,
+                    seq_len,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    true,
+                    None,
+                    &self.rope,
+                    &zero_pos_offsets,
+                    None,
+                    None,
+                    0,
+                    true,
+                    &self.zero_norm_dw,
+                    None,
+                )?
+            };
+        }
+
+        let emb_g_ptr = self.tok_emb.grad_ptr()?;
+        // SAFETY: Accumulate embedding gradients into tied/untied `tok_emb.grad_f32`.
+        unsafe {
+            gpu.launch_embedding_bwd(d_x.ptr(), input_ids_dev.ptr(), vocab, rows, d_model, emb_g_ptr)?;
+        }
+
+        Ok(valid_tokens)
+    }
 }
 
 // ---------------------------------------------------------------------------

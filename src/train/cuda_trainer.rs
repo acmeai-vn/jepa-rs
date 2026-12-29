@@ -18,15 +18,15 @@ use crate::io::checkpoint::{
     load_warm_resume_weights, save_checkpoint_atomic,
 };
 use crate::io::json::JsonValue;
-use crate::io::memmap::{discover_train_shards, MemmapShardDataset};
+use crate::io::memmap::{discover_train_shards, discover_val_shards, MemmapShardDataset};
 use crate::io::qa_pack::{QaAlignRecord, QaDualRecord, QaSstRecord};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::model::cuda_model::{
     ema_update_backbone_cuda, CudaAdamW, CudaDualTalker, CudaLoRAAdapter, CudaMonoTalker,
-    CudaParam, CudaReasoner,
+    CudaParam, CudaReasoner, CudaReasonerPhase1,
 };
-use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker};
+use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker, ReasonerPhase1};
 use crate::optim::adamw::ParamGroupMeta;
 use crate::optim::schedule::{
     cosine_ema_momentum, cosine_lr_multiplier, warm_resume_lr_multiplier,
@@ -38,6 +38,7 @@ use crate::train::dual::{
     LORA_DROPOUT, MAX_VAL_SAMPLES, MIN_LR_RATIO as DUAL_MIN_LR_RATIO, STAGE3B_LR_MULT,
 };
 use crate::train::mono::{load_filtered_mono_pairs, MonoArgs, MIN_LR_RATIO as MONO_MIN_LR_RATIO};
+use crate::train::phase1::{Phase1Args, MIN_LR_RATIO as P1_MIN_LR_RATIO};
 use crate::train::phase2::{
     load_filtered_qa_align, load_filtered_qa_sst, pad_u16_rows, resolve_phase2_steps,
     sample_sigreg_dirs, Phase2Args, INFONCE_TEMP, INFONCE_WEIGHT, MIN_LR_RATIO as P2_MIN_LR_RATIO,
@@ -919,6 +920,274 @@ pub(crate) fn evaluate_dual_qa_val_loss_cuda(
     }
 
     Ok(total_nll / (total_tokens.max(1) as f64))
+}
+
+// ---------------------------------------------------------------------------
+// Top-level GPU-resident Phase 2 runner
+// ---------------------------------------------------------------------------
+
+fn evaluate_phase1_val_loss_cuda(
+    model: &mut CudaReasonerPhase1,
+    gpu: &mut CudaBackend,
+    val_ds: &MemmapShardDataset,
+    batch_size: usize,
+    val_batches: usize,
+    prefill_ckpt: bool,
+) -> Result<f64> {
+    let ctx_len = val_ds.ctx_len();
+    let end = val_ds.len().min(val_batches.saturating_mul(batch_size));
+    let mut total_nll = 0.0f64;
+    let mut total_valid = 0usize;
+    let mut y_scratch = vec![0u32; ctx_len];
+    let mut start = 0usize;
+    while start < end {
+        let cb = (end - start).min(batch_size);
+        let mut x_batch = vec![0u32; cb * ctx_len];
+        let mut y_batch = vec![0i32; cb * ctx_len];
+        for bi in 0..cb {
+            let off = bi * ctx_len;
+            val_ds.get_window(start + bi, &mut x_batch[off..off + ctx_len], &mut y_scratch)?;
+            for (dst, &src) in y_batch[off..off + ctx_len].iter_mut().zip(y_scratch.iter()) {
+                *dst = src as i32;
+            }
+        }
+        let (nll, valid) =
+            model.forward_loss_only(gpu, &x_batch, &y_batch, cb, ctx_len, prefill_ckpt)?;
+        total_nll += nll;
+        total_valid += valid;
+        start += cb;
+    }
+    Ok(total_nll / (total_valid.max(1) as f64))
+}
+
+// ---------------------------------------------------------------------------
+// Top-level GPU-resident Phase 1 pretraining runner
+// ---------------------------------------------------------------------------
+
+pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<PathBuf> {
+    cfg.validate()?;
+    let total_steps = args.max_steps.unwrap_or(cfg.train.max_steps);
+    if total_steps == 0 {
+        return Err(AppError::InvalidInput(
+            "Phase 1 total_steps must be > 0".to_string(),
+        ));
+    }
+    std::fs::create_dir_all(&args.ckpt_dir)?;
+
+    let train_shards = discover_train_shards(&args.shards_dir)?;
+    let train_ds = MemmapShardDataset::open(&train_shards, cfg.model.ctx_len, None)?;
+    let val_shards = discover_val_shards(&args.shards_dir, args.val_shards_dir.as_deref())?;
+    let val_ds = if val_shards.is_empty() {
+        None
+    } else {
+        Some(MemmapShardDataset::open(&val_shards, cfg.model.ctx_len, None)?)
+    };
+
+    let mut init_rng = ChaCha20Rng::new(cfg.train.seed);
+    let mut model_cpu = ReasonerPhase1::new(&cfg.model, &mut init_rng)?;
+
+    let param_names: Vec<String> = model_cpu
+        .named_shapes()
+        .into_iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    let param_name_refs: Vec<&str> = param_names.iter().map(String::as_str).collect();
+    let shapes_owned: Vec<(String, Vec<usize>)> = model_cpu
+        .named_shapes()
+        .into_iter()
+        .map(|(n, s)| (n.to_string(), s.to_vec()))
+        .collect();
+    let shapes_refs: Vec<(&str, &[usize])> = shapes_owned
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_slice()))
+        .collect();
+    let param_lens: Vec<usize> = model_cpu
+        .named_params()
+        .into_iter()
+        .map(|(_, p)| p.len())
+        .collect();
+    let group_meta = build_param_group_meta(&shapes_refs, cfg.train.weight_decay, 1.0, 1.0, 1.0);
+
+    let mut start_step = 0usize;
+    let mut best_val_loss = f64::INFINITY;
+    let mut loaded_opt = None;
+    let latest_dir = args.ckpt_dir.join("latest");
+    let has_rust_latest = args.resume
+        && latest_dir.join("train_state.json").is_file()
+        && latest_dir.join("optimizer.safetensors").is_file();
+
+    if args.resume && !has_rust_latest && latest_dir.join("train_state.json").is_file() {
+        return Err(AppError::InvalidInput(format!(
+            "found '{}' without optimizer.safetensors; refusing to restart at step 0 and overwrite it",
+            latest_dir.display(),
+        )));
+    }
+
+    if has_rust_latest {
+        let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
+        model_cpu.load_safetensors(&ckpt.model)?;
+        if let Some(ref opt_t) = ckpt.optimizer {
+            loaded_opt = Some(load_adamw_state_from_safetensors(
+                opt_t,
+                &param_name_refs,
+                group_meta.clone(),
+                &param_lens,
+            )?);
+        }
+        start_step = parse_state_usize(&ckpt.state, "step", 0);
+        best_val_loss = parse_state_f64(&ckpt.state, "best_val_loss", f64::INFINITY);
+    }
+
+    let ordinal = parse_cuda_ordinal(&args.device, "run_phase1_cuda")?;
+    let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
+    let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
+    let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
+    let mut model = CudaReasonerPhase1::from_cpu(&gpu, &model_cpu)?;
+    let mut opt = CudaAdamW::new(&gpu.stream, &param_lens, group_meta)?;
+    if let Some(ref st) = loaded_opt {
+        opt.load_from_cpu_state(st)?;
+    }
+
+    let mut shard_cursor = ShardCursor::new(
+        train_ds.len(),
+        cfg.train.seed.wrapping_add(start_step as u64),
+    )?;
+    let mut timer = CheckpointTimer::new(
+        cfg.train.checkpoint_every_steps,
+        cfg.train.checkpoint_every_minutes,
+    );
+    let batch_size = cfg.train.batch_size;
+    let seq_len = cfg.model.ctx_len;
+    let grad_accum = cfg.train.grad_accum_steps;
+    let grad_scale = 1.0 / (grad_accum as f32);
+    let run_val = val_ds.is_some() && args.val_batches > 0;
+
+    gpu.metrics.zero_async()?;
+    let mut steps_since_flush = 0usize;
+
+    for step in (start_step + 1)..=total_steps {
+        let lr_mult =
+            cosine_lr_multiplier(step, total_steps, cfg.train.warmup_steps, P1_MIN_LR_RATIO);
+        let cur_lr = cfg.train.lr * (lr_mult as f64);
+
+        model.zero_grad_async()?;
+        for _ in 0..grad_accum {
+            let (x_batch, y_batch) = shard_cursor.next_xy_batch(&train_ds, batch_size)?;
+            let _ = model.forward_bwd(
+                &mut gpu,
+                &x_batch,
+                &y_batch,
+                batch_size,
+                seq_len,
+                grad_scale,
+                prefill_ckpt,
+                true,
+            )?;
+        }
+
+        {
+            let mut params_mut = model.params_mut();
+            opt.step_all(
+                &gpu,
+                &mut params_mut,
+                lr_mult,
+                cfg.train.lr as f32,
+                cfg.train.grad_clip as f32,
+            )?;
+        }
+        steps_since_flush += 1;
+
+        let save_now = timer.should_save(step, total_steps);
+        let log_now = should_log_step(step, total_steps, args.log_every);
+        if save_now || log_now {
+            let m_host = gpu.metrics.read_host()?;
+            gpu.metrics.zero_async()?;
+            let avg_loss =
+                (m_host[MetricSlot::CeLoss as usize] as f64) / (steps_since_flush.max(1) as f64);
+            steps_since_flush = 0;
+
+            if log_now {
+                println!("[phase1] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}");
+            }
+            if save_now {
+                let mut state_map = BTreeMap::new();
+                insert_str(&mut state_map, "phase", "phase1");
+                insert_usize(&mut state_map, "step", step);
+                insert_f64(&mut state_map, "train_loss", avg_loss);
+                insert_f64(&mut state_map, "lr", cur_lr);
+                insert_f64(&mut state_map, "lr_mult", lr_mult as f64);
+
+                let is_best = if run_val {
+                    let vds = val_ds.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput("missing validation dataset".to_string())
+                    })?;
+                    let val_loss = evaluate_phase1_val_loss_cuda(
+                        &mut model,
+                        &mut gpu,
+                        vds,
+                        batch_size,
+                        args.val_batches,
+                        prefill_ckpt,
+                    )?;
+                    let better = val_loss.is_finite() && val_loss < best_val_loss;
+                    if better {
+                        best_val_loss = val_loss;
+                    }
+                    insert_f64(&mut state_map, "val_loss", val_loss);
+                    insert_f64(&mut state_map, "best_val_loss", best_val_loss);
+                    better
+                } else {
+                    let better = avg_loss.is_finite() && avg_loss < best_val_loss;
+                    if better {
+                        best_val_loss = avg_loss;
+                    }
+                    insert_f64(&mut state_map, "best_val_loss", best_val_loss);
+                    better
+                };
+
+                model.sync_to_cpu(&mut model_cpu)?;
+                let opt_cpu = opt.download_to_cpu_state()?;
+                let state_json = JsonValue::Object(state_map);
+                let model_tensors = model_cpu.to_safetensors()?;
+                let opt_tensors = adamw_state_to_safetensors(&opt_cpu, &param_name_refs)?;
+                if is_best {
+                    save_checkpoint_atomic(
+                        &args.ckpt_dir,
+                        "best_val",
+                        &model_tensors,
+                        Some(&opt_tensors),
+                        None,
+                        &state_json,
+                        true,
+                    )?;
+                }
+                save_checkpoint_atomic(
+                    &args.ckpt_dir,
+                    "latest",
+                    &model_tensors,
+                    Some(&opt_tensors),
+                    None,
+                    &state_json,
+                    true,
+                )?;
+                append_metrics_jsonl(&args.ckpt_dir, &state_json)?;
+                timer.mark_saved();
+            }
+        }
+    }
+
+    let out_path = args.ckpt_dir.join("reasoner_phase1.safetensors");
+    let best_src = args.ckpt_dir.join("best_val").join("model.safetensors");
+    let latest_src = args.ckpt_dir.join("latest").join("model.safetensors");
+    if best_src.is_file() {
+        copy_file_atomic(&best_src, &out_path)?;
+    } else if latest_src.is_file() {
+        copy_file_atomic(&latest_src, &out_path)?;
+    } else {
+        model.sync_to_cpu(&mut model_cpu)?;
+        write_safetensors_atomic(&out_path, &model_cpu.to_safetensors()?)?;
+    }
+    Ok(out_path)
 }
 
 // ---------------------------------------------------------------------------

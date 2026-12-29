@@ -332,3 +332,78 @@ fn test_phase1_dedup_warm_start() {
     let p = reasoner.predict_next_latent(&backend, &z, 4).unwrap();
     assert_eq!(p.len(), 4 * cfg.d_model);
 }
+
+#[test]
+fn test_reasoner_phase1_safetensors_ties_lm_head_and_loads_into_phase2_and_dual() {
+    use jepa_rs::model::ReasonerPhase1;
+
+    let dir = TempDirGuard::new("phase1_rt");
+    let cfg = tiny_cfg(true);
+    let mut rng = ChaCha20Rng::new(20261230);
+    let p1 = ReasonerPhase1::new(&cfg, &mut rng).expect("ReasonerPhase1 init");
+    let p1_sd = p1.to_safetensors().expect("p1 to_safetensors");
+    assert!(p1_sd.contains_key("lm_head.weight"));
+    assert!(p1_sd.contains_key("norm_f.weight"));
+    assert!(
+        !p1_sd.contains_key("tok_emb.weight"),
+        "tied ReasonerPhase1 must omit tok_emb.weight"
+    );
+
+    let p1_path = dir.path().join("reasoner_phase1.safetensors");
+    write_safetensors_atomic(&p1_path, &p1_sd).expect("write reasoner_phase1");
+    let loaded_sd = read_safetensors(&p1_path).expect("read reasoner_phase1");
+    assert!(!loaded_sd.contains_key("tok_emb.weight"));
+    assert!(loaded_sd.contains_key("lm_head.weight"));
+
+    // Roundtrip into ReasonerPhase1 from lm_head.weight alias.
+    let mut p1_rt = ReasonerPhase1::new(&cfg, &mut ChaCha20Rng::new(11)).expect("p1_rt init");
+    p1_rt.load_safetensors(&loaded_sd).expect("p1_rt load");
+    assert_eq!(p1_rt.to_safetensors().unwrap(), p1_sd);
+
+    // Also allow restoring tied tok_emb.weight when a dict stores tok_emb.weight instead of lm_head.weight.
+    let mut alt_sd = loaded_sd.clone();
+    let emb_tensor = alt_sd.remove("lm_head.weight").unwrap();
+    alt_sd.insert("tok_emb.weight".to_string(), emb_tensor);
+    let mut p1_alt = ReasonerPhase1::new(&cfg, &mut ChaCha20Rng::new(12)).expect("p1_alt init");
+    p1_alt.load_safetensors(&alt_sd).expect("p1_alt load from tok_emb.weight");
+    assert_eq!(p1_alt.to_safetensors().unwrap(), p1_sd);
+
+    // Loads cleanly into JEPAReasoner::load_phase1_state_dict.
+    let mut reasoner = JEPAReasoner::new_phase2_sst(&cfg, &mut ChaCha20Rng::new(13)).unwrap();
+    reasoner
+        .load_phase1_state_dict(&loaded_sd)
+        .expect("reasoner load_phase1_state_dict");
+    let r_sd = reasoner.to_safetensors().unwrap();
+    assert_eq!(
+        r_sd["tok_emb.weight"].to_f32_vec().unwrap(),
+        loaded_sd["lm_head.weight"].to_f32_vec().unwrap()
+    );
+    assert_eq!(
+        r_sd["norm_f.rms_norm.weight"].to_f32_vec().unwrap(),
+        loaded_sd["norm_f.weight"].to_f32_vec().unwrap()
+    );
+
+    // Loads cleanly into DualTalker::load_warm_start_from_reasoner.
+    let mut dual = DualTalker::new(&cfg, &mut ChaCha20Rng::new(14)).unwrap();
+    let (loaded_keys, _skipped) = dual
+        .load_warm_start_from_reasoner(&loaded_sd)
+        .expect("dual load_warm_start_from_reasoner");
+    assert!(loaded_keys.contains(&"lm_head.weight".to_string()));
+    assert!(loaded_keys.contains(&"norm_f.weight".to_string()));
+    assert!(loaded_keys.contains(&"blocks.0.attn.q_proj.weight".to_string()));
+    assert_eq!(
+        dual.to_safetensors().unwrap()["lm_head.weight"].to_f32_vec().unwrap(),
+        loaded_sd["lm_head.weight"].to_f32_vec().unwrap()
+    );
+
+    // Untied ReasonerPhase1 emits both tok_emb.weight and lm_head.weight and roundtrips cleanly.
+    let untied_cfg = tiny_cfg(false);
+    let untied = ReasonerPhase1::new(&untied_cfg, &mut ChaCha20Rng::new(15)).unwrap();
+    let untied_sd = untied.to_safetensors().unwrap();
+    assert!(untied_sd.contains_key("tok_emb.weight"));
+    assert!(untied_sd.contains_key("lm_head.weight"));
+    assert!(untied_sd.contains_key("norm_f.weight"));
+    let mut untied_rt = ReasonerPhase1::new(&untied_cfg, &mut ChaCha20Rng::new(16)).unwrap();
+    untied_rt.load_safetensors(&untied_sd).unwrap();
+    assert_eq!(untied_rt.to_safetensors().unwrap(), untied_sd);
+}

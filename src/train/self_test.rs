@@ -1777,9 +1777,9 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
         use crate::config::{ExperimentConfig, TrainConfig};
         use crate::model::cuda_model::{
             ema_update_backbone_cuda, CudaAdamW, CudaDualTalker, CudaLoRAAdapter, CudaMonoTalker,
-            CudaParam, CudaReasoner,
+            CudaParam, CudaReasoner, CudaReasonerPhase1,
         };
-        use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker};
+        use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker, ReasonerPhase1};
         use crate::train::build_param_group_meta;
         use crate::train::cuda_trainer::{
             evaluate_dual_qa_val_loss_cuda, phase2_answer_align_cuda, phase2_parallel_sst_cuda,
@@ -2460,6 +2460,102 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                     "e2e",
                     max_g_diff,
                     g_fin,
+                    TOL_FP32,
+                ));
+            }
+
+            // 14. CudaReasonerPhase1 parity vs CPU (loss, loss_only, grads, and checkpointing).
+            {
+                let mut p1_rng = ChaCha20Rng::new(54_321);
+                let mut p1_cpu = ReasonerPhase1::new(&e2e_model_cfg, &mut p1_rng)?;
+                let mut p1_gpu = CudaReasonerPhase1::from_cpu(&e2e_gpu, &p1_cpu)?;
+                let mut p1_ckpt = CudaReasonerPhase1::from_cpu(&e2e_gpu, &p1_cpu)?;
+
+                let p1_ids = vec![1u32, 2, 3, 4, 2, 6, 7, 8];
+                let p1_tgts = vec![2i32, 3, IGNORE_INDEX, 5, 6, 7, 8, IGNORE_INDEX];
+
+                let (nll_c, vc_c) = p1_cpu.forward_loss_only(&cpu, &p1_ids, &p1_tgts, 2, 4)?;
+                let (nll_g, vc_g) =
+                    p1_gpu.forward_loss_only(&mut e2e_gpu, &p1_ids, &p1_tgts, 2, 4, false)?;
+                let eval_diff =
+                    ((nll_c / vc_c.max(1) as f64) - (nll_g / vc_g.max(1) as f64)).abs() as f32;
+
+                p1_cpu.zero_grad();
+                p1_gpu.zero_grad_async()?;
+                p1_ckpt.zero_grad_async()?;
+                e2e_gpu.metrics.zero_async()?;
+
+                let (loss_c, v_c) = p1_cpu.forward_bwd(&cpu, &p1_ids, &p1_tgts, 2, 4, 1.0)?;
+                let v_g = p1_gpu.forward_bwd(
+                    &mut e2e_gpu, &p1_ids, &p1_tgts, 2, 4, 1.0, false, true,
+                )?;
+                let loss_g = e2e_gpu.metrics.read_host()?[MetricSlot::CeLoss as usize];
+
+                e2e_gpu.metrics.zero_async()?;
+                let v_ckpt = p1_ckpt.forward_bwd(
+                    &mut e2e_gpu, &p1_ids, &p1_tgts, 2, 4, 1.0, true, true,
+                )?;
+                let loss_ckpt = e2e_gpu.metrics.read_host()?[MetricSlot::CeLoss as usize];
+
+                let max_loss_diff = (loss_g - loss_c).abs().max(eval_diff);
+                let loss_fin = loss_c.is_finite()
+                    && loss_g.is_finite()
+                    && nll_c.is_finite()
+                    && nll_g.is_finite()
+                    && vc_c == vc_g
+                    && v_c == v_g;
+                rows.push(SelfTestRow::from_finite_diff(
+                    "cuda_phase1_loss",
+                    "e2e",
+                    max_loss_diff,
+                    loss_fin,
+                    TOL_BF16_FWD,
+                ));
+
+                let mut max_g_diff = 0.0f32;
+                let mut g_fin = true;
+                let cpu_grads = p1_cpu.named_grads();
+                for ((_, cg), pg) in cpu_grads.into_iter().zip(p1_gpu.params()) {
+                    let gf = pg.grad_f32.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing grad_f32 for {}", pg.name))
+                    })?;
+                    let (d, f) = max_abs_diff_slice(&download_f32(gf)?, cg);
+                    g_fin &= f;
+                    max_g_diff = max_g_diff.max(d);
+                }
+                rows.push(SelfTestRow::from_finite_diff(
+                    "cuda_phase1_grad",
+                    "e2e",
+                    max_g_diff,
+                    g_fin,
+                    TOL_BF16_BWD,
+                ));
+
+                rows.push(SelfTestRow::from_finite_diff(
+                    "cuda_phase1_ckpt_loss",
+                    "e2e",
+                    (loss_g - loss_ckpt).abs(),
+                    loss_g.is_finite() && loss_ckpt.is_finite() && v_g == v_ckpt,
+                    TOL_FP32,
+                ));
+                let mut max_ckpt_g_diff = 0.0f32;
+                let mut ckpt_g_fin = true;
+                for (pf, pc) in p1_gpu.params().into_iter().zip(p1_ckpt.params()) {
+                    let gf = pf.grad_f32.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing grad_f32 for {}", pf.name))
+                    })?;
+                    let gc = pc.grad_f32.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing grad_f32 for {}", pc.name))
+                    })?;
+                    let (d, f) = max_abs_diff_slice(&download_f32(gf)?, &download_f32(gc)?);
+                    ckpt_g_fin &= f;
+                    max_ckpt_g_diff = max_ckpt_g_diff.max(d);
+                }
+                rows.push(SelfTestRow::from_finite_diff(
+                    "cuda_phase1_ckpt_grad",
+                    "e2e",
+                    max_ckpt_g_diff,
+                    ckpt_g_fin,
                     TOL_FP32,
                 ));
             }

@@ -964,3 +964,245 @@ fn test_v3_1_configs_param_groups_freeze_and_cpu_loops() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        Self(make_temp_dir(prefix))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
+    use jepa_rs::train::phase1::{run_phase1, Phase1Args};
+
+    let guard = TempDirGuard::new("full_4stage");
+    let dir = guard.path();
+    let shards_dir = dir.join("shards");
+    fs::create_dir_all(&shards_dir).unwrap();
+
+    let mut cfg = tiny_config();
+    cfg.train.batch_size = 4;
+    cfg.train.grad_accum_steps = 1;
+    cfg.train.checkpoint_every_steps = 1;
+    cfg.train.use_multilayer_latents = true;
+    cfg.train.reasoner_lora_rank = 4;
+    cfg.train.reasoner_lora_alpha = 8.0;
+    cfg.train.reasoner_lora_layers = 1;
+    cfg.train.reasoner_lora_lr_scale = 0.5;
+    cfg.train.latent_anchor_weight = 0.05;
+
+    let train_tokens: Vec<u16> = (0..256u16).map(|i| 8 + (i % 16)).collect();
+    write_bin_shard(&shards_dir.join("train_000.bin"), &train_tokens);
+    // Tiny val shard: 33 tokens with ctx_len=16 -> 2 windows (< batch_size=4, Review Focus #2).
+    let val_tokens: Vec<u16> = (0..33u16).map(|i| 8 + (i % 16)).collect();
+    write_bin_shard(&shards_dir.join("val_000.bin"), &val_tokens);
+
+    let backend = CpuBackend;
+    let p1_ckpt_dir = dir.join("ckpt_p1");
+
+    // 1. Run Phase 1 for 2 steps.
+    let p1_out_2 = run_phase1(
+        &cfg,
+        &Phase1Args {
+            shards_dir: shards_dir.clone(),
+            val_shards_dir: None,
+            ckpt_dir: p1_ckpt_dir.clone(),
+            device: "cpu".to_string(),
+            grad_checkpointing: "off".to_string(),
+            val_batches: 5,
+            log_every: 1,
+            max_steps: Some(2),
+            resume: false,
+        },
+        &backend,
+    )
+    .unwrap();
+    assert_eq!(p1_out_2, p1_ckpt_dir.join("reasoner_phase1.safetensors"));
+    assert!(p1_out_2.is_file());
+    assert!(p1_ckpt_dir.join("latest").join("optimizer.safetensors").is_file());
+    assert!(p1_ckpt_dir.join("best_val").join("model.safetensors").is_file());
+
+    let p1_sd = read_safetensors(&p1_out_2).unwrap();
+    assert!(p1_sd.contains_key("lm_head.weight"));
+    assert!(p1_sd.contains_key("norm_f.weight"));
+    assert!(!p1_sd.contains_key("tok_emb.weight"));
+
+    let metrics_2 = read_metrics_jsonl(&p1_ckpt_dir.join("metrics.jsonl"));
+    assert_eq!(metrics_2.len(), 2);
+    for rec in &metrics_2 {
+        let vl = rec.get("val_loss").and_then(JsonValue::as_f64).unwrap();
+        assert!(vl.is_finite(), "expected finite partial-tail val_loss, got {vl}");
+    }
+    let state_2 = parse_json(
+        &fs::read_to_string(p1_ckpt_dir.join("latest").join("train_state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state_2.get("step").and_then(JsonValue::as_f64), Some(2.0));
+
+    // 2. Resume Phase 1 from step 2 -> 4.
+    let p1_out = run_phase1(
+        &cfg,
+        &Phase1Args {
+            shards_dir: shards_dir.clone(),
+            val_shards_dir: None,
+            ckpt_dir: p1_ckpt_dir.clone(),
+            device: "cpu".to_string(),
+            grad_checkpointing: "off".to_string(),
+            val_batches: 5,
+            log_every: 1,
+            max_steps: Some(4),
+            resume: true,
+        },
+        &backend,
+    )
+    .unwrap();
+    assert!(p1_out.is_file());
+    let state_4 = parse_json(
+        &fs::read_to_string(p1_ckpt_dir.join("latest").join("train_state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state_4.get("step").and_then(JsonValue::as_f64), Some(4.0));
+    let metrics_4 = read_metrics_jsonl(&p1_ckpt_dir.join("metrics.jsonl"));
+    assert_eq!(metrics_4.len(), 4);
+    assert_eq!(metrics_4[2].get("step").and_then(JsonValue::as_f64), Some(3.0));
+    assert_eq!(metrics_4[3].get("step").and_then(JsonValue::as_f64), Some(4.0));
+    for rec in &metrics_4 {
+        let vl = rec.get("val_loss").and_then(JsonValue::as_f64).unwrap();
+        assert!(vl.is_finite(), "expected finite val_loss after resume, got {vl}");
+    }
+
+    // Resuming when total_steps == start_step is a safe no-op export.
+    let p1_noop = run_phase1(
+        &cfg,
+        &Phase1Args {
+            shards_dir: shards_dir.clone(),
+            val_shards_dir: None,
+            ckpt_dir: p1_ckpt_dir.clone(),
+            device: "cpu".to_string(),
+            grad_checkpointing: "off".to_string(),
+            val_batches: 5,
+            log_every: 1,
+            max_steps: Some(4),
+            resume: true,
+        },
+        &backend,
+    )
+    .unwrap();
+    assert!(p1_noop.is_file());
+
+    // 3. Feed reasoner_phase1.safetensors into Phase 2 -> Mono -> Dual.
+    let qa_sst_path = dir.join("qa_sst.jbin");
+    write_qa_sst_jbin(
+        &qa_sst_path,
+        &[
+            (3, vec![3, 8, 9, 6, 10, 11, 12, 13, 14, 15]),
+            (-1, vec![3, 12, 13, 14, 15, 8, 9, 10]),
+        ],
+    );
+    let qa_align_path = dir.join("qa_align.jbin");
+    write_qa_align_jbin(
+        &qa_align_path,
+        &[
+            (vec![3, 8, 9, 6], vec![10, 11, 12, 13]),
+            (vec![3, 12, 13, 6], vec![14, 15, 8, 9]),
+        ],
+    );
+    let p2_out = run_phase2(
+        &cfg,
+        &Phase2Args {
+            shards_dir: shards_dir.clone(),
+            qa_sst_path: Some(qa_sst_path),
+            qa_align_path: Some(qa_align_path),
+            phase1_ckpt: p1_out.clone(),
+            ckpt_dir: dir.join("ckpt_p2"),
+            device: "cpu".to_string(),
+            grad_checkpointing: "off".to_string(),
+            log_every: 1,
+            resume: false,
+            warm_resume_weights: None,
+            rewarmup_steps: 0,
+            max_steps: Some(2),
+            phase2a_steps: Some(1),
+            phase2b_steps: Some(1),
+        },
+        &backend,
+    )
+    .unwrap();
+    assert_eq!(p2_out, dir.join("ckpt_p2").join("reasoner_phase2.safetensors"));
+    assert!(p2_out.is_file());
+
+    let mono_probe_path = dir.join("mono_probe.jbin");
+    write_mono_probe_jbin(
+        &mono_probe_path,
+        &[
+            (vec![3, 8, 9, 10], vec![11, 12, 13, 14]),
+            (vec![3, 12, 13], vec![14, 15]),
+        ],
+    );
+    let mono_out = run_mono(
+        &cfg,
+        &MonoArgs {
+            reasoner_ckpt: p2_out.clone(),
+            mono_probe_path,
+            ckpt_dir: dir.join("ckpt_mono"),
+            device: "cpu".to_string(),
+            log_every: 1,
+            resume: false,
+            max_steps: Some(2),
+        },
+        &backend,
+    )
+    .unwrap();
+    assert_eq!(mono_out, dir.join("ckpt_mono").join("mono_talker.safetensors"));
+    assert!(mono_out.is_file());
+
+    let qa_train_path = dir.join("qa_train.jbin");
+    write_qa_dual_jbin(
+        &qa_train_path,
+        &[
+            (vec![3, 8, 9, 6], vec![3, 8, 9, 10, 11], vec![-100, -100, 10, 11, 2], 3),
+            (vec![3, 10, 6], vec![3, 10, 12, 13], vec![-100, 12, 13, 2], 2),
+        ],
+    );
+    let qa_val_path = dir.join("qa_val.jbin");
+    write_qa_dual_jbin(
+        &qa_val_path,
+        &[(vec![3, 8, 6], vec![3, 8, 14, 15], vec![-100, 14, 15, 2], 2)],
+    );
+    let dual_ckpt_dir = dir.join("ckpt_dual");
+    let dual_out = run_dual(
+        &cfg,
+        &DualArgs {
+            shards_dir,
+            qa_train_path,
+            qa_val_path,
+            phase1_ckpt: p1_out,
+            reasoner_ckpt: p2_out,
+            ckpt_dir: dual_ckpt_dir.clone(),
+            stage3a_steps: Some(2),
+            stage3b_steps: Some(2),
+            eval_every: 1,
+            label_smoothing: 0.05,
+            grad_checkpointing: "off".to_string(),
+            device: "cpu".to_string(),
+            log_every: 1,
+            resume: false,
+        },
+        &backend,
+    )
+    .unwrap();
+    assert_eq!(dual_out, dual_ckpt_dir.join("dual_talker.safetensors"));
+    assert!(dual_out.is_file());
+    assert!(dual_ckpt_dir.join("reasoner_adapted.safetensors").is_file());
+}
