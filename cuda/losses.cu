@@ -471,7 +471,7 @@ extern "C" __global__ void sigreg_epps_pulley_fwd_bwd_kernel(
         const double dir_norm = (dir_sq > 0.0) ? sqrt(dir_sq) : 0.0;
         const double inv_dir_norm = 1.0 / fmax(dir_norm, dir_eps);
 
-        // Cache projected values u[r] = sqrt(dim) * dot(z[r], d_hat[:, s]) when n_samples <= 4096.
+        // Cache projected values u[r] = sqrt(dim) * dot(z[r], d_hat[:, s]) when cache_u != 0 (bounded by device max_optin_smem_bytes).
         if (use_cache_u) {
             for (int r = tid; r < n_samples; r += bdim) {
                 if (valid_mask != nullptr && valid_mask[r] == 0u) {

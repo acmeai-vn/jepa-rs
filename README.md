@@ -14,7 +14,7 @@ Zero-dependency Rust + CUDA (`sm_80+`) training engine for **JEPA-Reasoner** and
 - **Custom `sm_80+` CUDA kernels + `cuBLASLt`**:
   - Six `.cu` modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`) compiled directly to `.fatbin` by `build.rs` using `nvcc`.
   - FP32 master weights, BF16 forward/backward activations, `cuBLASLt` tensor-core GEMMs, multi-GPU device selection (`--device cuda:<N>`), and dynamic shared-memory planning for `SIGReg`.
-  - Adaptive activation gradient checkpointing (`--grad-checkpointing auto|on|off`) that estimates VRAM headroom against 80% of total GPU memory.
+  - Adaptive activation gradient checkpointing (`--grad-checkpointing auto|on|off`) that estimates VRAM headroom against 80% of total GPU VRAM for Reasoner prefill (`estimate_prefill_checkpointing`) and 75% of free GPU VRAM for Dual-Talker (`estimate_dual_checkpointing`).
 - **Full 4-stage JEPA-LM architecture**:
   - **Phase 1 (`phase1`)**: Causal Transformer LM pretraining (`ReasonerPhase1`) with RoPE, RMSNorm/HybridNorm, and SwiGLU.
   - **Phase 2 (`phase2`)**: `JEPAReasoner` Self-Supervised Thinking (SST) with online/EMA target backbones, parallel + BPTT latent rollouts, VICReg + SIGReg Epps-Pulley collapse prevention, InfoNCE + Cosine QA alignment, and Phase 2B pretraining replay.

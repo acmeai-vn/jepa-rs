@@ -826,7 +826,7 @@ pub fn build_rope_tables(max_len: usize, head_dim: usize, theta: f32) -> (Vec<f3
 ///   `hybridnorm_bwd(d_w)`, `attn_prefill_bwd(d_k, d_v)`,
 ///   `attn_step_bwd(d_k_cache, d_v_cache)`, `cross_attn_bwd(d_k, d_v)`.
 ///
-/// Note: `CudaBackend` (Task 8) can implement this trait for host-level `self-test`
+/// Note: `CudaBackend` can implement this trait for host-level `self-test`
 /// parity while also offering device-resident arena methods mirroring the same
 /// signatures to avoid D2H round-trips between ops.
 pub trait Backend {

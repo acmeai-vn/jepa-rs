@@ -554,7 +554,7 @@ pub struct CudaModule {
 }
 
 impl CudaModule {
-    pub fn load_cubin(ctx: Rc<CudaContext>, name: &'static str, image: &[u8]) -> Result<Self> {
+    pub fn load_fatbin(ctx: Rc<CudaContext>, name: &'static str, image: &[u8]) -> Result<Self> {
         if image.is_empty() {
             return Err(AppError::Cuda(format!(
                 "CUDA kernel module '{name}' is empty (built with JEPA_CUDA_CHECK_ONLY=1 or missing .cu source)"
@@ -562,7 +562,7 @@ impl CudaModule {
         }
         ctx.make_current()?;
         let mut raw: CUmodule = ptr::null_mut();
-        // SAFETY: Context is current, `image` is a non-empty cubin byte slice valid for the call,
+        // SAFETY: Context is current, `image` is a non-empty fatbin byte slice valid for the call,
         // and `raw` is a valid writable output pointer.
         check_cu(
             unsafe { cuModuleLoadData(&mut raw, image.as_ptr().cast::<c_void>()) },
@@ -590,7 +590,8 @@ impl CudaModule {
         Ok(func)
     }
 
-    /// Opts a kernel into dynamic shared memory beyond the 48 KB static default (A100 up to 163 KB).
+    /// Opts a kernel into dynamic shared memory beyond the 48 KB static default
+    /// (up to device `max_optin_smem_bytes`, e.g., 99 KB on `sm_86` / 163 KB on `sm_80`).
     ///
     /// # Safety
     /// `func` must be a valid `CUfunction` handle loaded from this module in the owning context.
@@ -635,7 +636,7 @@ pub struct CudaKernelModules {
     pub optim_ema: CudaModule,
 }
 
-/// Cached `CUfunction` handles for all Task 9 core Transformer kernels.
+/// Cached `CUfunction` handles for core Transformer kernels.
 pub struct CoreKernelHandles {
     pub rmsnorm_fwd: CUfunction,
     pub rmsnorm_bwd: CUfunction,
@@ -661,7 +662,7 @@ pub struct CoreKernelHandles {
     pub cross_attn_bwd: CUfunction,
 }
 
-/// Cached `CUfunction` handles for Task 10 FP32 loss kernels (`losses.fatbin`).
+/// Cached `CUfunction` handles for FP32 loss kernels (`losses.fatbin`).
 pub struct LossKernelHandles {
     pub chunked_ce_fwd_bwd: CUfunction,
     pub cosine_sst_fwd_bwd: CUfunction,
@@ -716,7 +717,7 @@ impl LossKernelHandles {
     }
 }
 
-/// Cached `CUfunction` handles for Task 10 optimizer, EMA, and device glue kernels (`optim_ema.fatbin`).
+/// Cached `CUfunction` handles for optimizer, EMA, and device glue kernels (`optim_ema.fatbin`).
 pub struct OptimGlueKernelHandles {
     pub global_grad_norm_sq: CUfunction,
     pub grad_clip_scale: CUfunction,
@@ -1022,8 +1023,13 @@ fn grid_1d_stride(items: usize, block_x: u32) -> u32 {
 #[inline]
 fn ensure_dynamic_smem(module: &CudaModule, func: CUfunction, smem_bytes: u32) -> Result<()> {
     if smem_bytes > DEFAULT_STATIC_SMEM_BYTES {
+        let bytes_i32 = i32::try_from(smem_bytes).map_err(|_| {
+            AppError::Cuda(format!(
+                "dynamic shared memory size {smem_bytes} exceeds i32::MAX"
+            ))
+        })?;
         // SAFETY: `func` was loaded from `module` in the active context.
-        unsafe { module.set_max_dynamic_smem(func, smem_bytes as i32)? };
+        unsafe { module.set_max_dynamic_smem(func, bytes_i32)? };
     }
     Ok(())
 }
@@ -1031,12 +1037,12 @@ fn ensure_dynamic_smem(module: &CudaModule, func: CUfunction, smem_bytes: u32) -
 impl CudaKernelModules {
     pub fn load_all(ctx: Rc<CudaContext>) -> Result<Self> {
         Ok(Self {
-            norm_rope: CudaModule::load_cubin(Rc::clone(&ctx), "norm_rope", NORM_ROPE_FATBIN)?,
-            swiglu: CudaModule::load_cubin(Rc::clone(&ctx), "swiglu", SWIGLU_FATBIN)?,
-            flash_attn: CudaModule::load_cubin(Rc::clone(&ctx), "flash_attn", FLASH_ATTN_FATBIN)?,
-            cross_attn: CudaModule::load_cubin(Rc::clone(&ctx), "cross_attn", CROSS_ATTN_FATBIN)?,
-            losses: CudaModule::load_cubin(Rc::clone(&ctx), "losses", LOSSES_FATBIN)?,
-            optim_ema: CudaModule::load_cubin(ctx, "optim_ema", OPTIM_EMA_FATBIN)?,
+            norm_rope: CudaModule::load_fatbin(Rc::clone(&ctx), "norm_rope", NORM_ROPE_FATBIN)?,
+            swiglu: CudaModule::load_fatbin(Rc::clone(&ctx), "swiglu", SWIGLU_FATBIN)?,
+            flash_attn: CudaModule::load_fatbin(Rc::clone(&ctx), "flash_attn", FLASH_ATTN_FATBIN)?,
+            cross_attn: CudaModule::load_fatbin(Rc::clone(&ctx), "cross_attn", CROSS_ATTN_FATBIN)?,
+            losses: CudaModule::load_fatbin(Rc::clone(&ctx), "losses", LOSSES_FATBIN)?,
+            optim_ema: CudaModule::load_fatbin(ctx, "optim_ema", OPTIM_EMA_FATBIN)?,
         })
     }
 }
@@ -1647,7 +1653,7 @@ impl CudaBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Task 9 kernel launch wrappers (`norm_rope`, `swiglu`, `flash_attn`,
+    // Core Transformer kernel launch wrappers (`norm_rope`, `swiglu`, `flash_attn`,
     // `cross_attn`). All pointers must live in `self.ctx`.
     // -----------------------------------------------------------------------
 
@@ -2899,7 +2905,7 @@ impl CudaBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Task 10 loss kernel launch wrappers (`losses.fatbin`)
+    // Loss kernel launch wrappers (`losses.fatbin`)
     // All loss kernels are FP32 I/O with FP64 internal reductions.
     // `loss_out`, `mean_cos_out`, and `metrics` accumulate via atomicAdd (+=),
     // so callers must zero them before starting a fresh accumulation window.
@@ -3598,7 +3604,7 @@ impl CudaBackend {
     }
 
     // -----------------------------------------------------------------------
-    // Task 10 optimizer, EMA, and device glue kernel wrappers (`optim_ema.fatbin`)
+    // Optimizer, EMA, and device glue kernel wrappers (`optim_ema.fatbin`)
     // -----------------------------------------------------------------------
 
     /// Accumulates `sum(grad^2)` into FP32 `norm_sq_out` via `atomicAdd` (`+=`).

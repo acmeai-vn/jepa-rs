@@ -356,6 +356,22 @@ fn test_cli_help_and_rejection_of_removed_or_bad_device_flags() {
     }
     assert!(!help_txt.contains("parity-dump"));
 
+    for sub in ["phase1", "phase2", "mono", "dual", "self-test"] {
+        for flag in ["--help", "-h"] {
+            let sub_help = Command::new(exe).args([sub, flag]).output().unwrap();
+            assert!(
+                sub_help.status.success(),
+                "expected success for {sub} {flag}: {:?}",
+                sub_help.status
+            );
+            let sub_txt = String::from_utf8_lossy(&sub_help.stdout);
+            assert!(
+                sub_txt.contains(&format!("jepa-rs {sub}")),
+                "missing 'jepa-rs {sub}' in `{sub} {flag}` output"
+            );
+        }
+    }
+
     let removed = Command::new(exe).arg("parity-dump").output().unwrap();
     assert!(!removed.status.success());
 

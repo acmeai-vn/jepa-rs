@@ -3836,6 +3836,22 @@ impl CudaReasoner {
 // Shared chunked vocab CE helper (zero D2H sync, avoids [B*T, V] FP32 alloc)
 // ---------------------------------------------------------------------------
 
+fn count_and_validate_targets(targets_host: &[i32], vocab: usize, caller: &str) -> Result<usize> {
+    let mut total_valid = 0usize;
+    for (i, &t) in targets_host.iter().enumerate() {
+        if t == IGNORE_INDEX {
+            continue;
+        }
+        if t < 0 || (t as usize) >= vocab {
+            return Err(AppError::InvalidInput(format!(
+                "{caller}: target[{i}]={t} out of bounds for vocab_size={vocab}"
+            )));
+        }
+        total_valid += 1;
+    }
+    Ok(total_valid)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn chunked_lm_head_ce_loss_only(
     gpu: &mut CudaBackend,
@@ -3846,10 +3862,8 @@ fn chunked_lm_head_ce_loss_only(
     vocab: usize,
     targets_host: &[i32],
 ) -> Result<(f64, usize)> {
-    let total_valid: usize = targets_host
-        .iter()
-        .filter(|&&t| t != IGNORE_INDEX && t >= 0 && (t as usize) < vocab)
-        .count();
+    let total_valid =
+        count_and_validate_targets(targets_host, vocab, "chunked_lm_head_ce_loss_only")?;
     if total_valid == 0 || n_tokens == 0 {
         return Ok((0.0, 0));
     }
@@ -3864,10 +3878,7 @@ fn chunked_lm_head_ce_loss_only(
         let tok_end = (tok_start + CE_TOKEN_CHUNK).min(n_tokens);
         let c_len = tok_end - tok_start;
         let t_slice = &targets_host[tok_start..tok_end];
-        let c_valid: usize = t_slice
-            .iter()
-            .filter(|&&t| t != IGNORE_INDEX && t >= 0 && (t as usize) < vocab)
-            .count();
+        let c_valid: usize = t_slice.iter().filter(|&&t| t != IGNORE_INDEX).count();
         if c_valid == 0 {
             tok_start = tok_end;
             continue;
@@ -3920,10 +3931,7 @@ fn chunked_lm_head_ce_bwd(
     metric_loss_slot: Option<MetricSlot>,
     metric_valid_slot: Option<MetricSlot>,
 ) -> Result<(usize, DeviceBuf<u16>)> {
-    let total_valid: usize = targets_host
-        .iter()
-        .filter(|&&t| t != IGNORE_INDEX && t >= 0 && (t as usize) < vocab)
-        .count();
+    let total_valid = count_and_validate_targets(targets_host, vocab, "chunked_lm_head_ce_bwd")?;
     let d_norm_out = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&gpu.stream), n_tokens * d_model)?;
     if total_valid == 0 || n_tokens == 0 {
         return Ok((0, d_norm_out));
@@ -3939,10 +3947,7 @@ fn chunked_lm_head_ce_bwd(
         let tok_end = (tok_start + CE_TOKEN_CHUNK).min(n_tokens);
         let c_len = tok_end - tok_start;
         let t_slice = &targets_host[tok_start..tok_end];
-        let c_valid: usize = t_slice
-            .iter()
-            .filter(|&&t| t != IGNORE_INDEX && t >= 0 && (t as usize) < vocab)
-            .count();
+        let c_valid: usize = t_slice.iter().filter(|&&t| t != IGNORE_INDEX).count();
         if c_valid == 0 {
             tok_start = tok_end;
             continue;
@@ -4199,6 +4204,11 @@ impl CudaReasonerPhase1 {
                 expected: vec![batch_size, seq_len],
                 got: vec![input_ids.len(), targets_host.len()],
             });
+        }
+        if !loss_scale.is_finite() {
+            return Err(AppError::InvalidInput(format!(
+                "CudaReasonerPhase1::forward_bwd: loss_scale must be finite, got {loss_scale}"
+            )));
         }
         let n = rows.checked_mul(d_model).ok_or_else(|| {
             AppError::InvalidInput("CudaReasonerPhase1 activation size overflow".to_string())

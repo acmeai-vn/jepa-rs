@@ -101,8 +101,13 @@ fn main() {
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let hint = if arch_flags.iter().any(|f| f == "-arch=native") {
+                "\nhint: `-arch=native` failed; try setting a numeric architecture (e.g. JEPA_CUDA_ARCHS=86) or unsetting JEPA_CUDA_ARCHS to auto-detect supported sm_80+ targets."
+            } else {
+                ""
+            };
             panic!(
-                "nvcc failed for '{}' (exit {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                "nvcc failed for '{}' (exit {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}{hint}",
                 cu_path.display(),
                 output.status.code()
             );

@@ -1,8 +1,8 @@
 //! `jepa-rs self-test --device cpu|cuda` parity and numerical-stress harness.
 //!
-//! - `--device cpu`: verifies `CpuBackend`, Task 4 losses, Task 4 optimizers/EMA, and
+//! - `--device cpu`: verifies `CpuBackend`, losses, optimizers/EMA, and
 //!   Review Focus #5 numerical stress cases against analytic / finite-difference checks.
-//! - `--device cuda`: runs every Task 9 & Task 10 `sm_80` kernel (including all 14 device
+//! - `--device cuda`: runs every `sm_80+` kernel (including all 14 device
 //!   glue kernels and `MetricsDevBuf` accumulation) on GPU and compares against `CpuBackend`
 //!   FP32 references:
 //!   - BF16 Linear/Attn/Activation ops: `fwd max_abs_diff < 2e-2`, `grad max_abs_diff < 5e-2`

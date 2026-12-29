@@ -924,7 +924,7 @@ pub(crate) fn evaluate_dual_qa_val_loss_cuda(
 }
 
 // ---------------------------------------------------------------------------
-// Top-level GPU-resident Phase 2 runner
+// Phase 1 CUDA validation helper
 // ---------------------------------------------------------------------------
 
 fn evaluate_phase1_val_loss_cuda(
@@ -967,6 +967,8 @@ fn evaluate_phase1_val_loss_cuda(
 
 pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<PathBuf> {
     cfg.validate()?;
+    let ordinal = parse_cuda_ordinal(&args.device, "run_phase1_cuda")?;
+    let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     let total_steps = args.max_steps.unwrap_or(cfg.train.max_steps);
     if total_steps == 0 {
         return Err(AppError::InvalidInput(
@@ -1043,8 +1045,6 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
         best_val_loss = parse_state_f64(&ckpt.state, "best_val_loss", f64::INFINITY);
     }
 
-    let ordinal = parse_cuda_ordinal(&args.device, "run_phase1_cuda")?;
-    let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let mut model = CudaReasonerPhase1::from_cpu(&gpu, &model_cpu)?;
@@ -1196,11 +1196,13 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
 }
 
 // ---------------------------------------------------------------------------
-// Top-level GPU-resident Phase 2 runner
+// Phase 1 CUDA validation helper
 // ---------------------------------------------------------------------------
 
 pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<PathBuf> {
     cfg.validate()?;
+    let ordinal = parse_cuda_ordinal(&args.device, "run_phase2_cuda")?;
+    let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     std::fs::create_dir_all(&args.ckpt_dir)?;
 
     let qa_sst = load_filtered_qa_sst(args.qa_sst_path.as_deref(), cfg.model.ctx_len)?;
@@ -1316,8 +1318,6 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         validate_ema_key_sets(&on_named, &tgt_named)?;
     }
 
-    let ordinal = parse_cuda_ordinal(&args.device, "run_phase2_cuda")?;
-    let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let mut online = CudaReasoner::from_cpu(&gpu, &online_cpu, true)?;
@@ -1732,6 +1732,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
 
 pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf> {
     cfg.validate()?;
+    let ordinal = parse_cuda_ordinal(&args.device, "run_mono_cuda")?;
     let total_steps = args.max_steps.unwrap_or(cfg.train.max_steps);
     if total_steps == 0 {
         return Err(AppError::InvalidInput(format!(
@@ -1798,7 +1799,6 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
         best_loss = parse_state_f64(&ckpt.state, "best_val_loss", f64::INFINITY);
     }
 
-    let ordinal = parse_cuda_ordinal(&args.device, "run_mono_cuda")?;
     let mut gpu = CudaBackend::new(
         ordinal,
         &cfg.model,
@@ -1959,6 +1959,8 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
 
 pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf> {
     cfg.validate()?;
+    let ordinal = parse_cuda_ordinal(&args.device, "run_dual_cuda")?;
+    let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     if args.eval_every == 0 {
         return Err(AppError::InvalidInput(format!(
             "eval_every must be > 0, got {}",
@@ -2105,8 +2107,6 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         best_s3b_val_loss = parse_state_f64(&ckpt.state, "best_s3b_val_loss", f64::INFINITY);
     }
 
-    let ordinal = parse_cuda_ordinal(&args.device, "run_dual_cuda")?;
-    let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let dual_ckpt = estimate_dual_checkpointing(

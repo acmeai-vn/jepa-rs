@@ -152,6 +152,14 @@ fn run_cli(args: &[String]) -> Result<()> {
         return Ok(());
     }
     let rest = &args[1..];
+    if matches!(
+        cmd.as_str(),
+        "phase1" | "phase2" | "mono" | "dual" | "self-test"
+    ) && rest.iter().any(|a| a == "--help" || a == "-h")
+    {
+        print!("{USAGE}");
+        return Ok(());
+    }
     match cmd.as_str() {
         "phase1" => {
             let flags = parse_flags(

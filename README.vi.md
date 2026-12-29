@@ -14,7 +14,7 @@ Engine huấn luyện bằng Rust + CUDA (`sm_80+`) không phụ thuộc runtime
 - **Kernel CUDA `sm_80+` tùy biến + `cuBLASLt`**:
   - Sáu module `.cu` (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`) được `build.rs` biên dịch thẳng ra `.fatbin` qua `nvcc`.
   - Trọng số gốc FP32, lan truyền xuôi/ngược BF16, nhân ma trận tensor-core qua `cuBLASLt`, chọn GPU qua `--device cuda:<N>`, và cấp phát shared memory động thích ứng cho `SIGReg`.
-  - Gradient checkpointing tự động (`--grad-checkpointing auto|on|off`) ước lượng VRAM khả dụng so với ngưỡng 80% tổng VRAM của GPU.
+  - Gradient checkpointing tự động (`--grad-checkpointing auto|on|off`) ước lượng VRAM theo ngưỡng 80% tổng VRAM cho Reasoner prefill (`estimate_prefill_checkpointing`) và 75% VRAM trống cho Dual-Talker (`estimate_dual_checkpointing`).
 - **Đầy đủ kiến trúc JEPA-LM 4 giai đoạn**:
   - **Phase 1 (`phase1`)**: Huấn luyện trước Transformer nhân quả (`ReasonerPhase1`) với RoPE, RMSNorm/HybridNorm và SwiGLU.
   - **Phase 2 (`phase2`)**: `JEPAReasoner` Self-Supervised Thinking (SST) với cặp backbone online/EMA target, rollout song song + BPTT, chống sụp đổ biểu diễn bằng VICReg + SIGReg Epps-Pulley, căn chỉnh QA InfoNCE + Cosine và replay Phase 2B.
