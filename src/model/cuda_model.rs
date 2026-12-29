@@ -4993,6 +4993,7 @@ impl CudaDualTalker {
         grad_scale: f32,
         d_latents_out: Option<&mut DeviceBuf<f32>>,
         with_metrics: bool,
+        checkpoint_blocks: bool,
     ) -> Result<usize> {
         let d_model = self.cfg.d_model;
         let vocab = self.cfg.vocab_size;
@@ -5087,9 +5088,27 @@ impl CudaDualTalker {
             gpu.stream
                 .memcpy_d2d_async(h_lat.ptr(), latents_bf16.ptr(), kvn * 2)?;
         }
-        let mut enc_caches = Vec::with_capacity(self.enc_blocks.len());
+        let mut enc_caches = if checkpoint_blocks {
+            None
+        } else {
+            Some(Vec::with_capacity(self.enc_blocks.len()))
+        };
+        let mut enc_inputs = if checkpoint_blocks {
+            Some(Vec::with_capacity(self.enc_blocks.len()))
+        } else {
+            None
+        };
         let mut dummy_off = 0u64;
         for blk in &self.enc_blocks {
+            if let Some(ref mut ins) = enc_inputs {
+                let copy = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
+                // SAFETY: Save encoder block input BF16 boundary for checkpointed recompute.
+                unsafe {
+                    gpu.stream
+                        .memcpy_d2d_async(copy.ptr(), h_lat.ptr(), kvn * 2)?;
+                }
+                ins.push(copy);
+            }
             let (next, bc) = blk.forward_prefill(
                 gpu,
                 &h_lat,
@@ -5113,7 +5132,9 @@ impl CudaDualTalker {
                 &mut dummy_off,
             )?;
             h_lat = next;
-            enc_caches.push(bc);
+            if let Some(ref mut caches) = enc_caches {
+                caches.push(bc);
+            }
         }
         let h_lat_norm = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
         let enc_inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), kv_rows)?;
@@ -5131,8 +5152,25 @@ impl CudaDualTalker {
         }
 
         // 3. Causal Cross-Attention Decoder
-        let mut dec_caches = Vec::with_capacity(self.decoder_blocks.len());
+        let mut dec_caches = if checkpoint_blocks {
+            None
+        } else {
+            Some(Vec::with_capacity(self.decoder_blocks.len()))
+        };
+        let mut dec_inputs = if checkpoint_blocks {
+            Some(Vec::with_capacity(self.decoder_blocks.len()))
+        } else {
+            None
+        };
         for blk in &self.decoder_blocks {
+            if let Some(ref mut ins) = dec_inputs {
+                let copy = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
+                // SAFETY: Save decoder block input BF16 boundary for checkpointed recompute.
+                unsafe {
+                    gpu.stream.memcpy_d2d_async(copy.ptr(), x.ptr(), qn * 2)?;
+                }
+                ins.push(copy);
+            }
             let (next, bc) = blk.forward(
                 gpu,
                 &x,
@@ -5148,7 +5186,9 @@ impl CudaDualTalker {
                 &zero_pos_offsets,
             )?;
             x = next;
-            dec_caches.push(bc);
+            if let Some(ref mut caches) = dec_caches {
+                caches.push(bc);
+            }
         }
 
         let norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
@@ -5210,22 +5250,59 @@ impl CudaDualTalker {
 
         let d_h_lat_norm_f32 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), kvn)?;
         for layer_idx in (0..self.decoder_blocks.len()).rev() {
-            d_x = self.decoder_blocks[layer_idx].backward(
-                gpu,
-                &d_x,
-                &h_lat_norm,
-                &dec_caches[layer_idx],
-                batch_size,
-                seq_len,
-                m_steps,
-                h,
-                hd,
-                self.cfg.d_ff,
-                &self.dec_rope,
-                &zero_pos_offsets,
-                &d_h_lat_norm_f32,
-            )?;
+            d_x = if let Some(ref caches) = dec_caches {
+                self.decoder_blocks[layer_idx].backward(
+                    gpu,
+                    &d_x,
+                    &h_lat_norm,
+                    &caches[layer_idx],
+                    batch_size,
+                    seq_len,
+                    m_steps,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    &self.dec_rope,
+                    &zero_pos_offsets,
+                    &d_h_lat_norm_f32,
+                )?
+            } else {
+                let dec_in = &dec_inputs.as_ref().ok_or_else(|| {
+                    AppError::InvalidInput("missing decoder checkpoint inputs".to_string())
+                })?[layer_idx];
+                let (_next, bc) = self.decoder_blocks[layer_idx].forward(
+                    gpu,
+                    dec_in,
+                    &h_lat_norm,
+                    batch_size,
+                    seq_len,
+                    m_steps,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    eps,
+                    &self.dec_rope,
+                    &zero_pos_offsets,
+                )?;
+                self.decoder_blocks[layer_idx].backward(
+                    gpu,
+                    &d_x,
+                    &h_lat_norm,
+                    &bc,
+                    batch_size,
+                    seq_len,
+                    m_steps,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    &self.dec_rope,
+                    &zero_pos_offsets,
+                    &d_h_lat_norm_f32,
+                )?
+            };
         }
+        drop(dec_caches);
+        drop(dec_inputs);
 
         // Embedding backward (replay exact Philox context dropout mask on `d_x`!)
         let emb_g_ptr = self.tok_emb.grad_ptr()?;
@@ -5270,26 +5347,74 @@ impl CudaDualTalker {
         }
 
         for layer_idx in (0..self.enc_blocks.len()).rev() {
-            d_h_lat = self.enc_blocks[layer_idx].backward_prefill(
-                gpu,
-                &d_h_lat,
-                &enc_caches[layer_idx],
-                batch_size,
-                m_steps,
-                h,
-                hd,
-                self.cfg.d_ff,
-                false,
-                None,
-                &self.enc_rope,
-                &zero_pos_offsets,
-                None,
-                None,
-                0,
-                true,
-                &self.zero_norm_dw,
-                None,
-            )?;
+            d_h_lat = if let Some(ref caches) = enc_caches {
+                self.enc_blocks[layer_idx].backward_prefill(
+                    gpu,
+                    &d_h_lat,
+                    &caches[layer_idx],
+                    batch_size,
+                    m_steps,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    false,
+                    None,
+                    &self.enc_rope,
+                    &zero_pos_offsets,
+                    None,
+                    None,
+                    0,
+                    true,
+                    &self.zero_norm_dw,
+                    None,
+                )?
+            } else {
+                let enc_in = &enc_inputs.as_ref().ok_or_else(|| {
+                    AppError::InvalidInput("missing encoder checkpoint inputs".to_string())
+                })?[layer_idx];
+                let (_next, bc) = self.enc_blocks[layer_idx].forward_prefill(
+                    gpu,
+                    enc_in,
+                    batch_size,
+                    m_steps,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    eps,
+                    false,
+                    None,
+                    &self.enc_rope,
+                    &zero_pos_offsets,
+                    0,
+                    None,
+                    None,
+                    None,
+                    false,
+                    0,
+                    0,
+                    &mut dummy_off,
+                )?;
+                self.enc_blocks[layer_idx].backward_prefill(
+                    gpu,
+                    &d_h_lat,
+                    &bc,
+                    batch_size,
+                    m_steps,
+                    h,
+                    hd,
+                    self.cfg.d_ff,
+                    false,
+                    None,
+                    &self.enc_rope,
+                    &zero_pos_offsets,
+                    None,
+                    None,
+                    0,
+                    true,
+                    &self.zero_norm_dw,
+                    None,
+                )?
+            };
         }
 
         if let Some(dl) = d_latents_out {

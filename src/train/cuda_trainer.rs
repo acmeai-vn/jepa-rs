@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode, MetricSlot};
-use crate::backend::DeviceSpec;
+use crate::backend::{estimate_dual_checkpointing, DeviceSpec};
 use crate::config::ExperimentConfig;
 use crate::error::{AppError, Result};
 use crate::io::checkpoint::{
@@ -1805,6 +1805,16 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
     let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
+    let dual_ckpt = estimate_dual_checkpointing(
+        ckpt_mode,
+        gpu.vram_estimate.free_bytes,
+        gpu.vram_estimate.total_bytes,
+        &cfg.model,
+        cfg.train.batch_size,
+        m_lat,
+    )?
+    .0
+    .prefill_checkpoint;
     let mut dual = CudaDualTalker::from_cpu(&gpu, &dual_cpu)?;
     let mut adapted = CudaReasoner::from_cpu(&gpu, &adapted_cpu, false)?;
     let mut ref_reasoner = match ref_cpu {
@@ -2021,6 +2031,7 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                 grad_scale,
                 d_latents_f32.as_mut(),
                 true,
+                dual_ckpt,
             )?;
 
             if train_lora_this_step {

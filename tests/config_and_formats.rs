@@ -239,3 +239,72 @@ fn test_plan_sigreg_smem_adapts_to_sm86_99kb_and_sm80_163kb_caps() {
     // Pathological num_knots exceeding device opt-in smem errors cleanly
     assert!(plan_sigreg_smem(64, 10_000, sm86_cap).is_err());
 }
+
+use jepa_rs::backend::{estimate_dual_checkpointing, GradCheckpointMode};
+use jepa_rs::config::ModelConfig;
+
+#[test]
+fn test_estimate_dual_checkpointing_enables_on_16gb_and_disables_on_80gb() {
+    let m = ModelConfig {
+        dual_enc_layers: 4,
+        dual_dec_layers: 12,
+        ..ModelConfig::default()
+    };
+
+    // 16 GiB free (e.g., Colab L4 / RTX 4080) with B=16, T=1024, 12L DualTalker -> Auto turns ON
+    let (dec_16g, est_16g) = estimate_dual_checkpointing(
+        GradCheckpointMode::Auto,
+        16 * 1024 * 1024 * 1024,
+        16 * 1024 * 1024 * 1024,
+        &m,
+        16,
+        32,
+    )
+    .unwrap();
+    assert!(
+        dec_16g.prefill_checkpoint,
+        "expected checkpointing ON for 16 GiB: {est_16g:?}"
+    );
+    assert!(!dec_16g.rollout_checkpoint);
+
+    // 80 GiB free (e.g., A100-80GB / H100) -> Auto stays OFF for maximum speed
+    let (dec_80g, est_80g) = estimate_dual_checkpointing(
+        GradCheckpointMode::Auto,
+        80 * 1024 * 1024 * 1024,
+        80 * 1024 * 1024 * 1024,
+        &m,
+        16,
+        32,
+    )
+    .unwrap();
+    assert!(
+        !dec_80g.prefill_checkpoint,
+        "expected checkpointing OFF for 80 GiB: {est_80g:?}"
+    );
+    assert!(!dec_80g.rollout_checkpoint);
+
+    // Explicit overrides always win
+    let (forced_on, _) = estimate_dual_checkpointing(
+        GradCheckpointMode::On,
+        80 * 1024 * 1024 * 1024,
+        80 * 1024 * 1024 * 1024,
+        &m,
+        16,
+        32,
+    )
+    .unwrap();
+    assert!(forced_on.prefill_checkpoint);
+    assert!(!forced_on.rollout_checkpoint);
+
+    let (forced_off, _) = estimate_dual_checkpointing(
+        GradCheckpointMode::Off,
+        16 * 1024 * 1024 * 1024,
+        16 * 1024 * 1024 * 1024,
+        &m,
+        16,
+        32,
+    )
+    .unwrap();
+    assert!(!forced_off.prefill_checkpoint);
+    assert!(!forced_off.rollout_checkpoint);
+}

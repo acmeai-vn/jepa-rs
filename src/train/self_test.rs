@@ -2133,7 +2133,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 let mut dummy_off = 0u64;
                 let _ = d_gpu.forward_bwd(
                     &mut e2e_gpu, &ctx_ids, 2, 4, &lat_bf16, m_lat, &tgts, None, 0.0, 0.05, true,
-                    7, 1, &mut dummy_off, 1.0, None, false,
+                    7, 1, &mut dummy_off, 1.0, None, false, false,
                 )?;
                 let mut dp = d_gpu.params_mut();
                 let mut lp = l_gpu.params_mut();
@@ -2242,7 +2242,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 let mut dummy_off = 0u64;
                 let _ = d_gpu.forward_bwd(
                     &mut e2e_gpu, &ctx_ids, 2, 4, &latg_bf16, m_lat, &tgts, None, 0.0, 0.05, true,
-                    7, step as u64, &mut dummy_off, 1.0, Some(&mut d_latg), true,
+                    7, step as u64, &mut dummy_off, 1.0, Some(&mut d_latg), true, false,
                 )?;
                 let latg_f32 = DeviceBuf::<f32>::alloc(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
                 let d_anc = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
@@ -2360,6 +2360,109 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 val_cpu.is_finite() && val_gpu.is_finite(),
                 2e-2,
             ));
+
+            // 13. CudaDualTalker block gradient checkpointing parity (2 enc + 2 dec layers, context dropout).
+            {
+                let ckpt_model_cfg = ModelConfig {
+                    dual_enc_layers: 2,
+                    dual_dec_layers: 2,
+                    ..e2e_model_cfg.clone()
+                };
+                let mut ckpt_rng = ChaCha20Rng::new(98_765);
+                let d_ckpt_cpu = DualTalker::new(&ckpt_model_cfg, &mut ckpt_rng)?;
+                let mut d_full = CudaDualTalker::from_cpu(&e2e_gpu, &d_ckpt_cpu)?;
+                let mut d_ckpt = CudaDualTalker::from_cpu(&e2e_gpu, &d_ckpt_cpu)?;
+                d_full.zero_grad_async()?;
+                d_ckpt.zero_grad_async()?;
+
+                let lat_host = fill_uniform(&mut ckpt_rng, 2 * m_lat * d_m, 0.5);
+                let lat_bf16 = upload_bf16(&e2e_gpu.stream, &lat_host)?;
+                let pm_u8: Vec<u8> = pm_b.iter().copied().map(u8::from).collect();
+
+                let mut d_lat_full =
+                    DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                let mut d_lat_ckpt =
+                    DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&e2e_gpu.stream), 2 * m_lat * d_m)?;
+                let mut off_full = 0u64;
+                let mut off_ckpt = 0u64;
+
+                e2e_gpu.metrics.zero_async()?;
+                let _ = d_full.forward_bwd(
+                    &mut e2e_gpu,
+                    &ctx_ids,
+                    2,
+                    4,
+                    &lat_bf16,
+                    m_lat,
+                    &tgts,
+                    Some(&pm_u8),
+                    0.35,
+                    0.05,
+                    true,
+                    42,
+                    7,
+                    &mut off_full,
+                    1.0,
+                    Some(&mut d_lat_full),
+                    true,
+                    false,
+                )?;
+                let loss_full = e2e_gpu.metrics.read_host()?[MetricSlot::CeLoss as usize];
+
+                e2e_gpu.metrics.zero_async()?;
+                let _ = d_ckpt.forward_bwd(
+                    &mut e2e_gpu,
+                    &ctx_ids,
+                    2,
+                    4,
+                    &lat_bf16,
+                    m_lat,
+                    &tgts,
+                    Some(&pm_u8),
+                    0.35,
+                    0.05,
+                    true,
+                    42,
+                    7,
+                    &mut off_ckpt,
+                    1.0,
+                    Some(&mut d_lat_ckpt),
+                    true,
+                    true,
+                )?;
+                let loss_ckpt = e2e_gpu.metrics.read_host()?[MetricSlot::CeLoss as usize];
+
+                let loss_diff = (loss_full - loss_ckpt).abs();
+                let loss_fin = loss_full.is_finite() && loss_ckpt.is_finite() && off_full == off_ckpt;
+                rows.push(SelfTestRow::from_finite_diff(
+                    "cuda_dual_talker_ckpt_loss",
+                    "e2e",
+                    loss_diff,
+                    loss_fin,
+                    TOL_FP32,
+                ));
+
+                let (mut max_g_diff, mut g_fin) =
+                    max_abs_diff_slice(&download_f32(&d_lat_full)?, &download_f32(&d_lat_ckpt)?);
+                for (pf, pc) in d_full.params().into_iter().zip(d_ckpt.params()) {
+                    let gf = pf.grad_f32.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing grad_f32 for {}", pf.name))
+                    })?;
+                    let gc = pc.grad_f32.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing grad_f32 for {}", pc.name))
+                    })?;
+                    let (d, f) = max_abs_diff_slice(&download_f32(gf)?, &download_f32(gc)?);
+                    g_fin &= f;
+                    max_g_diff = max_g_diff.max(d);
+                }
+                rows.push(SelfTestRow::from_finite_diff(
+                    "cuda_dual_talker_ckpt_grad",
+                    "e2e",
+                    max_g_diff,
+                    g_fin,
+                    TOL_FP32,
+                ));
+            }
         }
     }
 

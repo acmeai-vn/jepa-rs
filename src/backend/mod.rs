@@ -124,7 +124,8 @@ impl GradCheckpointMode {
     }
 }
 
-/// Activation checkpointing decision returned by [`estimate_prefill_checkpointing`].
+/// Activation checkpointing decision returned by [`estimate_prefill_checkpointing`] and
+/// [`estimate_dual_checkpointing`].
 ///
 /// Per spec §6.2, `rollout_checkpoint` (`q_len = 1`) is **always `false`**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,9 +434,7 @@ pub struct VramEstimate {
     pub threshold_bytes: usize,
 }
 
-/// Estimates Reasoner parameters (embedding + blocks + final norm + latent_in_proj + predictor)
-/// multiplied by FP32 master (4) + BF16 shadow (2) + FP32 grad (4) + AdamW m/v (8) + EMA (4) = 22 B/param.
-pub fn estimate_model_state_bytes(model: &ModelConfig) -> Result<usize> {
+fn estimate_reasoner_params(model: &ModelConfig) -> Result<usize> {
     model.validate()?;
     let d = model.d_model;
     let d_ff = model.d_ff;
@@ -451,16 +450,188 @@ pub fn estimate_model_state_bytes(model: &ModelConfig) -> Result<usize> {
         .checked_mul(d)
         .and_then(|v| v.checked_mul(4))
         .and_then(|v| v.checked_add(d));
-    let total_params = tok_emb
+    tok_emb
         .and_then(|v| v.checked_add(blocks?))
         .and_then(|v| v.checked_add(d))
         .and_then(|v| v.checked_add(latent_in_proj?))
         .and_then(|v| v.checked_add(predictor?))
-        .ok_or_else(|| AppError::InvalidInput("model parameter count overflow".to_string()))?;
+        .ok_or_else(|| AppError::InvalidInput("model parameter count overflow".to_string()))
+}
 
-    total_params
+/// Estimates Reasoner parameters (embedding + blocks + final norm + latent_in_proj + predictor)
+/// multiplied by FP32 master (4) + BF16 shadow (2) + FP32 grad (4) + AdamW m/v (8) + EMA (4) = 22 B/param.
+pub fn estimate_model_state_bytes(model: &ModelConfig) -> Result<usize> {
+    estimate_reasoner_params(model)?
         .checked_mul(22)
         .ok_or_else(|| AppError::InvalidInput("model state byte estimate overflow".to_string()))
+}
+
+/// Decides `CudaDualTalker` block gradient checkpointing from `cuMemGetInfo` readings and config.
+///
+/// Accounts for:
+/// - `DualTalker` state: FP32 master (4) + BF16 shadow (2) + FP32 grad (4) + AdamW m/v (8) = 18 B/param.
+/// - `AdaptedReasoner` + `RefReasoner` weights: (FP32 master 4 + BF16 shadow 2) * 2 = 12 B/param.
+/// - `StaticKvArenaLayout` and concurrent Stage 3b `AdaptedReasoner` activation arena (uncheckpointed).
+/// - Uncheckpointed `DualTalker` encoder and decoder block caches (`14 * qn * 2 + 3 * q_ff_n * 2 + 3 * kvn * 2`
+///   BF16 bytes plus norm/LSE FP32 scalars per decoder layer, plus encoder block caches).
+/// - `cuBLASLt` workspace and chunked CE scratch.
+///
+/// Compares projected bytes against `(free_bytes * 3) / 4`. `rollout_checkpoint` is always `false`.
+pub fn estimate_dual_checkpointing(
+    mode: GradCheckpointMode,
+    free_bytes: usize,
+    total_bytes: usize,
+    model: &ModelConfig,
+    max_batch_size: usize,
+    m_lat: usize,
+) -> Result<(CheckpointDecision, VramEstimate)> {
+    model.validate()?;
+    if max_batch_size == 0 {
+        return Err(AppError::InvalidInput(
+            "max_batch_size must be > 0 for estimate_dual_checkpointing".to_string(),
+        ));
+    }
+    if m_lat == 0 {
+        return Err(AppError::InvalidInput(
+            "m_lat must be > 0 for estimate_dual_checkpointing".to_string(),
+        ));
+    }
+
+    let d = model.d_model;
+    let d_ff = model.d_ff;
+    let bf16_sz = std::mem::size_of::<u16>();
+    let f32_sz = std::mem::size_of::<f32>();
+
+    let tok_emb = model.vocab_size.checked_mul(d);
+    let enc_per_block = d
+        .checked_mul(d)
+        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_add(d.checked_mul(d_ff)?.checked_mul(3)?))
+        .and_then(|v| v.checked_add(d.checked_mul(2)?));
+    let enc_blocks = enc_per_block.and_then(|v| v.checked_mul(model.dual_enc_layers));
+    let dec_per_block = d
+        .checked_mul(d)
+        .and_then(|v| v.checked_mul(8))
+        .and_then(|v| v.checked_add(d.checked_mul(d_ff)?.checked_mul(3)?))
+        .and_then(|v| v.checked_add(d.checked_mul(3)?));
+    let dec_blocks = dec_per_block.and_then(|v| v.checked_mul(model.dual_dec_layers));
+    let lm_head = if model.tie_embeddings {
+        Some(0usize)
+    } else {
+        model.vocab_size.checked_mul(d)
+    };
+    let dual_params = tok_emb
+        .and_then(|v| v.checked_add(enc_blocks?))
+        .and_then(|v| v.checked_add(d))
+        .and_then(|v| v.checked_add(dec_blocks?))
+        .and_then(|v| v.checked_add(d))
+        .and_then(|v| v.checked_add(lm_head?))
+        .ok_or_else(|| AppError::InvalidInput("DualTalker parameter count overflow".to_string()))?;
+
+    let dual_state_bytes = dual_params
+        .checked_mul(18)
+        .ok_or_else(|| AppError::InvalidInput("DualTalker state bytes overflow".to_string()))?;
+    let reasoner_weights_bytes = estimate_reasoner_params(model)?
+        .checked_mul(12)
+        .ok_or_else(|| AppError::InvalidInput("Reasoner weights bytes overflow".to_string()))?;
+    let model_state_bytes = dual_state_bytes
+        .checked_add(reasoner_weights_bytes)
+        .ok_or_else(|| AppError::InvalidInput("dual model state bytes overflow".to_string()))?;
+
+    let kv_layout = StaticKvArenaLayout::new(model, max_batch_size)?;
+    let reasoner_act = ActivationArenaLayout::new(model, max_batch_size, false)?;
+
+    let q_rows = max_batch_size
+        .checked_mul(model.ctx_len)
+        .ok_or_else(|| AppError::InvalidInput("dual q_rows overflow".to_string()))?;
+    let kv_rows = max_batch_size
+        .checked_mul(m_lat)
+        .ok_or_else(|| AppError::InvalidInput("dual kv_rows overflow".to_string()))?;
+    let qn = q_rows
+        .checked_mul(d)
+        .ok_or_else(|| AppError::InvalidInput("dual qn overflow".to_string()))?;
+    let q_ff_n = q_rows
+        .checked_mul(d_ff)
+        .ok_or_else(|| AppError::InvalidInput("dual q_ff_n overflow".to_string()))?;
+    let kvn = kv_rows
+        .checked_mul(d)
+        .ok_or_else(|| AppError::InvalidInput("dual kvn overflow".to_string()))?;
+    let kv_ff_n = kv_rows
+        .checked_mul(d_ff)
+        .ok_or_else(|| AppError::InvalidInput("dual kv_ff_n overflow".to_string()))?;
+
+    let dec_layer_bytes = qn
+        .checked_mul(14 * bf16_sz)
+        .and_then(|v| v.checked_add(q_ff_n.checked_mul(3 * bf16_sz)?))
+        .and_then(|v| v.checked_add(kvn.checked_mul(3 * bf16_sz)?))
+        .and_then(|v| {
+            let scalars = model.n_heads.checked_mul(2)?.checked_add(3)?;
+            v.checked_add(q_rows.checked_mul(scalars)?.checked_mul(f32_sz)?)
+        })
+        .ok_or_else(|| AppError::InvalidInput("dual decoder cache bytes overflow".to_string()))?;
+    let dual_dec_act_bytes = dec_layer_bytes
+        .checked_mul(model.dual_dec_layers)
+        .ok_or_else(|| AppError::InvalidInput("dual decoder total cache overflow".to_string()))?;
+
+    let enc_layer_bytes = kvn
+        .checked_mul(9 * bf16_sz)
+        .and_then(|v| v.checked_add(kv_ff_n.checked_mul(3 * bf16_sz)?))
+        .and_then(|v| {
+            let scalars = model.n_heads.checked_add(2)?;
+            v.checked_add(kv_rows.checked_mul(scalars)?.checked_mul(f32_sz)?)
+        })
+        .ok_or_else(|| AppError::InvalidInput("dual encoder cache bytes overflow".to_string()))?;
+    let dual_enc_act_bytes = enc_layer_bytes
+        .checked_mul(model.dual_enc_layers)
+        .ok_or_else(|| AppError::InvalidInput("dual encoder total cache overflow".to_string()))?;
+
+    let uncheckpointed_activation_bytes = reasoner_act
+        .total_bytes
+        .checked_add(dual_enc_act_bytes)
+        .and_then(|v| v.checked_add(dual_dec_act_bytes))
+        .ok_or_else(|| {
+            AppError::InvalidInput("dual uncheckpointed activation bytes overflow".to_string())
+        })?;
+
+    let ce_scratch_bytes = q_rows
+        .min(CE_TOKEN_CHUNK)
+        .checked_mul(model.vocab_size)
+        .and_then(|v| v.checked_mul(f32_sz))
+        .ok_or_else(|| AppError::InvalidInput("dual CE scratch bytes overflow".to_string()))?;
+    let workspace_bytes = DEFAULT_CUBLASLT_WORKSPACE_BYTES
+        .checked_add(ce_scratch_bytes)
+        .ok_or_else(|| AppError::InvalidInput("dual workspace bytes overflow".to_string()))?;
+
+    let projected_total_bytes = model_state_bytes
+        .saturating_add(kv_layout.total_bytes)
+        .saturating_add(uncheckpointed_activation_bytes)
+        .saturating_add(workspace_bytes);
+    let threshold_bytes = (free_bytes / 4)
+        .saturating_mul(3)
+        .saturating_add(((free_bytes % 4) * 3) / 4);
+
+    let prefill_checkpoint = match mode {
+        GradCheckpointMode::On => true,
+        GradCheckpointMode::Off => false,
+        GradCheckpointMode::Auto => free_bytes == 0 || projected_total_bytes > threshold_bytes,
+    };
+
+    Ok((
+        CheckpointDecision {
+            prefill_checkpoint,
+            rollout_checkpoint: false,
+        },
+        VramEstimate {
+            free_bytes,
+            total_bytes,
+            model_state_bytes,
+            kv_arena_bytes: kv_layout.total_bytes,
+            uncheckpointed_activation_bytes,
+            workspace_bytes,
+            projected_total_bytes,
+            threshold_bytes,
+        },
+    ))
 }
 
 /// Decides prefill activation checkpointing from `cuMemGetInfo` readings and model config.
