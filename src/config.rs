@@ -114,8 +114,87 @@ impl ModelConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptimizerKind {
+    #[default]
+    AdamW,
+    AsmMuon,
+}
+
+impl OptimizerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OptimizerKind::AdamW => "adamw",
+            OptimizerKind::AsmMuon => "asm_muon",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "adamw" => Ok(OptimizerKind::AdamW),
+            "asm_muon" => Ok(OptimizerKind::AsmMuon),
+            other => Err(AppError::Config(format!(
+                "train.optimizer must be 'adamw' or 'asm_muon', got '{other}'"
+            ))),
+        }
+    }
+
+    pub fn id(self) -> i64 {
+        match self {
+            OptimizerKind::AdamW => 0,
+            OptimizerKind::AsmMuon => 1,
+        }
+    }
+
+    pub fn from_id(id: i64) -> Result<Self> {
+        match id {
+            0 => Ok(OptimizerKind::AdamW),
+            1 => Ok(OptimizerKind::AsmMuon),
+            other => Err(AppError::Format(format!(
+                "unsupported optimizer_kind id {other} (expected 0=adamw or 1=asm_muon)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RegMode {
+    #[default]
+    Sigreg,
+    WeakSigreg,
+    PolarReg,
+}
+
+impl RegMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RegMode::Sigreg => "sigreg",
+            RegMode::WeakSigreg => "weak_sigreg",
+            RegMode::PolarReg => "polarreg",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "sigreg" => Ok(RegMode::Sigreg),
+            "weak_sigreg" => Ok(RegMode::WeakSigreg),
+            "polarreg" => Ok(RegMode::PolarReg),
+            other => Err(AppError::Config(format!(
+                "train.reg_mode must be 'sigreg', 'weak_sigreg', or 'polarreg', got '{other}'"
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TrainConfig {
+    pub optimizer: OptimizerKind,
+    pub muon_momentum: f64,
+    pub muon_nesterov: bool,
+    pub muon_ns_steps: usize,
+    pub muon_theta_peak: f64,
+    pub reg_mode: RegMode,
+    pub endpoint_loss_weight: f64,
     pub ema_m_start: f64,
     pub ema_m_end: f64,
     pub cosine_k: f64,
@@ -158,6 +237,13 @@ pub struct TrainConfig {
 impl Default for TrainConfig {
     fn default() -> Self {
         Self {
+            optimizer: OptimizerKind::AdamW,
+            muon_momentum: 0.95,
+            muon_nesterov: true,
+            muon_ns_steps: 5,
+            muon_theta_peak: 0.016,
+            reg_mode: RegMode::Sigreg,
+            endpoint_loss_weight: 0.0,
             ema_m_start: 0.98,
             ema_m_end: 0.996,
             cosine_k: 4.0,
@@ -200,7 +286,49 @@ impl Default for TrainConfig {
 }
 
 impl TrainConfig {
+    pub fn active_reg_mode(&self) -> Option<RegMode> {
+        if self.use_sigreg && self.lambda_sigreg > 0.0 {
+            Some(self.reg_mode)
+        } else {
+            None
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        if !self.muon_momentum.is_finite() || self.muon_momentum <= 0.0 || self.muon_momentum >= 1.0
+        {
+            return Err(AppError::Config(format!(
+                "train.muon_momentum must be finite and in (0, 1), got {}",
+                self.muon_momentum
+            )));
+        }
+        if !(1..=10).contains(&self.muon_ns_steps) {
+            return Err(AppError::Config(format!(
+                "train.muon_ns_steps must be in 1..=10, got {}",
+                self.muon_ns_steps
+            )));
+        }
+        if !self.muon_theta_peak.is_finite() || self.muon_theta_peak <= 0.0 {
+            return Err(AppError::Config(format!(
+                "train.muon_theta_peak must be finite and > 0, got {}",
+                self.muon_theta_peak
+            )));
+        }
+        if !self.endpoint_loss_weight.is_finite()
+            || !(0.0..=1.0).contains(&self.endpoint_loss_weight)
+        {
+            return Err(AppError::Config(format!(
+                "train.endpoint_loss_weight must be finite and in [0, 1], got {}",
+                self.endpoint_loss_weight
+            )));
+        }
+        if self.reg_mode != RegMode::Sigreg && self.use_sigreg && self.lambda_sigreg <= 0.0 {
+            return Err(AppError::Config(format!(
+                "train.lambda_sigreg must be > 0 when train.reg_mode is '{}' and use_sigreg is true (got {})",
+                self.reg_mode.as_str(),
+                self.lambda_sigreg
+            )));
+        }
         if !(self.ema_m_start.is_finite()
             && self.ema_m_end.is_finite()
             && 0.0 < self.ema_m_start
@@ -971,9 +1099,24 @@ fn apply_train(cfg: &mut TrainConfig, value: &YamlValue) -> Result<()> {
     let Some(map) = expect_map("train", value)? else {
         return Ok(());
     };
+    let mut saw_use_sigreg = false;
+    let mut saw_non_default_reg_mode = false;
     for (k, v) in map {
         let field = format!("train.{k}");
         match k.as_str() {
+            "optimizer" => cfg.optimizer = OptimizerKind::parse(&expect_string(&field, v)?)?,
+            "muon_momentum" => cfg.muon_momentum = expect_f64(&field, v)?,
+            "muon_nesterov" => cfg.muon_nesterov = expect_bool(&field, v)?,
+            "muon_ns_steps" => cfg.muon_ns_steps = expect_usize(&field, v)?,
+            "muon_theta_peak" => cfg.muon_theta_peak = expect_f64(&field, v)?,
+            "reg_mode" => {
+                let parsed = RegMode::parse(&expect_string(&field, v)?)?;
+                if parsed != RegMode::Sigreg {
+                    saw_non_default_reg_mode = true;
+                }
+                cfg.reg_mode = parsed;
+            }
+            "endpoint_loss_weight" => cfg.endpoint_loss_weight = expect_f64(&field, v)?,
             "ema_m_start" => cfg.ema_m_start = expect_f64(&field, v)?,
             "ema_m_end" => cfg.ema_m_end = expect_f64(&field, v)?,
             "cosine_k" => cfg.cosine_k = expect_f64(&field, v)?,
@@ -986,7 +1129,10 @@ fn apply_train(cfg: &mut TrainConfig, value: &YamlValue) -> Result<()> {
             "lambda_var" => cfg.lambda_var = expect_f64(&field, v)?,
             "lambda_cov" => cfg.lambda_cov = expect_f64(&field, v)?,
             "lambda_unif" => cfg.lambda_unif = expect_f64(&field, v)?,
-            "use_sigreg" => cfg.use_sigreg = expect_bool(&field, v)?,
+            "use_sigreg" => {
+                saw_use_sigreg = true;
+                cfg.use_sigreg = expect_bool(&field, v)?;
+            }
             "lambda_sigreg" => cfg.lambda_sigreg = expect_f64(&field, v)?,
             "sigreg_num_slices" => cfg.sigreg_num_slices = expect_usize(&field, v)?,
             "answer_align_weight" => cfg.answer_align_weight = expect_f64(&field, v)?,
@@ -1017,6 +1163,9 @@ fn apply_train(cfg: &mut TrainConfig, value: &YamlValue) -> Result<()> {
                 )));
             }
         }
+    }
+    if saw_non_default_reg_mode && !saw_use_sigreg {
+        cfg.use_sigreg = true;
     }
     Ok(())
 }

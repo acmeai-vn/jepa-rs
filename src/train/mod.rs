@@ -13,11 +13,16 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, Result};
 use crate::io::json::JsonValue;
 use crate::io::memmap::MemmapShardDataset;
+#[cfg(any(test, feature = "cuda"))]
 use crate::io::safetensors::{DType, TensorData};
-use crate::optim::adamw::{AdamWState, ParamGroupMeta, adamw_step, clip_grad_norm};
+use crate::optim::adamw::ParamGroupMeta;
+#[cfg(any(test, feature = "cuda"))]
+use crate::optim::adamw::{AdamWState, adamw_step, clip_grad_norm};
 use crate::rng::ChaCha20Rng;
 
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) const OPT_META_STEP_KEY: &str = "__meta__.step";
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) const OPT_META_STEPS_KEY: &str = "__meta__.steps";
 
 pub(crate) struct CheckpointTimer {
@@ -225,6 +230,7 @@ pub(crate) fn validate_ema_key_sets(
     Ok(())
 }
 
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) fn adamw_state_to_safetensors(
     state: &AdamWState,
     param_names: &[&str],
@@ -282,6 +288,7 @@ pub(crate) fn adamw_state_to_safetensors(
     Ok(out)
 }
 
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) fn load_adamw_state_from_safetensors(
     tensors: &BTreeMap<String, TensorData>,
     param_names: &[&str],
@@ -404,6 +411,7 @@ pub(crate) fn load_adamw_state_from_safetensors(
 }
 
 /// Clip and step only the subset of parameters marked `active[i] == true` without copying `m`/`v`.
+#[cfg(any(test, feature = "cuda"))]
 pub(crate) fn step_optimizer_masked(
     params: &mut [&mut [f32]],
     grads: &mut [&mut [f32]],

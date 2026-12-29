@@ -12,13 +12,12 @@ use crate::io::qa_pack::load_mono_probe;
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::model::{JEPAReasoner, MonoTalker};
-use crate::optim::adamw::{AdamWState, adamw_step, clip_grad_norm};
+use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
 use crate::optim::schedule::cosine_lr_multiplier;
 use crate::rng::ChaCha20Rng;
 use crate::train::{
-    CheckpointTimer, adamw_state_to_safetensors, build_param_group_meta, insert_f64, insert_str,
-    insert_usize, load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize,
-    scale_grads_inplace, should_log_step,
+    CheckpointTimer, build_param_group_meta, insert_f64, insert_str, insert_usize, parse_state_f64,
+    parse_state_usize, scale_grads_inplace, should_log_step,
 };
 
 pub(crate) const BOS_ID: u32 = 1;
@@ -125,10 +124,18 @@ pub fn run_mono<B: Backend>(
         .into_iter()
         .map(|(_, p)| p.len())
         .collect();
+    let shape_slices: Vec<&[usize]> = shapes_owned.iter().map(|(_, s)| s.as_slice()).collect();
     let group_meta = build_param_group_meta(&shapes_refs, cfg.train.weight_decay, 1.0, 1.0, 1.0);
+    let muon_hp = MuonHyperparams::from_train_config(&cfg.train);
     let mut opt_state = {
         let p_slices: Vec<&[f32]> = mono.named_params().into_iter().map(|(_, p)| p).collect();
-        AdamWState::new(&p_slices, group_meta.clone())
+        HybridOptimizerState::new(
+            &shapes_refs,
+            &p_slices,
+            group_meta.clone(),
+            cfg.train.optimizer,
+            muon_hp,
+        )
     };
 
     let mut start_step = 0usize;
@@ -143,11 +150,14 @@ pub fn run_mono<B: Backend>(
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         mono.load_safetensors(&ckpt.model)?;
         if let Some(ref opt_t) = ckpt.optimizer {
-            opt_state = load_adamw_state_from_safetensors(
+            opt_state = HybridOptimizerState::load_from_safetensors(
                 opt_t,
                 &param_name_refs,
                 group_meta,
                 &param_lens,
+                &shape_slices,
+                cfg.train.optimizer,
+                muon_hp,
             )?;
         }
         start_step = parse_state_usize(&ckpt.state, "step", 0);
@@ -228,15 +238,13 @@ pub fn run_mono<B: Backend>(
                 grads_mut.push(&mut **g);
             }
             scale_grads_inplace(&mut grads_mut, 1.0 / (grad_accum as f32));
-            let _ = clip_grad_norm(&mut grads_mut, cfg.train.grad_clip as f32);
-            let grads_ref: Vec<&[f32]> = grads_mut.iter().map(|g| &**g).collect();
-            adamw_step(
+            let _ = opt_state.step_all(
                 &mut params_mut,
-                &grads_ref,
-                &mut opt_state,
+                &mut grads_mut,
                 lr_mult,
                 cfg.train.lr as f32,
-            );
+                cfg.train.grad_clip as f32,
+            )?;
         }
 
         let save_now = timer.should_save(step, total_steps);
@@ -253,7 +261,7 @@ pub fn run_mono<B: Backend>(
             let state_json = JsonValue::Object(state_map);
 
             let model_tensors = mono.to_safetensors()?;
-            let opt_tensors = adamw_state_to_safetensors(&opt_state, &param_name_refs)?;
+            let opt_tensors = opt_state.to_safetensors(&param_name_refs)?;
             if is_best {
                 save_checkpoint_atomic(
                     &args.ckpt_dir,

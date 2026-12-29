@@ -17,17 +17,16 @@ use crate::losses::sigreg::sigreg_fwd_bwd;
 use crate::losses::sst::cosine_sst_fwd_bwd;
 use crate::losses::vicreg::vicreg_unif_fwd_bwd;
 use crate::model::JEPAReasoner;
-use crate::optim::adamw::{AdamWState, adamw_step, clip_grad_norm};
 use crate::optim::ema::ema_update_backbone;
+use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
 use crate::optim::schedule::{
     cosine_ema_momentum, cosine_lr_multiplier, warm_resume_lr_multiplier,
 };
 use crate::rng::ChaCha20Rng;
 use crate::train::collapse::compute_collapse_metrics;
 use crate::train::{
-    CheckpointTimer, ShardCursor, adamw_state_to_safetensors, build_param_group_meta, insert_f64,
-    insert_str, insert_usize, load_adamw_state_from_safetensors, parse_state_f64,
-    parse_state_usize, should_log_step, validate_ema_key_sets,
+    CheckpointTimer, ShardCursor, build_param_group_meta, insert_f64, insert_str, insert_usize,
+    parse_state_f64, parse_state_usize, should_log_step, validate_ema_key_sets,
 };
 
 pub(crate) const SIGREG_NUM_KNOTS: usize = 17;
@@ -894,11 +893,19 @@ pub fn run_phase2<B: Backend>(
         .into_iter()
         .map(|(_, p)| p.len())
         .collect();
+    let shape_slices: Vec<&[usize]> = shapes_owned.iter().map(|(_, s)| s.as_slice()).collect();
     let group_meta = build_param_group_meta(&shapes_refs, cfg.train.weight_decay, 0.1, 2.0, 1.0);
+    let muon_hp = MuonHyperparams::from_train_config(&cfg.train);
     let mut opt_state = {
         let p_refs = online.named_params();
         let p_slices: Vec<&[f32]> = p_refs.into_iter().map(|(_, p)| p).collect();
-        AdamWState::new(&p_slices, group_meta.clone())
+        HybridOptimizerState::new(
+            &shapes_refs,
+            &p_slices,
+            group_meta.clone(),
+            cfg.train.optimizer,
+            muon_hp,
+        )
     };
 
     let mut start_step = 0usize;
@@ -937,11 +944,14 @@ pub fn run_phase2<B: Backend>(
             target.load_safetensors(&ckpt.model)?;
         }
         if let Some(ref opt_t) = ckpt.optimizer {
-            opt_state = load_adamw_state_from_safetensors(
+            opt_state = HybridOptimizerState::load_from_safetensors(
                 opt_t,
                 &param_name_refs,
                 group_meta,
                 &param_lens,
+                &shape_slices,
+                cfg.train.optimizer,
+                muon_hp,
             )?;
         }
         start_step = parse_state_usize(&ckpt.state, "step", 0);
@@ -1258,7 +1268,7 @@ pub fn run_phase2<B: Backend>(
             }
         }
 
-        // Global grad clip + AdamW step
+        // Global grad clip + hybrid optimizer step
         {
             let mut pg = online.named_params_grads_mut();
             let mut grads_mut: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
@@ -1267,15 +1277,13 @@ pub fn run_phase2<B: Backend>(
                 params_mut.push(&mut **p);
                 grads_mut.push(&mut **g);
             }
-            let _ = clip_grad_norm(&mut grads_mut, cfg.train.grad_clip as f32);
-            let grads_ref: Vec<&[f32]> = grads_mut.iter().map(|g| &**g).collect();
-            adamw_step(
+            let _ = opt_state.step_all(
                 &mut params_mut,
-                &grads_ref,
-                &mut opt_state,
+                &mut grads_mut,
                 lr_mult,
                 cfg.train.lr as f32,
-            );
+                cfg.train.grad_clip as f32,
+            )?;
         }
 
         // EMA update (backbone only)
@@ -1340,7 +1348,7 @@ pub fn run_phase2<B: Backend>(
             let state_json = JsonValue::Object(state_map);
             let model_tensors = online.to_safetensors()?;
             let target_tensors = target.to_safetensors()?;
-            let opt_tensors = adamw_state_to_safetensors(&opt_state, &param_name_refs)?;
+            let opt_tensors = opt_state.to_safetensors(&param_name_refs)?;
             if is_best {
                 save_checkpoint_atomic(
                     &args.ckpt_dir,

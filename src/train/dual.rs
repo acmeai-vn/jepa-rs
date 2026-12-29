@@ -15,14 +15,14 @@ use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::losses::sst::latent_anchor_fwd_bwd;
 use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, RolloutOutput};
-use crate::optim::adamw::{AdamWState, ParamGroupMeta};
+use crate::optim::adamw::ParamGroupMeta;
+use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
 use crate::optim::schedule::cosine_lr_multiplier;
 use crate::rng::ChaCha20Rng;
 use crate::train::{
-    CheckpointTimer, ShardCursor, adamw_state_to_safetensors, build_param_group_meta_with_base,
-    insert_f64, insert_str, insert_usize, is_latent_bridge_param,
-    load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize,
-    resolve_stage3a_freeze_steps, scale_grads_inplace, should_log_step, step_optimizer_masked,
+    CheckpointTimer, ShardCursor, build_param_group_meta_with_base, insert_f64, insert_str,
+    insert_usize, is_latent_bridge_param, parse_state_f64, parse_state_usize,
+    resolve_stage3a_freeze_steps, scale_grads_inplace, should_log_step,
 };
 
 pub(crate) const LORA_DROPOUT: f32 = 0.05;
@@ -368,6 +368,8 @@ pub fn run_dual<B: Backend>(
         CROSS_LR_SCALE,
     );
     let mut param_names: Vec<String> = dual_shapes_owned.iter().map(|(n, _)| n.clone()).collect();
+    let mut param_shapes: Vec<Vec<usize>> =
+        dual_shapes_owned.iter().map(|(_, s)| s.clone()).collect();
     let mut param_lens: Vec<usize> = dual
         .named_params()
         .into_iter()
@@ -379,9 +381,10 @@ pub fn run_dual<B: Backend>(
         .collect();
 
     if let Some(ref l) = lora {
-        for (name, p) in l.named_params() {
+        for (name, shape) in l.named_shapes() {
             param_names.push(name.to_string());
-            param_lens.push(p.len());
+            param_shapes.push(shape.to_vec());
+            param_lens.push(shape.iter().product());
             group_meta.push(ParamGroupMeta {
                 lr_scale: cfg.train.reasoner_lora_lr_scale as f32,
                 weight_decay: 0.0,
@@ -391,6 +394,13 @@ pub fn run_dual<B: Backend>(
     }
     let all_active = vec![true; param_names.len()];
     let param_name_refs: Vec<&str> = param_names.iter().map(String::as_str).collect();
+    let param_shape_slices: Vec<&[usize]> = param_shapes.iter().map(Vec::as_slice).collect();
+    let named_shapes_all: Vec<(&str, &[usize])> = param_name_refs
+        .iter()
+        .copied()
+        .zip(param_shape_slices.iter().copied())
+        .collect();
+    let muon_hp = MuonHyperparams::from_train_config(&cfg.train);
 
     let mut opt_state = {
         let mut p_slices: Vec<&[f32]> = dual.named_params().into_iter().map(|(_, p)| p).collect();
@@ -399,7 +409,13 @@ pub fn run_dual<B: Backend>(
                 p_slices.push(p);
             }
         }
-        AdamWState::new(&p_slices, group_meta.clone())
+        HybridOptimizerState::new(
+            &named_shapes_all,
+            &p_slices,
+            group_meta.clone(),
+            cfg.train.optimizer,
+            muon_hp,
+        )
     };
 
     let mut start_step = 0usize;
@@ -419,11 +435,14 @@ pub fn run_dual<B: Backend>(
             l.load_state_dict(extra)?;
         }
         if let Some(ref opt_t) = ckpt.optimizer {
-            opt_state = load_adamw_state_from_safetensors(
+            opt_state = HybridOptimizerState::load_from_safetensors(
                 opt_t,
                 &param_name_refs,
                 group_meta,
                 &param_lens,
+                &param_shape_slices,
+                cfg.train.optimizer,
+                muon_hp,
             )?;
         }
         start_step = parse_state_usize(&ckpt.state, "step", 0);
@@ -667,11 +686,10 @@ pub fn run_dual<B: Backend>(
             } else {
                 &all_active[..]
             };
-            let _ = step_optimizer_masked(
+            let _ = opt_state.step_masked(
                 &mut params_mut,
                 &mut grads_mut,
                 active,
-                &mut opt_state,
                 lr_mult,
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
@@ -728,7 +746,7 @@ pub fn run_dual<B: Backend>(
 
             let state_json = JsonValue::Object(state_map);
             let model_tensors = dual.to_safetensors()?;
-            let opt_tensors = adamw_state_to_safetensors(&opt_state, &param_name_refs)?;
+            let opt_tensors = opt_state.to_safetensors(&param_name_refs)?;
             if is_best {
                 save_checkpoint_atomic(
                     &args.ckpt_dir,
