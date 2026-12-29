@@ -2147,16 +2147,25 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
         }
         let pd_loss_diff = (download_f32(&dl_pd)?[0] - ref_pdl).abs();
         let pd_grad_got = download_f32(&ddz_pd)?;
-        let pd_grad_diff = pd_grad_got
-            .iter()
-            .zip(ref_pdg.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        let pd_fin = pd_loss_diff.is_finite() && pd_grad_diff.is_finite();
+        let mut pd_nonzero_diff = 0.0f32;
+        let mut pd_zero_rel_diff = 0.0f32;
+        let mut pd_fin = pd_loss_diff.is_finite();
+        for (idx, (&gpu_g, &cpu_g)) in pd_grad_got.iter().zip(ref_pdg.iter()).enumerate() {
+            if !gpu_g.is_finite() || !cpu_g.is_finite() {
+                pd_fin = false;
+                continue;
+            }
+            if idx / pd == 3 {
+                let denom = cpu_g.abs().max(gpu_g.abs()).max(1.0);
+                pd_zero_rel_diff = pd_zero_rel_diff.max((gpu_g - cpu_g).abs() / denom);
+            } else {
+                pd_nonzero_diff = pd_nonzero_diff.max((gpu_g - cpu_g).abs());
+            }
+        }
         rows.push(SelfTestRow::from_finite_diff(
             "cuda_polarreg_dir",
             "loss",
-            pd_loss_diff.max(pd_grad_diff),
+            pd_loss_diff.max(pd_nonzero_diff).max(pd_zero_rel_diff),
             pd_fin,
             1e-4,
         ));

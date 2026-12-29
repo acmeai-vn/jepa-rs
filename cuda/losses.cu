@@ -2192,7 +2192,7 @@ extern "C" __global__ void polarreg_dir_l2_bwd_kernel(
             d_z[dst_off + static_cast<size_t>(j)] += gj;
         }
     } else {
-        const float inv_eps = 1.0f / 1e-12f;
+        const float inv_eps = 1e12f;
         for (int j = tid; j < dim; j += bdim) {
             d_z[dst_off + static_cast<size_t>(j)] += d_zu[u_off + static_cast<size_t>(j)] * inv_eps;
         }
