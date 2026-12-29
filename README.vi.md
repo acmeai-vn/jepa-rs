@@ -1,10 +1,43 @@
-[English](README.md) | [Tiếng Việt](README.vi.md) · [Lịch sử phiên bản & Công nghệ](docs/changelog.vi.md) · [Định dạng dữ liệu](docs/data-formats.md)
+<p align="center">
+  <img src="assets/jepa-rs-banner.webp" alt="jepa-rs — Engine huấn luyện JEPA-Reasoner và Dual-Talker 4 giai đoạn bằng Rust thuần và NVIDIA CUDA sm_80+ không phụ thuộc nặng" width="100%" />
+</p>
 
-# `jepa-rs`
+<h1 align="center">jepa-rs</h1>
 
-Engine huấn luyện bằng Rust + CUDA (`sm_80+`) không phụ thuộc runtime bên ngoài cho mô hình ngôn ngữ **JEPA-Reasoner** và **Mono/Dual-Talker**.
+<p align="center">
+  <strong>Engine huấn luyện JEPA-LM 4 giai đoạn bằng Rust thuần + CUDA đa kiến trúc (<code>sm_80+</code>)</strong>
+</p>
 
-`jepa-rs` đóng gói toàn bộ quy trình huấn luyện 4 giai đoạn — Phase 1 pretraining dự đoán token kế tiếp, Phase 2 JEPA-Reasoner rollout & căn chỉnh ngữ nghĩa tiềm ẩn, Mono-Talker probing, và Dual-Talker decoding — thành một binary gốc duy nhất với **0 proc-macro crate** và **0 phụ thuộc Python lúc chạy**.
+<p align="center">
+  <a href="https://github.com/acmeai-vn/jepa-rs/actions/workflows/ci.yml"><img src="https://github.com/acmeai-vn/jepa-rs/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
+  <img src="https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-orange?logo=rust" alt="Rust 2024 Edition (1.85+)" />
+  <img src="https://img.shields.io/badge/CUDA-sm__80%2B%20BF16%20(Fatbin%20%2B%20PTX)-76B900?logo=nvidia" alt="CUDA sm_80+ BF16 Fatbin and PTX" />
+  <img src="https://img.shields.io/badge/Dependencies-0%20proc--macros-blue" alt="0 proc-macro dependencies" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-green" alt="AGPL-3.0-only License" /></a>
+</p>
+
+<p align="center">
+  <a href="README.md">English</a> |
+  <a href="README.vi.md">Tiếng Việt</a> ·
+  <a href="docs/changelog.vi.md">Lịch sử phiên bản &amp; Công nghệ</a> ·
+  <a href="docs/data-formats.md">Định dạng dữ liệu</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
+
+**`jepa-rs`** là engine huấn luyện độc lập viết bằng Rust thuần + NVIDIA CUDA (`sm_80+`) dành cho mô hình ngôn ngữ **JEPA-Reasoner** và **Mono/Dual-Talker**. Chỉ phụ thuộc 2 crate (`memmap2`, `half`, **0 proc-macro crate**) và 0 Python lúc chạy, `jepa-rs` biên dịch toàn bộ 4 giai đoạn (`phase1` → `phase2` → `mono` → `dual`) thành một binary duy nhất — nhanh hơn **>20×** bản PyTorch tham chiếu trên NVIDIA A100 nhờ `StaticKvArena` 0-copy.
+
+---
+
+## Tại sao chọn `jepa-rs`?
+
+| Tiêu chí | `jepa-rs` | PyTorch tham chiếu | Framework Rust ML phổ thông |
+|----------|-----------|--------------------|-----------------------------|
+| **Cây phụ thuộc** | 2 crate (`memmap2`, `half`), **0 proc-macro** | Stack PyTorch + wheel CUDA nặng (vài GB) | Thường kéo 150+ crate & proc-macro |
+| **KV-cache khi BPTT rollout** | `StaticKvArena` 0-copy (ghi in-place & cộng dồn `dK`/`dV`) | Gọi `torch.cat` mỗi bước + 192 khung recompute | Cấp phát theo đồ thị autograd chung |
+| **Batch QA độ dài thay đổi** | Batched masked varlen (`B=16`, chuẩn Philox) | Bucketing theo độ dài chính xác vỡ thành `B=1` | Thường phải tự viết kernel/mask |
+| **Tương thích GPU NVIDIA** | 1 binary đa kiến trúc `.fatbin` + PTX (`sm_80`–`sm_120`) | Phụ thuộc đúng phiên bản wheel CUDA/PyTorch | Tùy backend |
+| **GPU 16–24 GB VRAM** | Tự động gradient checkpointing (`80%` tổng / `75%` trống) | Tự gắn `torch.utils.checkpoint` thủ công | Thủ công hoặc chưa hỗ trợ |
+| **Định dạng checkpoint** | HuggingFace `.safetensors` nguyên tử (tied-weight chuẩn) | `.safetensors` / `.pt` | Định dạng riêng hoặc hỗ trợ một phần |
 
 ---
 
@@ -176,6 +209,22 @@ Tệp trọng số đầu ra theo từng lệnh:
 - `dual` → `dual_talker.safetensors` (kèm `reasoner_adapted.safetensors` khi có trọng số LoRA)
 
 Truyền `--resume` để tiếp tục từ `<ckpt-dir>/latest/` (tự động từ chối ghi đè nếu `latest/` thiếu `optimizer.safetensors`).
+
+---
+
+## Câu hỏi thường gặp (FAQ)
+
+### Tại sao dùng Rust thuần + CUDA Driver API thay vì PyTorch hay `candle`/`burn`?
+Vòng lặp BPTT rollout của JEPA trên PyTorch tốn phần lớn thời gian cho overhead Python, sao chép KV-cache bằng `torch.cat`, vỡ batch `B=1` và đồng bộ `.item()` liên tục (>13 giờ cho 15k bước Phase 2 trên A100). Rust `2024` kết hợp trực tiếp `libcuda` + `cuBLASLt` mang lại `StaticKvArena` 0-sync, biên dịch nhanh, **0 proc-macro crate** và khớp số học FP32 (`< 1e-4`).
+
+### Hỗ trợ những GPU NVIDIA nào, có chạy được trên GPU 16–24 GB (RTX 3090/4090, Colab L4) không?
+Có. `jepa-rs` hỗ trợ Ampere (`sm_80`, `sm_86`), Ada Lovelace (`sm_89`), Hopper (`sm_90`) và Blackwell (`sm_100`, `sm_120`) trong một binary `.fatbin` + PTX duy nhất. Hàm `plan_sigreg_smem` tự thích ứng với ngưỡng `99 KB` opt-in shared memory của GPU tiêu dùng, và `--grad-checkpointing auto` tự bật recompute theo block cho `CudaDualTalker` để vừa VRAM 16–24 GB.
+
+### Checkpoint có tương thích HuggingFace `.safetensors` và PyTorch không?
+Có. Mọi giai đoạn đều lưu `.safetensors` nguyên tử theo đúng quy tắc loại trùng lặp trọng số tied theo bảng chữ cái (`lm_head.weight` được ghi, bỏ `tok_emb.weight` khi `tie_embeddings = true`). File xuất cuối có thể nạp trực tiếp bằng `safetensors.torch.load_model(..., strict=True)`.
+
+### Làm sao chuẩn bị dữ liệu riêng (`.bin` và `.jbin`)?
+Đóng gói văn bản đã tokenize thành shard `uint16` little-endian `.bin` (đặt tiền tố `train*.bin` / `val*.bin` để tự tách train/val không rò rỉ) và đóng gói dữ liệu QA/probe thành định dạng `JEPQ` v1 `.jbin` (header 16 byte). Chi tiết từng byte và đoạn code Python mẫu ~30 dòng có sẵn trong [`docs/data-formats.md`](docs/data-formats.md).
 
 ---
 

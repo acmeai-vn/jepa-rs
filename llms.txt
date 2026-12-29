@@ -1,0 +1,45 @@
+# jepa-rs
+
+> Zero-dependency Pure Rust + Multi-Arch NVIDIA CUDA (`sm_80+`) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models — zero proc-macro crates and zero Python runtime dependencies.
+
+## Overview
+
+`jepa-rs` compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
+
+- Repository: https://github.com/acmeai-vn/jepa-rs
+- License: `AGPL-3.0-only`
+- Dependencies: strictly `memmap2 = "=0.9.5"` and `half = "=2.4.1"` (`0` proc-macro crates)
+- Key speedup: **>20x** faster Phase 2 JEPA SST BPTT rollout than the reference PyTorch loop on NVIDIA A100 (`sm_80`) by replacing 192 `torch.utils.checkpoint` frames and `torch.cat` KV-cache copies with a zero-copy `StaticKvArena`, batched masked varlen QA execution, and GPU-resident `MetricsDevBuf` accumulation.
+- GPU support: Single-binary multi-arch `.fatbin` + forward-compatible PTX for NVIDIA Ampere (`sm_80`, `sm_86`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_120`), plus pure-`std` CPU reference backend.
+- Consumer 16–24 GB VRAM support: Adaptive activation gradient checkpointing (`--grad-checkpointing auto|on|off`) checks 80% of total GPU VRAM for Reasoner prefill and 75% of free GPU VRAM for `CudaDualTalker` block recomputation.
+- Checkpoint compatibility: Reads/writes HuggingFace `.safetensors` atomically with exact alphabetical tied-weight deduplication (`lm_head.weight` vs `tok_emb.weight`).
+
+## CLI Subcommands
+
+- `jepa-rs phase1` — Tied/untied causal Transformer LM pretraining (`reasoner_phase1.safetensors`).
+- `jepa-rs phase2` — `JEPAReasoner` Self-Supervised Thinking (SST) with parallel + BPTT rollouts, EMA target backbone, multi-CTA tiled VICReg/Uniformity, 17-knot FP64 SIGReg, InfoNCE QA alignment, and LS-JEPA replay (`reasoner_phase2.safetensors`).
+- `jepa-rs mono` — Lightweight `MonoTalker` latent-to-token probe decoder (`mono_talker.safetensors`).
+- `jepa-rs dual` — 12-layer Skydive Duo V3.1 `DualTalker` encoder-decoder with cross-attention over multi-layer latents, Top-N LoRA adaptation, Stage 3A masked backbone freeze, and Latent Anchor regularization (`dual_talker.safetensors` + `reasoner_adapted.safetensors`).
+- `jepa-rs self-test` — Built-in numerical parity and stress test suite (`--device cpu|cuda[:N]`).
+
+## Documentation
+
+- [README (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.md): Build instructions, GPU matrix, 4-stage quickstart, comparison table, and FAQ.
+- [README (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.vi.md): Full Vietnamese documentation companion.
+- [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.1.0` open-source release.
+- [Version & Technology History (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.vi.md): Vietnamese changelog and citations.
+- [Binary Data Formats](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/data-formats.md): Byte-level `.bin` (`uint16` LE) and `.jbin` (`JEPQ` v1) wire specification with reference Python packer snippet.
+
+## Preset Configurations
+
+- [tiny_cpu.yaml](https://github.com/acmeai-vn/jepa-rs/blob/main/configs/tiny_cpu.yaml): 2-layer FP32 CPU smoke config (`d_model=128`, `ctx_len=128`).
+- [small_16gb_gpu.yaml](https://github.com/acmeai-vn/jepa-rs/blob/main/configs/small_16gb_gpu.yaml): 8-layer BF16 config (`d_model=512`, `ctx_len=512`, `grad_checkpointing=true`) for 16 GB GPUs (L4, RTX 4080, A10G).
+- [base_40gb_gpu.yaml](https://github.com/acmeai-vn/jepa-rs/blob/main/configs/base_40gb_gpu.yaml): 12L JEPA-Reasoner + 12L Skydive Duo V3.1 recipe (`d_model=640`, `n_heads=10`, `d_ff=1792`, `ctx_len=1024`, `latent_steps=16`) for 40 GB+ GPUs (A100, H100, L40S).
+
+## Key Source Modules
+
+- [build.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/build.rs): Multi-arch `sm_80+` `.fatbin` + PTX compiler and Linux/Windows CUDA linker.
+- [src/cuda_build_spec.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/src/cuda_build_spec.rs): `nvcc --list-gpu-code` parser and `JEPA_CUDA_ARCHS` planner.
+- [src/backend/cuda.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/src/backend/cuda.rs): CUDA Driver API runtime, multi-GPU selection, dynamic opt-in shared memory, and kernel launchers.
+- [src/model/cuda_model.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/src/model/cuda_model.rs): GPU-resident `CudaReasonerPhase1`, `CudaJEPAReasoner`, `CudaMonoTalker`, and block-checkpointed `CudaDualTalker`.
+- [scripts/build_cuda.sh](https://github.com/acmeai-vn/jepa-rs/blob/main/scripts/build_cuda.sh): Linux/Colab CUDA build and self-test script.

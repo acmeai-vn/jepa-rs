@@ -6,7 +6,11 @@ rust-version = "1.85"
 license = "AGPL-3.0-only"
 readme = "README.md"
 repository = "https://github.com/acmeai-vn/jepa-rs"
-description = "Zero-dependency Rust + CUDA (sm_80+) training engine for JEPA-Reasoner and Mono/Dual-Talker language models."
+homepage = "https://github.com/acmeai-vn/jepa-rs"
+documentation = "https://github.com/acmeai-vn/jepa-rs/tree/main/docs"
+description = "Zero-dependency Pure Rust + Multi-Arch CUDA (sm_80+) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models."
+keywords = ["jepa", "llm", "cuda", "transformer", "deep-learning"]
+categories = ["science", "algorithms", "command-line-utilities"]
 
 [lib]
 name = "jepa_rs"
