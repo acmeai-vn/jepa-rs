@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use half::{bf16, f16};
 
 use crate::error::{AppError, Result};
-use crate::io::json::{parse_json, write_escaped_string, JsonValue};
+use crate::io::json::{JsonValue, parse_json, write_escaped_string};
 
 const MAX_HEADER_BYTES: u64 = 256 * 1024 * 1024;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -89,11 +89,10 @@ impl TensorData {
                 got: vec![values.len()],
             });
         }
-        let mut bytes = Vec::with_capacity(
-            numel
-                .checked_mul(dtype.size_bytes())
-                .ok_or_else(|| AppError::InvalidInput("tensor byte length overflow".to_string()))?,
-        );
+        let mut bytes =
+            Vec::with_capacity(numel.checked_mul(dtype.size_bytes()).ok_or_else(|| {
+                AppError::InvalidInput("tensor byte length overflow".to_string())
+            })?);
         match dtype {
             DType::F32 => {
                 for &v in values {
@@ -276,7 +275,9 @@ pub fn read_safetensors(path: &Path) -> Result<BTreeMap<String, TensorData>> {
         for dim_val in shape_arr {
             let dim_u64 = json_exact_u64(dim_val, &format!("{name}.shape"))?;
             let dim = usize::try_from(dim_u64).map_err(|_| {
-                AppError::Format(format!("shape dimension {dim_u64} overflows usize for '{name}'"))
+                AppError::Format(format!(
+                    "shape dimension {dim_u64} overflows usize for '{name}'"
+                ))
             })?;
             shape.push(dim);
         }
@@ -370,10 +371,7 @@ fn temp_sibling(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(tmp_name))
 }
 
-pub fn write_safetensors_atomic(
-    path: &Path,
-    tensors: &BTreeMap<String, TensorData>,
-) -> Result<()> {
+pub fn write_safetensors_atomic(path: &Path, tensors: &BTreeMap<String, TensorData>) -> Result<()> {
     let mut header = String::from("{");
     let mut offset = 0u64;
     for (idx, (name, tensor)) in tensors.iter().enumerate() {

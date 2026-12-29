@@ -10,7 +10,7 @@ pub mod rng;
 pub mod train;
 
 pub use config::{
-    load_config, DataConfig, ExperimentConfig, ModelConfig, TrainConfig, SPECIAL_TOKENS,
+    DataConfig, ExperimentConfig, ModelConfig, SPECIAL_TOKENS, TrainConfig, load_config,
 };
 pub use error::{AppError, Result};
 pub use rng::ChaCha20Rng;

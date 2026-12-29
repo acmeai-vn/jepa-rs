@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
-use crate::backend::{build_rope_tables, Backend};
+use crate::backend::{Backend, build_rope_tables};
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
-use crate::io::safetensors::{restore_tied_tok_emb, TensorData};
+use crate::io::safetensors::{TensorData, restore_tied_tok_emb};
 use crate::losses::cross_entropy::chunked_cross_entropy_fwd_bwd;
 use crate::model::{
-    add_inplace, bhsd_to_bshd, bshd_to_bhsd, check_exact_keys, get_rope_tables, linear_bwd,
-    linear_fwd, Param, TalkerOutput, TransformerBlock,
+    Param, TalkerOutput, TransformerBlock, add_inplace, bhsd_to_bshd, bshd_to_bhsd,
+    check_exact_keys, get_rope_tables, linear_bwd, linear_fwd,
 };
 use crate::rng::ChaCha20Rng;
 
@@ -72,19 +72,74 @@ impl CrossDecoderBlock {
         let p = format!("decoder_blocks.{idx}");
         Ok(Self {
             self_attn_norm: Param::ones(format!("{p}.self_attn_norm.weight"), vec![d_model])?,
-            self_q_proj: Param::normal(format!("{p}.self_attn.q_proj.weight"), vec![d_model, d_model], std, rng)?,
-            self_k_proj: Param::normal(format!("{p}.self_attn.k_proj.weight"), vec![d_model, d_model], std, rng)?,
-            self_v_proj: Param::normal(format!("{p}.self_attn.v_proj.weight"), vec![d_model, d_model], std, rng)?,
-            self_o_proj: Param::normal(format!("{p}.self_attn.o_proj.weight"), vec![d_model, d_model], resid_std, rng)?,
+            self_q_proj: Param::normal(
+                format!("{p}.self_attn.q_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            self_k_proj: Param::normal(
+                format!("{p}.self_attn.k_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            self_v_proj: Param::normal(
+                format!("{p}.self_attn.v_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            self_o_proj: Param::normal(
+                format!("{p}.self_attn.o_proj.weight"),
+                vec![d_model, d_model],
+                resid_std,
+                rng,
+            )?,
             cross_attn_norm: Param::ones(format!("{p}.cross_attn_norm.weight"), vec![d_model])?,
-            cross_q_proj: Param::normal(format!("{p}.cross_attn.q_proj.weight"), vec![d_model, d_model], std, rng)?,
-            cross_k_proj: Param::normal(format!("{p}.cross_attn.k_proj.weight"), vec![d_model, d_model], std, rng)?,
-            cross_v_proj: Param::normal(format!("{p}.cross_attn.v_proj.weight"), vec![d_model, d_model], std, rng)?,
-            cross_o_proj: Param::normal(format!("{p}.cross_attn.o_proj.weight"), vec![d_model, d_model], cross_out_std, rng)?,
+            cross_q_proj: Param::normal(
+                format!("{p}.cross_attn.q_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            cross_k_proj: Param::normal(
+                format!("{p}.cross_attn.k_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            cross_v_proj: Param::normal(
+                format!("{p}.cross_attn.v_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            cross_o_proj: Param::normal(
+                format!("{p}.cross_attn.o_proj.weight"),
+                vec![d_model, d_model],
+                cross_out_std,
+                rng,
+            )?,
             mlp_norm: Param::ones(format!("{p}.mlp_norm.weight"), vec![d_model])?,
-            gate_proj: Param::normal(format!("{p}.mlp.gate_proj.weight"), vec![d_ff, d_model], std, rng)?,
-            up_proj: Param::normal(format!("{p}.mlp.up_proj.weight"), vec![d_ff, d_model], std, rng)?,
-            down_proj: Param::normal(format!("{p}.mlp.down_proj.weight"), vec![d_model, d_ff], resid_std, rng)?,
+            gate_proj: Param::normal(
+                format!("{p}.mlp.gate_proj.weight"),
+                vec![d_ff, d_model],
+                std,
+                rng,
+            )?,
+            up_proj: Param::normal(
+                format!("{p}.mlp.up_proj.weight"),
+                vec![d_ff, d_model],
+                std,
+                rng,
+            )?,
+            down_proj: Param::normal(
+                format!("{p}.mlp.down_proj.weight"),
+                vec![d_model, d_ff],
+                resid_std,
+                rng,
+            )?,
         })
     }
 
@@ -174,8 +229,26 @@ impl CrossDecoderBlock {
         bshd_to_bhsd(&sk, b, t_q, h, hd, &mut self_k_rot);
         bshd_to_bhsd(&sv, b, t_q, h, hd, &mut self_v_bhsd);
         let pos_offsets = vec![0usize; b];
-        backend.rope_inplace_fwd(&mut self_q_rot, cos_tab, sin_tab, &pos_offsets, b, t_q, h, hd)?;
-        backend.rope_inplace_fwd(&mut self_k_rot, cos_tab, sin_tab, &pos_offsets, b, t_q, h, hd)?;
+        backend.rope_inplace_fwd(
+            &mut self_q_rot,
+            cos_tab,
+            sin_tab,
+            &pos_offsets,
+            b,
+            t_q,
+            h,
+            hd,
+        )?;
+        backend.rope_inplace_fwd(
+            &mut self_k_rot,
+            cos_tab,
+            sin_tab,
+            &pos_offsets,
+            b,
+            t_q,
+            h,
+            hd,
+        )?;
 
         let mut self_attn_bhsd = vec![0.0f32; qn];
         let mut self_lse = vec![0.0f32; b * h * t_q];
@@ -198,7 +271,13 @@ impl CrossDecoderBlock {
         let mut self_attn_bshd = vec![0.0f32; qn];
         bhsd_to_bshd(&self_attn_bhsd, b, t_q, h, hd, &mut self_attn_bshd);
         let mut self_o = vec![0.0f32; qn];
-        linear_fwd(backend, &self_attn_bshd, &self.self_o_proj, q_rows, &mut self_o)?;
+        linear_fwd(
+            backend,
+            &self_attn_bshd,
+            &self.self_o_proj,
+            q_rows,
+            &mut self_o,
+        )?;
         let mut x_after_self = x_in.to_vec();
         add_inplace(&mut x_after_self, &self_o);
 
@@ -217,7 +296,13 @@ impl CrossDecoderBlock {
         let mut cq = vec![0.0f32; qn];
         let mut ck = vec![0.0f32; kvn];
         let mut cv = vec![0.0f32; kvn];
-        linear_fwd(backend, &cross_norm_out, &self.cross_q_proj, q_rows, &mut cq)?;
+        linear_fwd(
+            backend,
+            &cross_norm_out,
+            &self.cross_q_proj,
+            q_rows,
+            &mut cq,
+        )?;
         linear_fwd(backend, h_lat, &self.cross_k_proj, kv_rows, &mut ck)?;
         linear_fwd(backend, h_lat, &self.cross_v_proj, kv_rows, &mut cv)?;
 
@@ -245,7 +330,13 @@ impl CrossDecoderBlock {
         let mut cross_attn_bshd = vec![0.0f32; qn];
         bhsd_to_bshd(&cross_attn_bhsd, b, t_q, h, hd, &mut cross_attn_bshd);
         let mut cross_o = vec![0.0f32; qn];
-        linear_fwd(backend, &cross_attn_bshd, &self.cross_o_proj, q_rows, &mut cross_o)?;
+        linear_fwd(
+            backend,
+            &cross_attn_bshd,
+            &self.cross_o_proj,
+            q_rows,
+            &mut cross_o,
+        )?;
         let mut x_after_cross = x_after_self.clone();
         add_inplace(&mut x_after_cross, &cross_o);
 
@@ -342,8 +433,24 @@ impl CrossDecoderBlock {
         backend.swiglu_bwd(&d_swiglu, &cache.gate, &cache.up, &mut d_gate, &mut d_up)?;
         let mut d_mlp_norm_g = vec![0.0f32; qn];
         let mut d_mlp_norm_u = vec![0.0f32; qn];
-        linear_bwd(backend, &d_gate, &cache.mlp_norm_out, &mut self.gate_proj, q_rows, &mut d_mlp_norm_g, true)?;
-        linear_bwd(backend, &d_up, &cache.mlp_norm_out, &mut self.up_proj, q_rows, &mut d_mlp_norm_u, true)?;
+        linear_bwd(
+            backend,
+            &d_gate,
+            &cache.mlp_norm_out,
+            &mut self.gate_proj,
+            q_rows,
+            &mut d_mlp_norm_g,
+            true,
+        )?;
+        linear_bwd(
+            backend,
+            &d_up,
+            &cache.mlp_norm_out,
+            &mut self.up_proj,
+            q_rows,
+            &mut d_mlp_norm_u,
+            true,
+        )?;
         add_inplace(&mut d_mlp_norm_g, &d_mlp_norm_u);
 
         let mut d_x_after_cross = vec![0.0f32; qn];
@@ -399,11 +506,35 @@ impl CrossDecoderBlock {
         bhsd_to_bshd(&d_cv_bhsd, b, m_kv, h, hd, &mut d_cv);
 
         let mut d_cross_norm = vec![0.0f32; qn];
-        linear_bwd(backend, &d_cq, &cache.cross_norm_out, &mut self.cross_q_proj, q_rows, &mut d_cross_norm, true)?;
+        linear_bwd(
+            backend,
+            &d_cq,
+            &cache.cross_norm_out,
+            &mut self.cross_q_proj,
+            q_rows,
+            &mut d_cross_norm,
+            true,
+        )?;
         let mut d_hlat_k = vec![0.0f32; kvn];
         let mut d_hlat_v = vec![0.0f32; kvn];
-        linear_bwd(backend, &d_ck, h_lat, &mut self.cross_k_proj, kv_rows, &mut d_hlat_k, true)?;
-        linear_bwd(backend, &d_cv, h_lat, &mut self.cross_v_proj, kv_rows, &mut d_hlat_v, true)?;
+        linear_bwd(
+            backend,
+            &d_ck,
+            h_lat,
+            &mut self.cross_k_proj,
+            kv_rows,
+            &mut d_hlat_k,
+            true,
+        )?;
+        linear_bwd(
+            backend,
+            &d_cv,
+            h_lat,
+            &mut self.cross_v_proj,
+            kv_rows,
+            &mut d_hlat_v,
+            true,
+        )?;
         add_inplace(d_h_lat_accum, &d_hlat_k);
         add_inplace(d_h_lat_accum, &d_hlat_v);
 
@@ -454,8 +585,26 @@ impl CrossDecoderBlock {
             &mut d_sv_bhsd,
         )?;
         let pos_offsets = vec![0usize; b];
-        backend.rope_inplace_bwd(&mut d_sq_bhsd, cos_tab, sin_tab, &pos_offsets, b, t_q, h, hd)?;
-        backend.rope_inplace_bwd(&mut d_sk_bhsd, cos_tab, sin_tab, &pos_offsets, b, t_q, h, hd)?;
+        backend.rope_inplace_bwd(
+            &mut d_sq_bhsd,
+            cos_tab,
+            sin_tab,
+            &pos_offsets,
+            b,
+            t_q,
+            h,
+            hd,
+        )?;
+        backend.rope_inplace_bwd(
+            &mut d_sk_bhsd,
+            cos_tab,
+            sin_tab,
+            &pos_offsets,
+            b,
+            t_q,
+            h,
+            hd,
+        )?;
         let mut d_sq = vec![0.0f32; qn];
         let mut d_sk = vec![0.0f32; qn];
         let mut d_sv = vec![0.0f32; qn];
@@ -466,9 +615,33 @@ impl CrossDecoderBlock {
         let mut d_sn_q = vec![0.0f32; qn];
         let mut d_sn_k = vec![0.0f32; qn];
         let mut d_sn_v = vec![0.0f32; qn];
-        linear_bwd(backend, &d_sq, &cache.self_norm_out, &mut self.self_q_proj, q_rows, &mut d_sn_q, true)?;
-        linear_bwd(backend, &d_sk, &cache.self_norm_out, &mut self.self_k_proj, q_rows, &mut d_sn_k, true)?;
-        linear_bwd(backend, &d_sv, &cache.self_norm_out, &mut self.self_v_proj, q_rows, &mut d_sn_v, true)?;
+        linear_bwd(
+            backend,
+            &d_sq,
+            &cache.self_norm_out,
+            &mut self.self_q_proj,
+            q_rows,
+            &mut d_sn_q,
+            true,
+        )?;
+        linear_bwd(
+            backend,
+            &d_sk,
+            &cache.self_norm_out,
+            &mut self.self_k_proj,
+            q_rows,
+            &mut d_sn_k,
+            true,
+        )?;
+        linear_bwd(
+            backend,
+            &d_sv,
+            &cache.self_norm_out,
+            &mut self.self_v_proj,
+            q_rows,
+            &mut d_sn_v,
+            true,
+        )?;
         add_inplace(&mut d_sn_q, &d_sn_k);
         add_inplace(&mut d_sn_q, &d_sn_v);
 
@@ -515,7 +688,12 @@ impl DualTalker {
         let dec_resid_std = std / (2.0f64 * cfg.dual_dec_layers as f64).sqrt() as f32;
         let head_dim = cfg.d_model / cfg.n_heads;
 
-        let tok_emb = Param::normal("tok_emb.weight", vec![cfg.vocab_size, cfg.d_model], std, rng)?;
+        let tok_emb = Param::normal(
+            "tok_emb.weight",
+            vec![cfg.vocab_size, cfg.d_model],
+            std,
+            rng,
+        )?;
 
         let mut enc_blocks = Vec::with_capacity(cfg.dual_enc_layers);
         for i in 0..cfg.dual_enc_layers {
@@ -693,7 +871,11 @@ impl DualTalker {
                 normalized.remove("lm_head.weight");
             }
         }
-        let expected: Vec<String> = self.all_params().into_iter().map(|p| p.name.clone()).collect();
+        let expected: Vec<String> = self
+            .all_params()
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect();
         let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
         check_exact_keys("DualTalker", &expected_refs, &normalized)?;
         for p in self.all_params_mut() {
@@ -1118,7 +1300,15 @@ impl DualTalker {
         // 4. Backward pass
         let mut d_norm_out = vec![0.0f32; q_rows * d_model];
         if let Some(ref mut lh) = self.lm_head {
-            linear_bwd(backend, &d_logits, &norm_out, lh, q_rows, &mut d_norm_out, true)?;
+            linear_bwd(
+                backend,
+                &d_logits,
+                &norm_out,
+                lh,
+                q_rows,
+                &mut d_norm_out,
+                true,
+            )?;
         } else {
             linear_bwd(
                 backend,

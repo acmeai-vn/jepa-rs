@@ -1,4 +1,4 @@
-use crate::backend::{checked_numel, Backend};
+use crate::backend::{Backend, checked_numel};
 use crate::error::{AppError, Result};
 use crate::rng::ChaCha20Rng;
 

@@ -6,7 +6,7 @@
 //! Link flags (`cuda`, `cublasLt`) are emitted by `build.rs` when `CARGO_FEATURE_CUDA`
 //! is enabled and `JEPA_CUDA_CHECK_ONLY != "1"`.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 
 use crate::error::{AppError, Result};
 
@@ -315,7 +315,9 @@ pub fn check_cu(res: CUresult, op: &str) -> Result<()> {
         };
         (name, msg)
     };
-    Err(AppError::Cuda(format!("{op} failed: {name} ({res}): {msg}")))
+    Err(AppError::Cuda(format!(
+        "{op} failed: {name} ({res}): {msg}"
+    )))
 }
 
 pub fn check_cublas(status: CublasStatus, op: &str) -> Result<()> {

@@ -55,11 +55,9 @@ fn main() {
     } else {
         None
     };
-    let arch_flags = cuda_build_spec::resolve_cuda_arch_flags(
-        archs_env.as_deref(),
-        supported_sms.as_deref(),
-    )
-    .unwrap_or_else(|err| panic!("invalid CUDA architecture configuration: {err}"));
+    let arch_flags =
+        cuda_build_spec::resolve_cuda_arch_flags(archs_env.as_deref(), supported_sms.as_deref())
+            .unwrap_or_else(|err| panic!("invalid CUDA architecture configuration: {err}"));
 
     let mut cu_files = collect_cu_files(&cuda_dir);
     cu_files.sort();
@@ -137,11 +135,7 @@ fn query_supported_sms(nvcc: &str) -> Option<Vec<u32>> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let sms = cuda_build_spec::parse_nvcc_list_gpu_code(&stdout);
-    if sms.is_empty() {
-        None
-    } else {
-        Some(sms)
-    }
+    if sms.is_empty() { None } else { Some(sms) }
 }
 
 fn collect_cu_files(cuda_dir: &Path) -> Vec<PathBuf> {

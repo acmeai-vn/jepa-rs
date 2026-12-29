@@ -9,15 +9,15 @@ use crate::io::checkpoint::{
     save_checkpoint_atomic,
 };
 use crate::io::json::JsonValue;
-use crate::io::memmap::{discover_train_shards, MemmapShardDataset};
-use crate::io::qa_pack::{load_qa_align, load_qa_sst, QaAlignRecord, QaSstRecord};
+use crate::io::memmap::{MemmapShardDataset, discover_train_shards};
+use crate::io::qa_pack::{QaAlignRecord, QaSstRecord, load_qa_align, load_qa_sst};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::infonce::{adaptive_avg_pool1d_varlen_fwd, infonce_fwd_bwd};
 use crate::losses::sigreg::sigreg_fwd_bwd;
 use crate::losses::sst::cosine_sst_fwd_bwd;
 use crate::losses::vicreg::vicreg_unif_fwd_bwd;
 use crate::model::JEPAReasoner;
-use crate::optim::adamw::{adamw_step, clip_grad_norm, AdamWState};
+use crate::optim::adamw::{AdamWState, adamw_step, clip_grad_norm};
 use crate::optim::ema::ema_update_backbone;
 use crate::optim::schedule::{
     cosine_ema_momentum, cosine_lr_multiplier, warm_resume_lr_multiplier,
@@ -25,9 +25,9 @@ use crate::optim::schedule::{
 use crate::rng::ChaCha20Rng;
 use crate::train::collapse::compute_collapse_metrics;
 use crate::train::{
-    adamw_state_to_safetensors, build_param_group_meta, insert_f64, insert_str, insert_usize,
-    load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize,
-    should_log_step, validate_ema_key_sets, CheckpointTimer, ShardCursor,
+    CheckpointTimer, ShardCursor, adamw_state_to_safetensors, build_param_group_meta, insert_f64,
+    insert_str, insert_usize, load_adamw_state_from_safetensors, parse_state_f64,
+    parse_state_usize, should_log_step, validate_ema_key_sets,
 };
 
 pub(crate) const SIGREG_NUM_KNOTS: usize = 17;
@@ -84,9 +84,7 @@ pub(crate) fn resolve_phase2_steps(
         Some(v) => v,
         None => {
             if has_qa_rows && cfg.train.qa_align_frac > 0.0 {
-                ((total as f64) * cfg.train.qa_align_frac)
-                    .round()
-                    .max(1.0) as usize
+                ((total as f64) * cfg.train.qa_align_frac).round().max(1.0) as usize
             } else {
                 0
             }
@@ -99,7 +97,10 @@ pub(crate) fn resolve_phase2_steps(
     (p2a, p2b)
 }
 
-pub(crate) fn load_filtered_qa_sst(path: Option<&Path>, ctx_len: usize) -> Result<Vec<QaSstRecord>> {
+pub(crate) fn load_filtered_qa_sst(
+    path: Option<&Path>,
+    ctx_len: usize,
+) -> Result<Vec<QaSstRecord>> {
     let Some(p) = path else {
         return Ok(Vec::new());
     };
@@ -119,7 +120,10 @@ pub(crate) fn load_filtered_qa_sst(path: Option<&Path>, ctx_len: usize) -> Resul
     Ok(out)
 }
 
-pub(crate) fn load_filtered_qa_align(path: Option<&Path>, ctx_len: usize) -> Result<Vec<QaAlignRecord>> {
+pub(crate) fn load_filtered_qa_align(
+    path: Option<&Path>,
+    ctx_len: usize,
+) -> Result<Vec<QaAlignRecord>> {
     let Some(p) = path else {
         return Ok(Vec::new());
     };
@@ -193,20 +197,12 @@ fn backward_parallel_sst_full<B: Backend>(
     rng: &mut ChaCha20Rng,
 ) -> Result<(f64, f64, f64, f64, f64, f64, f64)> {
     let m = parallel_sst_step_with_dirs(
-        cfg,
-        online,
-        target,
-        backend,
-        padded_ids,
-        batch_size,
-        t_max,
-        valid_lens,
-        loss_scale,
-        rng,
-        None,
-        None,
+        cfg, online, target, backend, padded_ids, batch_size, t_max, valid_lens, loss_scale, rng,
+        None, None,
     )?;
-    Ok((m.total, m.sst, m.prefix, m.rollout, m.cos_sim, m.vicreg, m.sigreg))
+    Ok((
+        m.total, m.sst, m.prefix, m.rollout, m.cos_sim, m.vicreg, m.sigreg,
+    ))
 }
 
 /// Shared parallel SST step allowing optional fixed SIGReg directions and output capture (parity tests).
@@ -267,8 +263,12 @@ pub fn parallel_sst_step_with_dirs<B: Backend>(
 
     let pred_t = Tensor::from_vec(vec![rows, d_model], pred_online.clone())?;
     let tgt_t = Tensor::from_vec(vec![rows, d_model], tgt_shifted)?;
-    let (sst_loss, cos_sim, d_pred_sst) =
-        cosine_sst_fwd_bwd(&pred_t, &tgt_t, Some(&valid_mask), cfg.train.cosine_k as f32);
+    let (sst_loss, cos_sim, d_pred_sst) = cosine_sst_fwd_bwd(
+        &pred_t,
+        &tgt_t,
+        Some(&valid_mask),
+        cfg.train.cosine_k as f32,
+    );
 
     let mut d_pred_total = vec![0.0f32; rows * d_model];
     let mut d_enc_total = vec![0.0f32; rows * d_model];
@@ -369,22 +369,12 @@ fn backward_rollout_sst<B: Backend>(
     rng: &mut ChaCha20Rng,
 ) -> Result<(f64, f64, f64, f64, f64, f64, f64)> {
     let m = rollout_sst_step_with_dirs(
-        cfg,
-        online,
-        target,
-        backend,
-        padded_ids,
-        batch_size,
-        t_max,
-        valid_lens,
-        t0s,
-        rollout_ks,
-        loss_scale,
-        rng,
-        None,
-        None,
+        cfg, online, target, backend, padded_ids, batch_size, t_max, valid_lens, t0s, rollout_ks,
+        loss_scale, rng, None, None,
     )?;
-    Ok((m.total, m.sst, m.prefix, m.rollout, m.cos_sim, m.vicreg, m.sigreg))
+    Ok((
+        m.total, m.sst, m.prefix, m.rollout, m.cos_sim, m.vicreg, m.sigreg,
+    ))
 }
 
 /// Shared batched varlen BPTT rollout SST step allowing fixed SIGReg directions and output capture.
@@ -420,16 +410,7 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
         None,
     )?;
     let (out, cache) = online.prefill_and_rollout_fwd_cached(
-        backend,
-        padded_ids,
-        batch_size,
-        t_max,
-        valid_lens,
-        t0s,
-        rollout_ks,
-        false,
-        None,
-        true,
+        backend, padded_ids, batch_size, t_max, valid_lens, t0s, rollout_ks, false, None, true,
         None,
     )?;
     if let Some(slot) = capture {
@@ -626,21 +607,8 @@ fn backward_answer_align<B: Backend>(
         }
     }
     let m = answer_align_step_with_dirs(
-        cfg,
-        online,
-        target,
-        backend,
-        &p_padded,
-        b,
-        p_max,
-        &p_lens,
-        &a_padded,
-        a_max,
-        &a_lens,
-        loss_scale,
-        rng,
-        None,
-        None,
+        cfg, online, target, backend, &p_padded, b, p_max, &p_lens, &a_padded, a_max, &a_lens,
+        loss_scale, rng, None, None,
     )?;
     Ok((
         m.total,
@@ -843,17 +811,7 @@ pub(crate) fn run_collapse_probe<B: Backend>(
         p_ks.push(k);
     }
     let (out, _) = online.prefill_and_rollout_fwd_cached(
-        backend,
-        &p_ids,
-        pb,
-        t_max,
-        &p_vlens,
-        &p_t0s,
-        &p_ks,
-        false,
-        None,
-        false,
-        None,
+        backend, &p_ids, pb, t_max, &p_vlens, &p_t0s, &p_ks, false, None, false, None,
     )?;
     let mut latents = Vec::new();
     let mut n_samples = 0usize;
@@ -867,7 +825,9 @@ pub(crate) fn run_collapse_probe<B: Backend>(
     if n_samples == 0 {
         return Ok(None);
     }
-    Ok(Some(compute_collapse_metrics(&latents, n_samples, d_model)?))
+    Ok(Some(compute_collapse_metrics(
+        &latents, n_samples, d_model,
+    )?))
 }
 
 pub fn run_phase2<B: Backend>(
@@ -897,9 +857,9 @@ pub fn run_phase2<B: Backend>(
         args.phase2a_steps,
         args.phase2b_steps,
     );
-    let total_steps = p2a_steps.checked_add(p2b_steps).ok_or_else(|| {
-        AppError::InvalidInput("Phase 2 total_steps overflow".to_string())
-    })?;
+    let total_steps = p2a_steps
+        .checked_add(p2b_steps)
+        .ok_or_else(|| AppError::InvalidInput("Phase 2 total_steps overflow".to_string()))?;
     if total_steps == 0 {
         return Err(AppError::InvalidInput(
             "Phase 2 total steps must be > 0".to_string(),
@@ -929,7 +889,11 @@ pub fn run_phase2<B: Backend>(
         .iter()
         .map(|(n, s)| (n.as_str(), s.as_slice()))
         .collect();
-    let param_lens: Vec<usize> = online.named_params().into_iter().map(|(_, p)| p.len()).collect();
+    let param_lens: Vec<usize> = online
+        .named_params()
+        .into_iter()
+        .map(|(_, p)| p.len())
+        .collect();
     let group_meta = build_param_group_meta(&shapes_refs, cfg.train.weight_decay, 0.1, 2.0, 1.0);
     let mut opt_state = {
         let p_refs = online.named_params();
@@ -942,7 +906,11 @@ pub fn run_phase2<B: Backend>(
     let mut is_warm_resumed = false;
 
     let has_rust_latest = args.resume
-        && args.ckpt_dir.join("latest").join("train_state.json").is_file()
+        && args
+            .ckpt_dir
+            .join("latest")
+            .join("train_state.json")
+            .is_file()
         && args
             .ckpt_dir
             .join("latest")
@@ -1004,7 +972,12 @@ pub fn run_phase2<B: Backend>(
         train_ds.len(),
         cfg.train.seed.wrapping_add(start_step as u64),
     )?;
-    let mut rng = ChaCha20Rng::new(cfg.train.seed.wrapping_add(17).wrapping_add(start_step as u64));
+    let mut rng = ChaCha20Rng::new(
+        cfg.train
+            .seed
+            .wrapping_add(17)
+            .wrapping_add(start_step as u64),
+    );
     let mut timer = CheckpointTimer::new(
         cfg.train.checkpoint_every_steps,
         cfg.train.checkpoint_every_minutes,
@@ -1050,16 +1023,16 @@ pub fn run_phase2<B: Backend>(
                 0.0
             };
             let qa_budget = 1.0 - replay_w;
-            let align_w = if is_phase2b && !qa_align.is_empty() && cfg.train.answer_align_weight > 0.0
-            {
-                if qa_sst.is_empty() {
-                    qa_budget
+            let align_w =
+                if is_phase2b && !qa_align.is_empty() && cfg.train.answer_align_weight > 0.0 {
+                    if qa_sst.is_empty() {
+                        qa_budget
+                    } else {
+                        qa_budget * (cfg.train.answer_align_weight as f32)
+                    }
                 } else {
-                    qa_budget * (cfg.train.answer_align_weight as f32)
-                }
-            } else {
-                0.0
-            };
+                    0.0
+                };
             let sst_w = qa_budget - align_w;
 
             if !is_phase2b {
@@ -1146,7 +1119,8 @@ pub fn run_phase2<B: Backend>(
                         let sub_frac = parallel_rows.len() as f32 / b as f32;
                         let sub_w = sst_w * sub_frac;
                         let (padded, t_max, vlens) = pad_u16_rows(&parallel_rows);
-                        last_probe = Some((padded.clone(), parallel_rows.len(), t_max, vlens.clone()));
+                        last_probe =
+                            Some((padded.clone(), parallel_rows.len(), t_max, vlens.clone()));
                         let (loss_val, sst_l, pref_l, roll_l, cos_l, vic_l, sig_l) =
                             backward_parallel_sst_full(
                                 cfg,
@@ -1295,7 +1269,13 @@ pub fn run_phase2<B: Backend>(
             }
             let _ = clip_grad_norm(&mut grads_mut, cfg.train.grad_clip as f32);
             let grads_ref: Vec<&[f32]> = grads_mut.iter().map(|g| &**g).collect();
-            adamw_step(&mut params_mut, &grads_ref, &mut opt_state, lr_mult, cfg.train.lr as f32);
+            adamw_step(
+                &mut params_mut,
+                &grads_ref,
+                &mut opt_state,
+                lr_mult,
+                cfg.train.lr as f32,
+            );
         }
 
         // EMA update (backbone only)
@@ -1341,9 +1321,14 @@ pub fn run_phase2<B: Backend>(
             insert_f64(&mut state_map, "sigreg_loss", sm.sigreg_loss);
 
             if let Some((ref p_ids, pb, pt_max, ref p_vlens)) = last_probe {
-                if let Some(cm) = run_collapse_probe(&online, backend, p_ids, pb, pt_max, p_vlens)? {
+                if let Some(cm) = run_collapse_probe(&online, backend, p_ids, pb, pt_max, p_vlens)?
+                {
                     insert_f64(&mut state_map, "std_per_dim", cm.std_per_dim as f64);
-                    insert_f64(&mut state_map, "avg_pairwise_cos", cm.avg_pairwise_cos as f64);
+                    insert_f64(
+                        &mut state_map,
+                        "avg_pairwise_cos",
+                        cm.avg_pairwise_cos as f64,
+                    );
                     insert_f64(&mut state_map, "effective_rank", cm.effective_rank as f64);
                     state_map.insert(
                         "collapsed_warning".to_string(),

@@ -958,7 +958,9 @@ fn apply_model(cfg: &mut ModelConfig, value: &YamlValue) -> Result<()> {
             "norm_eps" => cfg.norm_eps = expect_f64(&field, v)?,
             "tie_embeddings" => cfg.tie_embeddings = expect_bool(&field, v)?,
             other => {
-                return Err(AppError::Config(format!("Unknown key in 'model': '{other}'")));
+                return Err(AppError::Config(format!(
+                    "Unknown key in 'model': '{other}'"
+                )));
             }
         }
     }
@@ -1010,7 +1012,9 @@ fn apply_train(cfg: &mut TrainConfig, value: &YamlValue) -> Result<()> {
             "checkpoint_every_steps" => cfg.checkpoint_every_steps = expect_usize(&field, v)?,
             "checkpoint_every_minutes" => cfg.checkpoint_every_minutes = expect_usize(&field, v)?,
             other => {
-                return Err(AppError::Config(format!("Unknown key in 'train': '{other}'")));
+                return Err(AppError::Config(format!(
+                    "Unknown key in 'train': '{other}'"
+                )));
             }
         }
     }
@@ -1046,7 +1050,9 @@ fn apply_data(cfg: &mut DataConfig, value: &YamlValue) -> Result<()> {
             "drive_root" => cfg.drive_root = expect_string(&field, v)?,
             "local_cache_dir" => cfg.local_cache_dir = expect_string(&field, v)?,
             other => {
-                return Err(AppError::Config(format!("Unknown key in 'data': '{other}'")));
+                return Err(AppError::Config(format!(
+                    "Unknown key in 'data': '{other}'"
+                )));
             }
         }
     }
@@ -1135,7 +1141,10 @@ mod tests {
     fn test_config_rejects_invalid() {
         let cases = [
             ("vocab_size too large", "model:\n  vocab_size: 70000\n"),
-            ("vocab_size below special tokens", "model:\n  vocab_size: 7\n"),
+            (
+                "vocab_size below special tokens",
+                "model:\n  vocab_size: 7\n",
+            ),
             ("odd head_dim", "model:\n  d_model: 33\n  n_heads: 3\n"),
             (
                 "d_model not divisible by n_heads",
@@ -1152,7 +1161,10 @@ mod tests {
             ("tab indent", "model:\n\tvocab_size: 1024\n"),
             ("non-finite float", "train:\n  lr: inf\n"),
             ("quoted bool", "train:\n  bf16: \"true\"\n"),
-            ("empty rollout schedule", "train:\n  rollout_k_schedule: []\n"),
+            (
+                "empty rollout schedule",
+                "train:\n  rollout_k_schedule: []\n",
+            ),
             (
                 "zero domain weight",
                 "data:\n  domain_weights:\n    science: 0\n",

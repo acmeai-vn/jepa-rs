@@ -7,38 +7,36 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::{c_void, CString};
+use std::ffi::{CString, c_void};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::ptr;
 use std::rc::Rc;
 
 use crate::backend::cuda_ffi::{
-    check_cu, check_cublas, cuCtxCreate_v2, cuCtxDestroy_v2, cuCtxSetCurrent, cuDeviceGet,
-    cuDeviceGetAttribute, cuDeviceGetCount, cuFuncSetAttribute, cuInit, cuLaunchKernel,
-    cuMemAlloc_v2,
-    cuMemFree_v2, cuMemGetInfo_v2, cuMemcpyDtoDAsync_v2, cuMemcpyDtoHAsync_v2,
-    cuMemcpyHtoDAsync_v2, cuMemsetD8Async, cuModuleGetFunction, cuModuleLoadData,
-    cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2, cuStreamSynchronize, cublasLtCreate,
-    cublasLtDestroy, cublasLtMatmul, cublasLtMatmulAlgoGetHeuristic, cublasLtMatmulDescCreate,
-    cublasLtMatmulDescDestroy, cublasLtMatmulDescSetAttribute, cublasLtMatmulPreferenceCreate,
-    cublasLtMatmulPreferenceDestroy, cublasLtMatmulPreferenceSetAttribute,
-    cublasLtMatrixLayoutCreate, cublasLtMatrixLayoutDestroy, CUcontext, CUdevice, CUdeviceptr,
-    CUfunction, CUmodule, CUstream, CublasLtHandle, CublasLtMatmulAlgo, CublasLtMatmulDesc,
-    CublasLtMatmulHeuristicResult, CublasLtMatmulPreference, CublasLtMatrixLayout,
-    CUBLASLT_MATMUL_DESC_TRANSA, CUBLASLT_MATMUL_DESC_TRANSB,
-    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUBLAS_COMPUTE_32F, CUBLAS_OP_N, CUBLAS_OP_T,
-    CUBLAS_STATUS_SUCCESS, CUDA_R_16BF, CUDA_R_32F,
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-    CU_STREAM_NON_BLOCKING,
+    CU_STREAM_NON_BLOCKING, CUBLAS_COMPUTE_32F, CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS,
+    CUBLASLT_MATMUL_DESC_TRANSA, CUBLASLT_MATMUL_DESC_TRANSB,
+    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUDA_R_16BF, CUDA_R_32F, CUcontext, CUdevice,
+    CUdeviceptr, CUfunction, CUmodule, CUstream, CublasLtHandle, CublasLtMatmulAlgo,
+    CublasLtMatmulDesc, CublasLtMatmulHeuristicResult, CublasLtMatmulPreference,
+    CublasLtMatrixLayout, check_cu, check_cublas, cuCtxCreate_v2, cuCtxDestroy_v2, cuCtxSetCurrent,
+    cuDeviceGet, cuDeviceGetAttribute, cuDeviceGetCount, cuFuncSetAttribute, cuInit,
+    cuLaunchKernel, cuMemAlloc_v2, cuMemFree_v2, cuMemGetInfo_v2, cuMemcpyDtoDAsync_v2,
+    cuMemcpyDtoHAsync_v2, cuMemcpyHtoDAsync_v2, cuMemsetD8Async, cuModuleGetFunction,
+    cuModuleLoadData, cuModuleUnload, cuStreamCreate, cuStreamDestroy_v2, cuStreamSynchronize,
+    cublasLtCreate, cublasLtDestroy, cublasLtMatmul, cublasLtMatmulAlgoGetHeuristic,
+    cublasLtMatmulDescCreate, cublasLtMatmulDescDestroy, cublasLtMatmulDescSetAttribute,
+    cublasLtMatmulPreferenceCreate, cublasLtMatmulPreferenceDestroy,
+    cublasLtMatmulPreferenceSetAttribute, cublasLtMatrixLayoutCreate, cublasLtMatrixLayoutDestroy,
 };
 pub use crate::backend::{
-    estimate_prefill_checkpointing, map_row_major_gemm_to_col_major, pad_to_multiple_of_32,
-    plan_sigreg_smem, pool_bucket_bytes, ActivationArenaLayout, CheckpointDecision,
-    ColMajorGemmMapping, GemmPlanKey,
-    GradCheckpointMode, StaticKvArenaLayout, VramEstimate, DEFAULT_CUBLASLT_WORKSPACE_BYTES,
+    ActivationArenaLayout, CheckpointDecision, ColMajorGemmMapping,
+    DEFAULT_CUBLASLT_WORKSPACE_BYTES, GemmPlanKey, GradCheckpointMode, StaticKvArenaLayout,
+    VramEstimate, estimate_prefill_checkpointing, map_row_major_gemm_to_col_major,
+    pad_to_multiple_of_32, plan_sigreg_smem, pool_bucket_bytes,
 };
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
@@ -88,7 +86,10 @@ impl CudaContext {
 
         let mut device: CUdevice = 0;
         // SAFETY: `device` is a valid writable stack pointer and `device_ordinal` is in `0..count`.
-        check_cu(unsafe { cuDeviceGet(&mut device, device_ordinal) }, "cuDeviceGet")?;
+        check_cu(
+            unsafe { cuDeviceGet(&mut device, device_ordinal) },
+            "cuDeviceGet",
+        )?;
 
         let sm_count = query_device_attr(device, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         let cc_major = query_device_attr(device, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
@@ -111,9 +112,14 @@ impl CudaContext {
 
         let mut ctx: CUcontext = ptr::null_mut();
         // SAFETY: `ctx` is a valid writable pointer and `device` came from `cuDeviceGet`.
-        check_cu(unsafe { cuCtxCreate_v2(&mut ctx, 0, device) }, "cuCtxCreate_v2")?;
+        check_cu(
+            unsafe { cuCtxCreate_v2(&mut ctx, 0, device) },
+            "cuCtxCreate_v2",
+        )?;
         if ctx.is_null() {
-            return Err(AppError::Cuda("cuCtxCreate_v2 returned null context".to_string()));
+            return Err(AppError::Cuda(
+                "cuCtxCreate_v2 returned null context".to_string(),
+            ));
         }
 
         Ok(Rc::new(Self {
@@ -212,7 +218,9 @@ impl CudaStream {
             "cuStreamCreate(NON_BLOCKING)",
         )?;
         if raw.is_null() {
-            return Err(AppError::Cuda("cuStreamCreate returned null stream".to_string()));
+            return Err(AppError::Cuda(
+                "cuStreamCreate returned null stream".to_string(),
+            ));
         }
         Ok(Rc::new(Self {
             raw,
@@ -268,7 +276,10 @@ impl CudaStream {
     pub fn synchronize(&self) -> Result<()> {
         self.ctx.make_current()?;
         // SAFETY: `self.raw` is a live stream owned by `self` until `Drop`.
-        check_cu(unsafe { cuStreamSynchronize(self.raw) }, "cuStreamSynchronize")
+        check_cu(
+            unsafe { cuStreamSynchronize(self.raw) },
+            "cuStreamSynchronize",
+        )
     }
 
     /// Queues an asynchronous device-to-device copy of `bytes` on this stream.
@@ -363,13 +374,19 @@ impl<T: Copy + 'static> DeviceBuf<T> {
         stream.context().make_current()?;
         let mut ptr: CUdeviceptr = 0;
         // SAFETY: Context is current, `alloc_bytes > 0`, and `ptr` is a valid writable output.
-        let first = check_cu(unsafe { cuMemAlloc_v2(&mut ptr, alloc_bytes) }, "cuMemAlloc_v2");
+        let first = check_cu(
+            unsafe { cuMemAlloc_v2(&mut ptr, alloc_bytes) },
+            "cuMemAlloc_v2",
+        );
         if first.is_err() {
             // Reclaim cached blocks on this single stream and retry allocation once.
             stream.pool_drain_free();
             stream.context().make_current()?;
             // SAFETY: Context is current, `alloc_bytes > 0`, and `ptr` is a valid writable output.
-            check_cu(unsafe { cuMemAlloc_v2(&mut ptr, alloc_bytes) }, "cuMemAlloc_v2")?;
+            check_cu(
+                unsafe { cuMemAlloc_v2(&mut ptr, alloc_bytes) },
+                "cuMemAlloc_v2",
+            )?;
         }
         Ok(Self {
             ptr,
@@ -537,11 +554,7 @@ pub struct CudaModule {
 }
 
 impl CudaModule {
-    pub fn load_cubin(
-        ctx: Rc<CudaContext>,
-        name: &'static str,
-        image: &[u8],
-    ) -> Result<Self> {
+    pub fn load_cubin(ctx: Rc<CudaContext>, name: &'static str, image: &[u8]) -> Result<Self> {
         if image.is_empty() {
             return Err(AppError::Cuda(format!(
                 "CUDA kernel module '{name}' is empty (built with JEPA_CUDA_CHECK_ONLY=1 or missing .cu source)"
@@ -590,7 +603,9 @@ impl CudaModule {
         self.ctx.make_current()?;
         // SAFETY: Caller guarantees `func` is a live handle loaded from this module.
         check_cu(
-            unsafe { cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes) },
+            unsafe {
+                cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, bytes)
+            },
             "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
         )
     }
@@ -680,12 +695,8 @@ impl LossKernelHandles {
             vicreg_cov_gram_tiled: modules
                 .losses
                 .get_function("vicreg_cov_gram_tiled_kernel")?,
-            vicreg_cov_loss_gate: modules
-                .losses
-                .get_function("vicreg_cov_loss_gate_kernel")?,
-            vicreg_cov_bwd_tiled: modules
-                .losses
-                .get_function("vicreg_cov_bwd_tiled_kernel")?,
+            vicreg_cov_loss_gate: modules.losses.get_function("vicreg_cov_loss_gate_kernel")?,
+            vicreg_cov_bwd_tiled: modules.losses.get_function("vicreg_cov_bwd_tiled_kernel")?,
             vicreg_unif_norm_gather: modules
                 .losses
                 .get_function("vicreg_unif_norm_gather_kernel")?,
@@ -754,12 +765,8 @@ impl OptimGlueKernelHandles {
                 .optim_ema
                 .get_function("add_scaled_f32_to_bf16_kernel")?,
             add_scaled_f32: modules.optim_ema.get_function("add_scaled_f32_kernel")?,
-            bshd_to_bhsd_bf16: modules
-                .optim_ema
-                .get_function("bshd_to_bhsd_bf16_kernel")?,
-            bhsd_to_bshd_bf16: modules
-                .optim_ema
-                .get_function("bhsd_to_bshd_bf16_kernel")?,
+            bshd_to_bhsd_bf16: modules.optim_ema.get_function("bshd_to_bhsd_bf16_kernel")?,
+            bhsd_to_bshd_bf16: modules.optim_ema.get_function("bhsd_to_bshd_bf16_kernel")?,
             bhsd_f32_to_bshd_bf16: modules
                 .optim_ema
                 .get_function("bhsd_f32_to_bshd_bf16_kernel")?,
@@ -847,12 +854,8 @@ impl CoreKernelHandles {
             flash_attn_step_bwd_reduce: modules
                 .flash_attn
                 .get_function("flash_attn_step_bwd_reduce_kernel")?,
-            cross_attn_fwd: modules
-                .cross_attn
-                .get_function("cross_attn_fwd_kernel")?,
-            cross_attn_bwd: modules
-                .cross_attn
-                .get_function("cross_attn_bwd_kernel")?,
+            cross_attn_fwd: modules.cross_attn.get_function("cross_attn_fwd_kernel")?,
+            cross_attn_bwd: modules.cross_attn.get_function("cross_attn_bwd_kernel")?,
         })
     }
 }
@@ -875,9 +878,10 @@ fn f64_red_smem_bytes() -> u32 {
 #[inline]
 fn infonce_smem_bytes(b: usize, d: usize, max_optin_smem_bytes: u32) -> Result<u32> {
     let doubles = MAX_WARPS_PER_BLOCK
-        .checked_add(d.checked_mul(3).ok_or_else(|| {
-            AppError::InvalidInput("infonce smem dim overflow".to_string())
-        })?)
+        .checked_add(
+            d.checked_mul(3)
+                .ok_or_else(|| AppError::InvalidInput("infonce smem dim overflow".to_string()))?,
+        )
         .and_then(|v| v.checked_add(b))
         .ok_or_else(|| AppError::InvalidInput("infonce smem overflow".to_string()))?;
     let bytes = doubles
@@ -906,8 +910,7 @@ fn param_ptr<T>(val: &mut T) -> *mut c_void {
 
 #[inline]
 fn checked_i32(name: &str, val: usize) -> Result<i32> {
-    i32::try_from(val)
-        .map_err(|_| AppError::InvalidInput(format!("{name}={val} exceeds i32::MAX")))
+    i32::try_from(val).map_err(|_| AppError::InvalidInput(format!("{name}={val} exceeds i32::MAX")))
 }
 
 #[inline]
@@ -1030,16 +1033,8 @@ impl CudaKernelModules {
         Ok(Self {
             norm_rope: CudaModule::load_cubin(Rc::clone(&ctx), "norm_rope", NORM_ROPE_FATBIN)?,
             swiglu: CudaModule::load_cubin(Rc::clone(&ctx), "swiglu", SWIGLU_FATBIN)?,
-            flash_attn: CudaModule::load_cubin(
-                Rc::clone(&ctx),
-                "flash_attn",
-                FLASH_ATTN_FATBIN,
-            )?,
-            cross_attn: CudaModule::load_cubin(
-                Rc::clone(&ctx),
-                "cross_attn",
-                CROSS_ATTN_FATBIN,
-            )?,
+            flash_attn: CudaModule::load_cubin(Rc::clone(&ctx), "flash_attn", FLASH_ATTN_FATBIN)?,
+            cross_attn: CudaModule::load_cubin(Rc::clone(&ctx), "cross_attn", CROSS_ATTN_FATBIN)?,
             losses: CudaModule::load_cubin(Rc::clone(&ctx), "losses", LOSSES_FATBIN)?,
             optim_ema: CudaModule::load_cubin(ctx, "optim_ema", OPTIM_EMA_FATBIN)?,
         })
@@ -1138,7 +1133,9 @@ impl CublasLtEngine {
         // SAFETY: Context is current and `handle` is a valid writable output pointer.
         check_cublas(unsafe { cublasLtCreate(&mut handle) }, "cublasLtCreate")?;
         if handle.is_null() {
-            return Err(AppError::Cuda("cublasLtCreate returned null handle".to_string()));
+            return Err(AppError::Cuda(
+                "cublasLtCreate returned null handle".to_string(),
+            ));
         }
         Ok(Self {
             handle,
@@ -1606,8 +1603,13 @@ impl CudaBackend {
             ctx.max_optin_smem_bytes(),
         );
 
-        let (checkpoint_decision, vram_estimate) =
-            estimate_prefill_checkpointing(grad_ckpt_mode, free_bytes, total_bytes, model, max_batch_size)?;
+        let (checkpoint_decision, vram_estimate) = estimate_prefill_checkpointing(
+            grad_ckpt_mode,
+            free_bytes,
+            total_bytes,
+            model,
+            max_batch_size,
+        )?;
 
         let cublas_lt = CublasLtEngine::new(Rc::clone(&ctx))?;
         let modules = CudaKernelModules::load_all(Rc::clone(&ctx))?;
@@ -1669,7 +1671,9 @@ impl CudaBackend {
             return Ok(());
         }
         if dim == 0 {
-            return Err(AppError::InvalidInput("rmsnorm_fwd: dim must be > 0".to_string()));
+            return Err(AppError::InvalidInput(
+                "rmsnorm_fwd: dim must be > 0".to_string(),
+            ));
         }
         validate_eps("rmsnorm_fwd", eps)?;
         let mut rows_i = checked_i32("rmsnorm_fwd.rows", rows)?;
@@ -1722,7 +1726,9 @@ impl CudaBackend {
             return Ok(());
         }
         if dim == 0 {
-            return Err(AppError::InvalidInput("rmsnorm_bwd: dim must be > 0".to_string()));
+            return Err(AppError::InvalidInput(
+                "rmsnorm_bwd: dim must be > 0".to_string(),
+            ));
         }
         let mut rows_i = checked_i32("rmsnorm_bwd.rows", rows)?;
         let mut dim_i = checked_i32("rmsnorm_bwd.dim", dim)?;
@@ -1776,7 +1782,9 @@ impl CudaBackend {
             return Ok(());
         }
         if dim == 0 {
-            return Err(AppError::InvalidInput("hybridnorm_fwd: dim must be > 0".to_string()));
+            return Err(AppError::InvalidInput(
+                "hybridnorm_fwd: dim must be > 0".to_string(),
+            ));
         }
         validate_eps("hybridnorm_fwd", eps)?;
         let mut rows_i = checked_i32("hybridnorm_fwd.rows", rows)?;
@@ -1832,7 +1840,9 @@ impl CudaBackend {
             return Ok(());
         }
         if dim == 0 {
-            return Err(AppError::InvalidInput("hybridnorm_bwd: dim must be > 0".to_string()));
+            return Err(AppError::InvalidInput(
+                "hybridnorm_bwd: dim must be > 0".to_string(),
+            ));
         }
         validate_eps("hybridnorm_bwd", eps)?;
         let mut rows_i = checked_i32("hybridnorm_bwd.rows", rows)?;
@@ -1884,7 +1894,9 @@ impl CudaBackend {
             return Ok(());
         }
         if dim == 0 {
-            return Err(AppError::InvalidInput("l2_norm_fwd: dim must be > 0".to_string()));
+            return Err(AppError::InvalidInput(
+                "l2_norm_fwd: dim must be > 0".to_string(),
+            ));
         }
         validate_eps("l2_norm_fwd", eps)?;
         let mut rows_i = checked_i32("l2_norm_fwd.rows", rows)?;
@@ -1932,7 +1944,9 @@ impl CudaBackend {
             return Ok(());
         }
         if dim == 0 {
-            return Err(AppError::InvalidInput("l2_norm_bwd: dim must be > 0".to_string()));
+            return Err(AppError::InvalidInput(
+                "l2_norm_bwd: dim must be > 0".to_string(),
+            ));
         }
         validate_eps("l2_norm_bwd", eps)?;
         let mut rows_i = checked_i32("l2_norm_bwd.rows", rows)?;
@@ -2003,7 +2017,9 @@ impl CudaBackend {
             .checked_mul(h)
             .and_then(|v| v.checked_mul(t))
             .and_then(|v| v.checked_mul(hd / 2))
-            .ok_or_else(|| AppError::InvalidInput("rope_inplace item count overflow".to_string()))?;
+            .ok_or_else(|| {
+                AppError::InvalidInput("rope_inplace item count overflow".to_string())
+            })?;
         let block_x = 256u32;
         let grid_x = grid_1d_stride(total_pairs, block_x);
         let func = if inverse {
@@ -2451,7 +2467,8 @@ impl CudaBackend {
         let mut hd_i = checked_i32("flash_attn_prefill_bwd.hd", hd)?;
         let mut causal_i: i32 = i32::from(is_causal);
         let mut vlen_ptr: CUdeviceptr = valid_lens.unwrap_or(0);
-        let mut stride_i = checked_i32("flash_attn_prefill_bwd.dk_dv_seq_stride", dk_dv_seq_stride)?;
+        let mut stride_i =
+            checked_i32("flash_attn_prefill_bwd.dk_dv_seq_stride", dk_dv_seq_stride)?;
 
         let grid_x = u32::try_from(t.div_ceil(FA_BLOCK_M)).map_err(|_| {
             AppError::InvalidInput("flash_attn_prefill_bwd grid_x overflow".to_string())
@@ -3780,7 +3797,11 @@ impl CudaBackend {
         }
         let mut n_u64 = n as u64;
         let block_x = 256u32;
-        let mut params = [param_ptr(&mut src), param_ptr(&mut n_u64), param_ptr(&mut dst)];
+        let mut params = [
+            param_ptr(&mut src),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut dst),
+        ];
         // SAFETY: Parameter order/types match `f32_to_bf16_kernel`.
         unsafe {
             launch_kernel(
@@ -3809,7 +3830,11 @@ impl CudaBackend {
         }
         let mut n_u64 = n as u64;
         let block_x = 256u32;
-        let mut params = [param_ptr(&mut src), param_ptr(&mut n_u64), param_ptr(&mut dst)];
+        let mut params = [
+            param_ptr(&mut src),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut dst),
+        ];
         // SAFETY: Parameter order/types match `bf16_to_f32_kernel`.
         unsafe {
             launch_kernel(
@@ -4355,9 +4380,7 @@ impl CudaBackend {
             .checked_mul(2)
             .and_then(|v| v.checked_mul(m_steps))
             .and_then(|v| v.checked_mul(d))
-            .ok_or_else(|| {
-                AppError::InvalidInput("unpack_multilayer_grad overflow".to_string())
-            })?;
+            .ok_or_else(|| AppError::InvalidInput("unpack_multilayer_grad overflow".to_string()))?;
         if total == 0 {
             return Ok(());
         }
@@ -4693,11 +4716,9 @@ impl CudaBackend {
         d: usize,
         mut dst_step: CUdeviceptr,
     ) -> Result<()> {
-        let total = b
-            .checked_mul(d)
-            .ok_or_else(|| {
-                AppError::InvalidInput("gather_add_rollout_step overflow".to_string())
-            })?;
+        let total = b.checked_mul(d).ok_or_else(|| {
+            AppError::InvalidInput("gather_add_rollout_step overflow".to_string())
+        })?;
         if total == 0 || max_steps == 0 {
             return Ok(());
         }

@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jepa_rs::backend::CpuBackend;
-use jepa_rs::io::safetensors::{
-    read_safetensors, write_safetensors_atomic, DType, TensorData,
-};
+use jepa_rs::io::safetensors::{DType, TensorData, read_safetensors, write_safetensors_atomic};
 use jepa_rs::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker};
 use jepa_rs::{ChaCha20Rng, ModelConfig};
 
@@ -58,7 +56,10 @@ fn tiny_cfg(tie_embeddings: bool) -> ModelConfig {
     }
 }
 
-fn make_dedup_phase1_state(cfg: &ModelConfig, rng: &mut ChaCha20Rng) -> BTreeMap<String, TensorData> {
+fn make_dedup_phase1_state(
+    cfg: &ModelConfig,
+    rng: &mut ChaCha20Rng,
+) -> BTreeMap<String, TensorData> {
     let mut state = BTreeMap::new();
     let mut rand_tensor = |shape: Vec<usize>, std: f32| -> TensorData {
         let n: usize = shape.iter().product();
@@ -122,8 +123,7 @@ fn test_safetensors_roundtrip_all_models_and_lora() {
     assert!(!reasoner_sd.contains_key("lm_head.weight"));
     write_safetensors_atomic(&reasoner_path, &reasoner_sd).expect("write reasoner");
 
-    let mut lora =
-        LoRAAdapter::inject_top_n(&cfg, 4, 8.0, 2, 0.05, &mut rng).expect("lora init");
+    let mut lora = LoRAAdapter::inject_top_n(&cfg, 4, 8.0, 2, 0.05, &mut rng).expect("lora init");
     // Fill lora_b with small non-zero values so merge actually modifies weights.
     for (_name, g) in lora.named_params_mut() {
         for (idx, val) in g.iter_mut().enumerate() {
@@ -135,7 +135,10 @@ fn test_safetensors_roundtrip_all_models_and_lora() {
     let lora_sd = lora.extract_state_dict().expect("lora extract");
     assert_eq!(lora_sd.len(), (2 * 4 + 2 + 1) * 2);
     for (k, v) in &lora_sd {
-        assert!(k.ends_with(".lora_a") || k.ends_with(".lora_b"), "unexpected lora key {k}");
+        assert!(
+            k.ends_with(".lora_a") || k.ends_with(".lora_b"),
+            "unexpected lora key {k}"
+        );
         assert_eq!(v.dtype, DType::F32, "lora tensor {k} must be F32");
     }
     let lora_path = dir.path().join("extra_tensors.safetensors");
@@ -145,16 +148,26 @@ fn test_safetensors_roundtrip_all_models_and_lora() {
     lora.merge_into_reasoner(&mut adapted).expect("merge lora");
     let adapted_sd = adapted.to_safetensors().expect("adapted to_safetensors");
     for k in adapted_sd.keys() {
-        assert!(!k.contains("lora_"), "merged reasoner must not contain lora key {k}");
+        assert!(
+            !k.contains("lora_"),
+            "merged reasoner must not contain lora key {k}"
+        );
     }
-    let base_q = reasoner_sd["blocks.3.attn.q_proj.weight"].to_f32_vec().unwrap();
-    let merged_q = adapted_sd["blocks.3.attn.q_proj.weight"].to_f32_vec().unwrap();
+    let base_q = reasoner_sd["blocks.3.attn.q_proj.weight"]
+        .to_f32_vec()
+        .unwrap();
+    let merged_q = adapted_sd["blocks.3.attn.q_proj.weight"]
+        .to_f32_vec()
+        .unwrap();
     let max_delta = base_q
         .iter()
         .zip(merged_q.iter())
         .map(|(a, b)| (b - a).abs())
         .fold(0.0f32, f32::max);
-    assert!(max_delta > 0.0, "expected merge_into_reasoner to update blocks.3.attn.q_proj.weight");
+    assert!(
+        max_delta > 0.0,
+        "expected merge_into_reasoner to update blocks.3.attn.q_proj.weight"
+    );
     let adapted_path = dir.path().join("reasoner_adapted.safetensors");
     write_safetensors_atomic(&adapted_path, &adapted_sd).expect("write adapted");
 
@@ -197,7 +210,8 @@ fn test_safetensors_roundtrip_all_models_and_lora() {
         .unwrap();
     assert_eq!(dual_rt.to_safetensors().unwrap(), dual_sd);
 
-    let mut lora_rt = LoRAAdapter::inject_top_n(&cfg, 4, 8.0, 2, 0.05, &mut ChaCha20Rng::new(4)).unwrap();
+    let mut lora_rt =
+        LoRAAdapter::inject_top_n(&cfg, 4, 8.0, 2, 0.05, &mut ChaCha20Rng::new(4)).unwrap();
     lora_rt
         .load_state_dict(&read_safetensors(&lora_path).unwrap())
         .unwrap();
@@ -224,7 +238,10 @@ fn test_safetensors_roundtrip_all_models_and_lora() {
     // Verify on-disk reasoner_adapted has no lora_ keys and matches disk-loaded base + LoRA merge.
     let raw_adapted = read_safetensors(&adapted_path).expect("read raw adapted");
     for k in raw_adapted.keys() {
-        assert!(!k.contains("lora_"), "on-disk merged reasoner must not contain lora key {k}");
+        assert!(
+            !k.contains("lora_"),
+            "on-disk merged reasoner must not contain lora key {k}"
+        );
     }
     let mut r_from_disk = JEPAReasoner::new_phase2_sst(&cfg, &mut ChaCha20Rng::new(5)).unwrap();
     r_from_disk
@@ -252,7 +269,10 @@ fn test_safetensors_roundtrip_all_models_and_lora() {
             .zip(got_vals.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-6, "merged weight mismatch for {name}: {max_diff}");
+        assert!(
+            max_diff < 1e-6,
+            "merged weight mismatch for {name}: {max_diff}"
+        );
     }
 }
 
@@ -286,11 +306,18 @@ fn test_phase1_dedup_warm_start() {
     );
     assert_eq!(
         r_sd["blocks.3.mlp.down_proj.weight"].to_f32_vec().unwrap(),
-        p1_state["blocks.3.mlp.down_proj.weight"].to_f32_vec().unwrap()
+        p1_state["blocks.3.mlp.down_proj.weight"]
+            .to_f32_vec()
+            .unwrap()
     );
     let alpha = r_sd["latent_in_proj.alpha"].to_f32_vec().unwrap();
     assert_eq!(alpha.len(), 1);
-    assert!((alpha[0] - expected_rms).abs() < 1e-6, "alpha {} vs rms {}", alpha[0], expected_rms);
+    assert!(
+        (alpha[0] - expected_rms).abs() < 1e-6,
+        "alpha {} vs rms {}",
+        alpha[0],
+        expected_rms
+    );
     assert_eq!(r_sd["predictor.fc2.weight"], orig_fc2);
 
     // 2. DualTalker warm-start from deduplicated Phase-1 dict (tied).
@@ -305,14 +332,21 @@ fn test_phase1_dedup_warm_start() {
     assert!(loaded.contains(&"blocks.1.mlp.down_proj.weight".to_string()));
     let dual_after = dual.to_safetensors().unwrap();
     assert!(!dual_after.contains_key("tok_emb.weight"));
-    assert_eq!(dual_after["lm_head.weight"].to_f32_vec().unwrap(), expected_emb);
+    assert_eq!(
+        dual_after["lm_head.weight"].to_f32_vec().unwrap(),
+        expected_emb
+    );
     assert_eq!(
         dual_after["norm_f.weight"].to_f32_vec().unwrap(),
         p1_state["norm_f.weight"].to_f32_vec().unwrap()
     );
     assert_eq!(
-        dual_after["decoder_blocks.1.self_attn.q_proj.weight"].to_f32_vec().unwrap(),
-        p1_state["blocks.1.attn.q_proj.weight"].to_f32_vec().unwrap()
+        dual_after["decoder_blocks.1.self_attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
+        p1_state["blocks.1.attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap()
     );
     // cross_attn & latent_encoder stay unchanged.
     assert_eq!(
@@ -327,7 +361,9 @@ fn test_phase1_dedup_warm_start() {
     // Quick sanity check that CpuBackend works on all forward paths with loaded models.
     let backend = CpuBackend;
     let ids = vec![1u32, 2, 3, 4];
-    let z = reasoner.forward_encode_latents(&backend, &ids, 1, 4).unwrap();
+    let z = reasoner
+        .forward_encode_latents(&backend, &ids, 1, 4)
+        .unwrap();
     assert_eq!(z.len(), 4 * cfg.d_model);
     let p = reasoner.predict_next_latent(&backend, &z, 4).unwrap();
     assert_eq!(p.len(), 4 * cfg.d_model);
@@ -365,7 +401,9 @@ fn test_reasoner_phase1_safetensors_ties_lm_head_and_loads_into_phase2_and_dual(
     let emb_tensor = alt_sd.remove("lm_head.weight").unwrap();
     alt_sd.insert("tok_emb.weight".to_string(), emb_tensor);
     let mut p1_alt = ReasonerPhase1::new(&cfg, &mut ChaCha20Rng::new(12)).expect("p1_alt init");
-    p1_alt.load_safetensors(&alt_sd).expect("p1_alt load from tok_emb.weight");
+    p1_alt
+        .load_safetensors(&alt_sd)
+        .expect("p1_alt load from tok_emb.weight");
     assert_eq!(p1_alt.to_safetensors().unwrap(), p1_sd);
 
     // Loads cleanly into JEPAReasoner::load_phase1_state_dict.
@@ -392,7 +430,9 @@ fn test_reasoner_phase1_safetensors_ties_lm_head_and_loads_into_phase2_and_dual(
     assert!(loaded_keys.contains(&"norm_f.weight".to_string()));
     assert!(loaded_keys.contains(&"blocks.0.attn.q_proj.weight".to_string()));
     assert_eq!(
-        dual.to_safetensors().unwrap()["lm_head.weight"].to_f32_vec().unwrap(),
+        dual.to_safetensors().unwrap()["lm_head.weight"]
+            .to_f32_vec()
+            .unwrap(),
         loaded_sd["lm_head.weight"].to_f32_vec().unwrap()
     );
 

@@ -4,12 +4,17 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
+readme = "README.md"
 repository = "https://github.com/acmeai-vn/jepa-rs"
 description = "Zero-dependency Rust + CUDA (sm_80+) training engine for JEPA-Reasoner and Mono/Dual-Talker language models."
 
 [lib]
 name = "jepa_rs"
 path = "src/lib.rs"
+
+[[bin]]
+name = "jepa-rs"
+path = "src/main.rs"
 
 [features]
 default = []

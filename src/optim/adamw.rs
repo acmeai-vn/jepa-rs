@@ -74,7 +74,12 @@ pub fn adamw_step(
     base_lr: f32,
 ) {
     let n = params.len();
-    assert_eq!(grads.len(), n, "adamw_step: grads.len() {} != {n}", grads.len());
+    assert_eq!(
+        grads.len(),
+        n,
+        "adamw_step: grads.len() {} != {n}",
+        grads.len()
+    );
     assert_eq!(
         state.meta.len(),
         n,
@@ -110,9 +115,27 @@ pub fn adamw_step(
         let g = grads[i];
         let m_buf = &mut state.m[i];
         let v_buf = &mut state.v[i];
-        assert_eq!(p.len(), g.len(), "adamw_step: param[{i}] len {} != grad len {}", p.len(), g.len());
-        assert_eq!(p.len(), m_buf.len(), "adamw_step: param[{i}] len {} != m len {}", p.len(), m_buf.len());
-        assert_eq!(p.len(), v_buf.len(), "adamw_step: param[{i}] len {} != v len {}", p.len(), v_buf.len());
+        assert_eq!(
+            p.len(),
+            g.len(),
+            "adamw_step: param[{i}] len {} != grad len {}",
+            p.len(),
+            g.len()
+        );
+        assert_eq!(
+            p.len(),
+            m_buf.len(),
+            "adamw_step: param[{i}] len {} != m len {}",
+            p.len(),
+            m_buf.len()
+        );
+        assert_eq!(
+            p.len(),
+            v_buf.len(),
+            "adamw_step: param[{i}] len {} != v len {}",
+            p.len(),
+            v_buf.len()
+        );
 
         state.steps[i] += 1;
         let step_i = state.steps[i];

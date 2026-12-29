@@ -389,7 +389,9 @@ impl<'a> Parser<'a> {
         }
         let slice = &self.src[start..self.pos];
         let val = slice.parse::<f64>().map_err(|_| {
-            AppError::Format(format!("invalid JSON number '{slice}' at byte offset {start}"))
+            AppError::Format(format!(
+                "invalid JSON number '{slice}' at byte offset {start}"
+            ))
         })?;
         if !val.is_finite() {
             return Err(AppError::Format(format!(

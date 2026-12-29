@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use crate::backend::{build_rope_tables, Backend};
+use crate::backend::{Backend, build_rope_tables};
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
-use crate::io::safetensors::{restore_tied_tok_emb, TensorData};
-use crate::losses::cross_entropy::{chunked_cross_entropy_fwd_bwd, IGNORE_INDEX};
+use crate::io::safetensors::{TensorData, restore_tied_tok_emb};
+use crate::losses::cross_entropy::{IGNORE_INDEX, chunked_cross_entropy_fwd_bwd};
 use crate::model::{
-    check_exact_keys, get_rope_tables, linear_bwd, linear_fwd, Param, TransformerBlock,
+    Param, TransformerBlock, check_exact_keys, get_rope_tables, linear_bwd, linear_fwd,
 };
 use crate::rng::ChaCha20Rng;
 
@@ -43,7 +43,12 @@ impl ReasonerPhase1 {
         let resid_std = std / (2.0f64 * cfg.n_layers as f64).sqrt() as f32;
         let head_dim = cfg.d_model / cfg.n_heads;
 
-        let tok_emb = Param::normal("tok_emb.weight", vec![cfg.vocab_size, cfg.d_model], std, rng)?;
+        let tok_emb = Param::normal(
+            "tok_emb.weight",
+            vec![cfg.vocab_size, cfg.d_model],
+            std,
+            rng,
+        )?;
 
         let mut blocks = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
@@ -189,7 +194,11 @@ impl ReasonerPhase1 {
                 normalized.remove("lm_head.weight");
             }
         }
-        let expected: Vec<String> = self.all_params().into_iter().map(|p| p.name.clone()).collect();
+        let expected: Vec<String> = self
+            .all_params()
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect();
         let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
         check_exact_keys("ReasonerPhase1", &expected_refs, &normalized)?;
         for p in self.all_params_mut() {
@@ -209,9 +218,9 @@ impl ReasonerPhase1 {
         batch_size: usize,
         seq_len: usize,
     ) -> Result<usize> {
-        let rows = batch_size
-            .checked_mul(seq_len)
-            .ok_or_else(|| AppError::InvalidInput(format!("{caller}: batch_size * seq_len overflow")))?;
+        let rows = batch_size.checked_mul(seq_len).ok_or_else(|| {
+            AppError::InvalidInput(format!("{caller}: batch_size * seq_len overflow"))
+        })?;
         if input_ids.len() != rows || targets.len() != rows {
             return Err(AppError::ShapeMismatch {
                 name: format!("{caller}.input_ids/targets"),
@@ -257,9 +266,9 @@ impl ReasonerPhase1 {
         let h = self.cfg.n_heads;
         let hd = d_model / h;
         let eps = self.cfg.norm_eps as f32;
-        let n = rows
-            .checked_mul(d_model)
-            .ok_or_else(|| AppError::InvalidInput("ReasonerPhase1 activation size overflow".to_string()))?;
+        let n = rows.checked_mul(d_model).ok_or_else(|| {
+            AppError::InvalidInput("ReasonerPhase1 activation size overflow".to_string())
+        })?;
 
         let mut x = vec![0.0f32; n];
         backend.embedding_fwd(&self.tok_emb.data, input_ids, d_model, &mut x)?;
@@ -385,9 +394,9 @@ impl ReasonerPhase1 {
         let h = self.cfg.n_heads;
         let hd = d_model / h;
         let eps = self.cfg.norm_eps as f32;
-        let n = rows
-            .checked_mul(d_model)
-            .ok_or_else(|| AppError::InvalidInput("ReasonerPhase1 activation size overflow".to_string()))?;
+        let n = rows.checked_mul(d_model).ok_or_else(|| {
+            AppError::InvalidInput("ReasonerPhase1 activation size overflow".to_string())
+        })?;
 
         let mut x = vec![0.0f32; n];
         backend.embedding_fwd(&self.tok_emb.data, input_ids, d_model, &mut x)?;
@@ -476,7 +485,15 @@ impl ReasonerPhase1 {
             }
 
             if let Some(ref mut lh) = self.lm_head {
-                linear_bwd(backend, &d_logits, norm_slice, lh, c_len, d_norm_slice, true)?;
+                linear_bwd(
+                    backend,
+                    &d_logits,
+                    norm_slice,
+                    lh,
+                    c_len,
+                    d_norm_slice,
+                    true,
+                )?;
             } else {
                 linear_bwd(
                     backend,

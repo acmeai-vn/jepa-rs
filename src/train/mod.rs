@@ -14,7 +14,7 @@ use crate::error::{AppError, Result};
 use crate::io::json::JsonValue;
 use crate::io::memmap::MemmapShardDataset;
 use crate::io::safetensors::{DType, TensorData};
-use crate::optim::adamw::{adamw_step, clip_grad_norm, AdamWState, ParamGroupMeta};
+use crate::optim::adamw::{AdamWState, ParamGroupMeta, adamw_step, clip_grad_norm};
 use crate::rng::ChaCha20Rng;
 
 pub(crate) const OPT_META_STEP_KEY: &str = "__meta__.step";
@@ -81,7 +81,11 @@ impl ShardCursor {
             let win_idx = self.order[self.pos];
             self.pos += 1;
             let row_start = bi * ctx_len;
-            ds.get_window(win_idx, &mut batch[row_start..row_start + ctx_len], &mut y_scratch)?;
+            ds.get_window(
+                win_idx,
+                &mut batch[row_start..row_start + ctx_len],
+                &mut y_scratch,
+            )?;
         }
         Ok(batch)
     }
@@ -196,14 +200,10 @@ pub(crate) fn validate_ema_key_sets(
     online_named: &[(&str, &[f32])],
     target_named: &[(&str, &[f32])],
 ) -> Result<()> {
-    let online_map: BTreeMap<&str, usize> = online_named
-        .iter()
-        .map(|&(k, v)| (k, v.len()))
-        .collect();
-    let target_map: BTreeMap<&str, usize> = target_named
-        .iter()
-        .map(|&(k, v)| (k, v.len()))
-        .collect();
+    let online_map: BTreeMap<&str, usize> =
+        online_named.iter().map(|&(k, v)| (k, v.len())).collect();
+    let target_map: BTreeMap<&str, usize> =
+        target_named.iter().map(|&(k, v)| (k, v.len())).collect();
     let online_keys: BTreeSet<&str> = online_map.keys().copied().collect();
     let target_keys: BTreeSet<&str> = target_map.keys().copied().collect();
     if online_keys != target_keys {
@@ -242,9 +242,8 @@ pub(crate) fn adamw_state_to_safetensors(
         )));
     }
     let mut out = BTreeMap::new();
-    let step_i64 = i64::try_from(state.step).map_err(|_| {
-        AppError::InvalidInput(format!("optimizer step overflow: {}", state.step))
-    })?;
+    let step_i64 = i64::try_from(state.step)
+        .map_err(|_| AppError::InvalidInput(format!("optimizer step overflow: {}", state.step)))?;
     out.insert(
         OPT_META_STEP_KEY.to_string(),
         TensorData {
@@ -295,7 +294,9 @@ pub(crate) fn load_adamw_state_from_safetensors(
         ));
     }
     let step_td = tensors.get(OPT_META_STEP_KEY).ok_or_else(|| {
-        AppError::Format(format!("optimizer.safetensors missing '{OPT_META_STEP_KEY}'"))
+        AppError::Format(format!(
+            "optimizer.safetensors missing '{OPT_META_STEP_KEY}'"
+        ))
     })?;
     let step = match step_td.dtype {
         DType::I64 if step_td.bytes.len() == 8 => {
@@ -445,14 +446,8 @@ pub(crate) fn step_optimizer_masked(
     let mut sub_grads: Vec<&mut [f32]> = Vec::with_capacity(active_indices.len());
     let mut sub_params: Vec<&mut [f32]> = Vec::with_capacity(active_indices.len());
 
-    let mut p_slots: Vec<Option<&mut [f32]>> = params
-        .iter_mut()
-        .map(|s| Some(&mut **s))
-        .collect();
-    let mut g_slots: Vec<Option<&mut [f32]>> = grads
-        .iter_mut()
-        .map(|s| Some(&mut **s))
-        .collect();
+    let mut p_slots: Vec<Option<&mut [f32]>> = params.iter_mut().map(|s| Some(&mut **s)).collect();
+    let mut g_slots: Vec<Option<&mut [f32]>> = grads.iter_mut().map(|s| Some(&mut **s)).collect();
 
     for &i in &active_indices {
         sub_steps.push(state.steps[i]);
@@ -477,7 +472,13 @@ pub(crate) fn step_optimizer_masked(
         m: sub_m,
         v: sub_v,
     };
-    adamw_step(&mut sub_params, &sub_grad_refs, &mut sub_state, lr_mult, base_lr);
+    adamw_step(
+        &mut sub_params,
+        &sub_grad_refs,
+        &mut sub_state,
+        lr_mult,
+        base_lr,
+    );
 
     for (&i, (st, (mb, vb))) in active_indices.iter().zip(
         sub_state
@@ -568,8 +569,16 @@ mod tests {
             let mut gf = g_frozen.clone();
             let mut params = [p_bridge.as_mut_slice(), p_frozen.as_mut_slice()];
             let mut grads = [gb.as_mut_slice(), gf.as_mut_slice()];
-            step_optimizer_masked(&mut params, &mut grads, &[true, false], &mut state, 1.0, 1e-2, 10.0)
-                .unwrap();
+            step_optimizer_masked(
+                &mut params,
+                &mut grads,
+                &[true, false],
+                &mut state,
+                1.0,
+                1e-2,
+                10.0,
+            )
+            .unwrap();
         }
         assert_eq!(state.step, 3);
         assert_eq!(state.steps, vec![3, 0]);
@@ -609,8 +618,16 @@ mod tests {
             let mut gf = g_frozen.clone();
             let mut params = [p_bridge.as_mut_slice(), p_frozen.as_mut_slice()];
             let mut grads = [gb.as_mut_slice(), gf.as_mut_slice()];
-            step_optimizer_masked(&mut params, &mut grads, &[true, true], &mut reloaded, 1.0, 1e-2, 10.0)
-                .unwrap();
+            step_optimizer_masked(
+                &mut params,
+                &mut grads,
+                &[true, true],
+                &mut reloaded,
+                1.0,
+                1e-2,
+                10.0,
+            )
+            .unwrap();
         }
         assert_eq!(reloaded.step, 4);
         assert_eq!(reloaded.steps, vec![4, 1]);

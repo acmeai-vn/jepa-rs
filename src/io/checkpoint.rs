@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{AppError, Result};
-use crate::io::json::{parse_json, to_json_string, JsonValue};
-use crate::io::safetensors::{read_safetensors, write_safetensors_atomic, TensorData};
+use crate::io::json::{JsonValue, parse_json, to_json_string};
+use crate::io::safetensors::{TensorData, read_safetensors, write_safetensors_atomic};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -28,12 +28,7 @@ pub struct WarmResumeState {
 }
 
 fn validate_tag(tag: &str) -> Result<()> {
-    if tag.is_empty()
-        || tag == "."
-        || tag == ".."
-        || tag.contains('/')
-        || tag.contains('\\')
-    {
+    if tag.is_empty() || tag == "." || tag == ".." || tag.contains('/') || tag.contains('\\') {
         return Err(AppError::InvalidInput(format!(
             "invalid checkpoint tag: {tag:?}"
         )));
@@ -45,10 +40,7 @@ fn temp_sibling(path: &Path) -> Result<PathBuf> {
     let file_name = path
         .file_name()
         .ok_or_else(|| {
-            AppError::InvalidInput(format!(
-                "path '{}' has no file name",
-                path.display()
-            ))
+            AppError::InvalidInput(format!("path '{}' has no file name", path.display()))
         })?
         .to_string_lossy();
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -241,8 +233,7 @@ fn normalize_python_nonfinite_json(input: &str) -> String {
             continue;
         }
         let rest = &input[i..];
-        let prev_is_ident = i > 0
-            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if !prev_is_ident {
             let matched = if rest.starts_with("-Infinity") {
                 Some(9usize)
@@ -280,9 +271,10 @@ fn parse_state_json(path: &Path) -> Result<JsonValue> {
     })?;
     let normalized = normalize_python_nonfinite_json(&raw);
     parse_json(&normalized).map_err(|err| match err {
-        AppError::Format(msg) => {
-            AppError::Format(format!("invalid train_state.json '{}': {msg}", path.display()))
-        }
+        AppError::Format(msg) => AppError::Format(format!(
+            "invalid train_state.json '{}': {msg}",
+            path.display()
+        )),
         other => other,
     })
 }
@@ -312,13 +304,19 @@ pub fn load_checkpoint(ckpt_dir: &Path, tag: &str) -> Result<LoadedCheckpoint> {
     if !model_path.is_file() {
         return Err(AppError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("checkpoint model weights not found: '{}'", model_path.display()),
+            format!(
+                "checkpoint model weights not found: '{}'",
+                model_path.display()
+            ),
         )));
     }
     if !state_path.is_file() {
         return Err(AppError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("checkpoint train_state.json not found: '{}'", state_path.display()),
+            format!(
+                "checkpoint train_state.json not found: '{}'",
+                state_path.display()
+            ),
         )));
     }
     let model = read_safetensors(&model_path)?;

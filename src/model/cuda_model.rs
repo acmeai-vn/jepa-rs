@@ -15,9 +15,9 @@ use std::rc::Rc;
 
 use half::bf16;
 
+use crate::backend::CE_TOKEN_CHUNK;
 use crate::backend::build_rope_tables;
 use crate::backend::cuda::{CudaBackend, CudaStream, DeviceBuf, MetricSlot};
-use crate::backend::CE_TOKEN_CHUNK;
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
 use crate::losses::cross_entropy::IGNORE_INDEX;
@@ -108,7 +108,10 @@ impl CudaParam {
             None
         };
         let grad_f32 = if with_grad {
-            Some(DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), numel)?)
+            Some(DeviceBuf::<f32>::alloc_zeroed(
+                Rc::clone(&gpu.stream),
+                numel,
+            )?)
         } else {
             None
         };
@@ -875,7 +878,15 @@ fn linear_lora_bwd_bf16(
     }
 
     // d_B += d_delta^T @ h
-    accum_linear_weight_grad(gpu, d_delta.ptr(), lc.h.ptr(), &mut l.lora_b, rows, out_f, l.rank)?;
+    accum_linear_weight_grad(
+        gpu,
+        d_delta.ptr(),
+        lc.h.ptr(),
+        &mut l.lora_b,
+        rows,
+        out_f,
+        l.rank,
+    )?;
 
     // d_h = d_delta @ B
     let b_ptr = l.lora_b.bf16_ptr()?;
@@ -898,7 +909,15 @@ fn linear_lora_bwd_bf16(
     }
 
     // d_A += d_h^T @ lora_in
-    accum_linear_weight_grad(gpu, d_h.ptr(), lora_in_ptr, &mut l.lora_a, rows, l.rank, in_f)?;
+    accum_linear_weight_grad(
+        gpu,
+        d_h.ptr(),
+        lora_in_ptr,
+        &mut l.lora_a,
+        rows,
+        l.rank,
+        in_f,
+    )?;
 
     // d_lora_in = d_h @ A
     let a_ptr = l.lora_a.bf16_ptr()?;
@@ -949,13 +968,7 @@ fn linear_lora_bwd_bf16(
 // SiLU via SwiGLU(gate, ones_bf16)
 // ---------------------------------------------------------------------------
 
-fn silu_fwd_bf16(
-    gpu: &CudaBackend,
-    x: u64,
-    ones_bf16: u64,
-    n: usize,
-    out: u64,
-) -> Result<()> {
+fn silu_fwd_bf16(gpu: &CudaBackend, x: u64, ones_bf16: u64, n: usize, out: u64) -> Result<()> {
     // SAFETY: `x`, `ones_bf16`, and `out` all hold `n` BF16 elements.
     unsafe { gpu.launch_swiglu_fwd(x, ones_bf16, n, out) }
 }
@@ -1325,7 +1338,10 @@ impl CudaTransformerBlock {
 
         let x_in_saved = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
         // SAFETY: Non-overlapping copy saving block input for RMSNorm backward.
-        unsafe { gpu.stream.memcpy_d2d_async(x_in_saved.ptr(), x_in.ptr(), n * 2)? };
+        unsafe {
+            gpu.stream
+                .memcpy_d2d_async(x_in_saved.ptr(), x_in.ptr(), n * 2)?
+        };
 
         Ok((
             x_out,
@@ -1450,7 +1466,12 @@ impl CudaTransformerBlock {
         };
         // SAFETY: Fused residual add `d_x_mid = rmsnorm_bwd(...) + d_out_masked`.
         unsafe {
-            gpu.launch_add_bf16(d_mlp_norm_g.ptr(), d_mlp_norm_u.ptr(), n, d_mlp_norm_g.ptr())?;
+            gpu.launch_add_bf16(
+                d_mlp_norm_g.ptr(),
+                d_mlp_norm_u.ptr(),
+                n,
+                d_mlp_norm_g.ptr(),
+            )?;
             gpu.launch_rmsnorm_bwd(
                 d_mlp_norm_g.ptr(),
                 cache.x_mid.ptr(),
@@ -1483,7 +1504,14 @@ impl CudaTransformerBlock {
         let d_q_bhsd = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), n)?;
         // SAFETY: Transpose BSHD -> BHSD.
         unsafe {
-            gpu.launch_bshd_to_bhsd_bf16(d_attn_out_bshd.ptr(), b, t, h, hd, d_attn_out_bhsd.ptr())?;
+            gpu.launch_bshd_to_bhsd_bf16(
+                d_attn_out_bshd.ptr(),
+                b,
+                t,
+                h,
+                hd,
+                d_attn_out_bhsd.ptr(),
+            )?;
         }
 
         // When paired with rollout StaticKvArena FP32 dk/dv caches, accumulate directly into them
@@ -1853,15 +1881,18 @@ impl CudaReasoner {
         for (sb, db) in self.blocks.iter().zip(dst.blocks.iter_mut()) {
             sb.sync_to_cpu(db)?;
         }
-        self.norm_f_weight.download_to_param(&mut dst.norm_f_weight)?;
+        self.norm_f_weight
+            .download_to_param(&mut dst.norm_f_weight)?;
         self.latent_in_proj_proj
             .download_to_param(&mut dst.latent_in_proj_proj)?;
         self.latent_in_proj_norm
             .download_to_param(&mut dst.latent_in_proj_norm)?;
         self.latent_in_proj_alpha
             .download_to_param(&mut dst.latent_in_proj_alpha)?;
-        self.predictor_norm.download_to_param(&mut dst.predictor_norm)?;
-        self.predictor_fc1.download_to_param(&mut dst.predictor_fc1)?;
+        self.predictor_norm
+            .download_to_param(&mut dst.predictor_norm)?;
+        self.predictor_fc1
+            .download_to_param(&mut dst.predictor_fc1)?;
         self.predictor_fc2.download_to_param(&mut dst.predictor_fc2)
     }
 
@@ -2621,7 +2652,10 @@ impl CudaReasoner {
                 got: vec![prefix_ids.len()],
             });
         }
-        if valid_lens.len() != batch_size || t0s.len() != batch_size || rollout_ks.len() != batch_size {
+        if valid_lens.len() != batch_size
+            || t0s.len() != batch_size
+            || rollout_ks.len() != batch_size
+        {
             return Err(AppError::InvalidInput(
                 "valid_lens, t0s, and rollout_ks must match batch_size".to_string(),
             ));
@@ -2683,7 +2717,13 @@ impl CudaReasoner {
                 .map(|bi| i32::from(s < rollout_ks[bi]))
                 .collect();
             let pos_i32: Vec<i32> = (0..batch_size)
-                .map(|bi| if s < rollout_ks[bi] { (t0s[bi] + s) as i32 } else { 0 })
+                .map(|bi| {
+                    if s < rollout_ks[bi] {
+                        (t0s[bi] + s) as i32
+                    } else {
+                        0
+                    }
+                })
                 .collect();
             step_active_devs.push(upload_i32_buf(&gpu.stream, &act_i32)?);
             step_pos_devs.push(upload_i32_buf(&gpu.stream, &pos_i32)?);
@@ -2724,7 +2764,10 @@ impl CudaReasoner {
             if let Some(ref mut ins) = layer_inputs {
                 let copy = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), prefix_n)?;
                 // SAFETY: Save block input boundary for checkpointed prefill recompute.
-                unsafe { gpu.stream.memcpy_d2d_async(copy.ptr(), x.ptr(), prefix_n * 2)? };
+                unsafe {
+                    gpu.stream
+                        .memcpy_d2d_async(copy.ptr(), x.ptr(), prefix_n * 2)?
+                };
                 ins.push(copy);
             }
             let kc_ptr = bf16_ptr_offset(k_arena_base, layer_idx * kv_layer_elems)?;
@@ -2790,7 +2833,10 @@ impl CudaReasoner {
         let z_enc_rollout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?;
         let p_rollout = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?;
         let z_mid_rollout = if return_mid {
-            Some(DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?)
+            Some(DeviceBuf::<u16>::alloc_zeroed(
+                Rc::clone(&gpu.stream),
+                roll_n,
+            )?)
         } else {
             None
         };
@@ -3002,13 +3048,25 @@ impl CudaReasoner {
                 let up = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), step_ff_n)?;
                 let swiglu_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), step_ff_n)?;
                 let mlp_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), step_n)?;
-                linear_fwd_bf16(gpu, mlp_norm_out.ptr(), &blk.gate_proj, batch_size, gate.ptr())?;
+                linear_fwd_bf16(
+                    gpu,
+                    mlp_norm_out.ptr(),
+                    &blk.gate_proj,
+                    batch_size,
+                    gate.ptr(),
+                )?;
                 linear_fwd_bf16(gpu, mlp_norm_out.ptr(), &blk.up_proj, batch_size, up.ptr())?;
                 // SAFETY: `gate`, `up`, `swiglu_out` hold `step_ff_n` BF16 elements.
                 unsafe {
                     gpu.launch_swiglu_fwd(gate.ptr(), up.ptr(), step_ff_n, swiglu_out.ptr())?;
                 }
-                linear_fwd_bf16(gpu, swiglu_out.ptr(), &blk.down_proj, batch_size, mlp_out.ptr())?;
+                linear_fwd_bf16(
+                    gpu,
+                    swiglu_out.ptr(),
+                    &blk.down_proj,
+                    batch_size,
+                    mlp_out.ptr(),
+                )?;
 
                 h_step = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), step_n)?;
                 // SAFETY: Residual add and inactive row masking.
@@ -3959,8 +4017,12 @@ impl CudaReasonerPhase1 {
             Some(lh) => Some(CudaParam::from_param(gpu, lh, true, true)?),
             None => None,
         };
-        let rope =
-            CudaRopeTables::new(&gpu.stream, cpu.cfg.ctx_len, head_dim, cpu.cfg.rope_theta as f32)?;
+        let rope = CudaRopeTables::new(
+            &gpu.stream,
+            cpu.cfg.ctx_len,
+            head_dim,
+            cpu.cfg.rope_theta as f32,
+        )?;
         let zero_norm_dw = DeviceBuf::alloc_zeroed(Rc::clone(&gpu.stream), cpu.cfg.d_model)?;
         Ok(Self {
             cfg: cpu.cfg.clone(),
@@ -3978,7 +4040,8 @@ impl CudaReasonerPhase1 {
         for (sb, db) in self.blocks.iter().zip(dst.blocks.iter_mut()) {
             sb.sync_to_cpu(db)?;
         }
-        self.norm_f_weight.download_to_param(&mut dst.norm_f_weight)?;
+        self.norm_f_weight
+            .download_to_param(&mut dst.norm_f_weight)?;
         if let (Some(slh), Some(dlh)) = (&self.lm_head, &mut dst.lm_head) {
             slh.download_to_param(dlh)?;
         }
@@ -4034,9 +4097,9 @@ impl CudaReasonerPhase1 {
         let h = self.cfg.n_heads;
         let hd = d_model / h;
         let eps = self.cfg.norm_eps as f32;
-        let rows = batch_size
-            .checked_mul(seq_len)
-            .ok_or_else(|| AppError::InvalidInput("CudaReasonerPhase1 rows overflow".to_string()))?;
+        let rows = batch_size.checked_mul(seq_len).ok_or_else(|| {
+            AppError::InvalidInput("CudaReasonerPhase1 rows overflow".to_string())
+        })?;
         if input_ids.len() != rows || targets_host.len() != rows {
             return Err(AppError::ShapeMismatch {
                 name: "CudaReasonerPhase1::forward_loss_only.input_ids/targets".to_string(),
@@ -4127,9 +4190,9 @@ impl CudaReasonerPhase1 {
         let h = self.cfg.n_heads;
         let hd = d_model / h;
         let eps = self.cfg.norm_eps as f32;
-        let rows = batch_size
-            .checked_mul(seq_len)
-            .ok_or_else(|| AppError::InvalidInput("CudaReasonerPhase1 rows overflow".to_string()))?;
+        let rows = batch_size.checked_mul(seq_len).ok_or_else(|| {
+            AppError::InvalidInput("CudaReasonerPhase1 rows overflow".to_string())
+        })?;
         if input_ids.len() != rows || targets_host.len() != rows {
             return Err(AppError::ShapeMismatch {
                 name: "CudaReasonerPhase1::forward_bwd.input_ids/targets".to_string(),
@@ -4328,7 +4391,14 @@ impl CudaReasonerPhase1 {
         let emb_g_ptr = self.tok_emb.grad_ptr()?;
         // SAFETY: Accumulate embedding gradients into tied/untied `tok_emb.grad_f32`.
         unsafe {
-            gpu.launch_embedding_bwd(d_x.ptr(), input_ids_dev.ptr(), vocab, rows, d_model, emb_g_ptr)?;
+            gpu.launch_embedding_bwd(
+                d_x.ptr(),
+                input_ids_dev.ptr(),
+                vocab,
+                rows,
+                d_model,
+                emb_g_ptr,
+            )?;
         }
 
         Ok(valid_tokens)
@@ -4374,7 +4444,8 @@ impl CudaMonoTalker {
         for (sb, db) in self.blocks.iter().zip(dst.blocks.iter_mut()) {
             sb.sync_to_cpu(db)?;
         }
-        self.norm_f_weight.download_to_param(&mut dst.norm_f_weight)?;
+        self.norm_f_weight
+            .download_to_param(&mut dst.norm_f_weight)?;
         self.lm_head.download_to_param(&mut dst.lm_head)
     }
 
@@ -4665,12 +4736,14 @@ impl CudaCrossDecoderBlock {
     }
 
     fn sync_to_cpu(&self, dst: &mut CrossDecoderBlock) -> Result<()> {
-        self.self_attn_norm.download_to_param(&mut dst.self_attn_norm)?;
+        self.self_attn_norm
+            .download_to_param(&mut dst.self_attn_norm)?;
         self.self_q_proj.download_to_param(&mut dst.self_q_proj)?;
         self.self_k_proj.download_to_param(&mut dst.self_k_proj)?;
         self.self_v_proj.download_to_param(&mut dst.self_v_proj)?;
         self.self_o_proj.download_to_param(&mut dst.self_o_proj)?;
-        self.cross_attn_norm.download_to_param(&mut dst.cross_attn_norm)?;
+        self.cross_attn_norm
+            .download_to_param(&mut dst.cross_attn_norm)?;
         self.cross_q_proj.download_to_param(&mut dst.cross_q_proj)?;
         self.cross_k_proj.download_to_param(&mut dst.cross_k_proj)?;
         self.cross_v_proj.download_to_param(&mut dst.cross_v_proj)?;
@@ -4748,7 +4821,8 @@ impl CudaCrossDecoderBlock {
         let self_inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), q_rows)?;
         // SAFETY: Save input and apply self-attention RMSNorm.
         unsafe {
-            gpu.stream.memcpy_d2d_async(x_in_saved.ptr(), x_in.ptr(), qn * 2)?;
+            gpu.stream
+                .memcpy_d2d_async(x_in_saved.ptr(), x_in.ptr(), qn * 2)?;
             gpu.launch_rmsnorm_fwd(
                 x_in.ptr(),
                 self.self_attn_norm.f32_master.ptr(),
@@ -4764,9 +4838,27 @@ impl CudaCrossDecoderBlock {
         let sq = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let sk = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let sv = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
-        linear_fwd_bf16(gpu, self_norm_out.ptr(), &self.self_q_proj, q_rows, sq.ptr())?;
-        linear_fwd_bf16(gpu, self_norm_out.ptr(), &self.self_k_proj, q_rows, sk.ptr())?;
-        linear_fwd_bf16(gpu, self_norm_out.ptr(), &self.self_v_proj, q_rows, sv.ptr())?;
+        linear_fwd_bf16(
+            gpu,
+            self_norm_out.ptr(),
+            &self.self_q_proj,
+            q_rows,
+            sq.ptr(),
+        )?;
+        linear_fwd_bf16(
+            gpu,
+            self_norm_out.ptr(),
+            &self.self_k_proj,
+            q_rows,
+            sk.ptr(),
+        )?;
+        linear_fwd_bf16(
+            gpu,
+            self_norm_out.ptr(),
+            &self.self_v_proj,
+            q_rows,
+            sv.ptr(),
+        )?;
 
         let self_q_rot = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let self_k_rot = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
@@ -4820,11 +4912,24 @@ impl CudaCrossDecoderBlock {
                 self_attn_bhsd.ptr(),
                 self_lse.ptr(),
             )?;
-            gpu.launch_bhsd_to_bshd_bf16(self_attn_bhsd.ptr(), b, h, t_q, hd, self_attn_bshd.ptr())?;
+            gpu.launch_bhsd_to_bshd_bf16(
+                self_attn_bhsd.ptr(),
+                b,
+                h,
+                t_q,
+                hd,
+                self_attn_bshd.ptr(),
+            )?;
         }
 
         let self_o = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
-        linear_fwd_bf16(gpu, self_attn_bshd.ptr(), &self.self_o_proj, q_rows, self_o.ptr())?;
+        linear_fwd_bf16(
+            gpu,
+            self_attn_bshd.ptr(),
+            &self.self_o_proj,
+            q_rows,
+            self_o.ptr(),
+        )?;
         let x_after_self = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let cross_norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let cross_inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), q_rows)?;
@@ -4846,7 +4951,13 @@ impl CudaCrossDecoderBlock {
         let cq = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let ck = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
         let cv = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), kvn)?;
-        linear_fwd_bf16(gpu, cross_norm_out.ptr(), &self.cross_q_proj, q_rows, cq.ptr())?;
+        linear_fwd_bf16(
+            gpu,
+            cross_norm_out.ptr(),
+            &self.cross_q_proj,
+            q_rows,
+            cq.ptr(),
+        )?;
         linear_fwd_bf16(gpu, h_lat.ptr(), &self.cross_k_proj, kv_rows, ck.ptr())?;
         linear_fwd_bf16(gpu, h_lat.ptr(), &self.cross_v_proj, kv_rows, cv.ptr())?;
 
@@ -4885,7 +4996,13 @@ impl CudaCrossDecoderBlock {
         }
 
         let cross_o = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
-        linear_fwd_bf16(gpu, cross_attn_bshd.ptr(), &self.cross_o_proj, q_rows, cross_o.ptr())?;
+        linear_fwd_bf16(
+            gpu,
+            cross_attn_bshd.ptr(),
+            &self.cross_o_proj,
+            q_rows,
+            cross_o.ptr(),
+        )?;
         let x_after_cross = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let mlp_norm_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         let mlp_inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), q_rows)?;
@@ -4914,7 +5031,13 @@ impl CudaCrossDecoderBlock {
         unsafe {
             gpu.launch_swiglu_fwd(gate.ptr(), up.ptr(), q_ff_n, swiglu_out.ptr())?;
         }
-        linear_fwd_bf16(gpu, swiglu_out.ptr(), &self.down_proj, q_rows, mlp_out.ptr())?;
+        linear_fwd_bf16(
+            gpu,
+            swiglu_out.ptr(),
+            &self.down_proj,
+            q_rows,
+            mlp_out.ptr(),
+        )?;
 
         let x_out = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), qn)?;
         // SAFETY: Final residual add.
@@ -5296,9 +5419,14 @@ impl CudaDualTalker {
             None => None,
         };
         let enc_len = cpu.cfg.ctx_len.max(cpu.cfg.latent_steps);
-        let enc_rope = CudaRopeTables::new(&gpu.stream, enc_len, head_dim, cpu.cfg.rope_theta as f32)?;
-        let dec_rope =
-            CudaRopeTables::new(&gpu.stream, cpu.cfg.ctx_len, head_dim, cpu.cfg.rope_theta as f32)?;
+        let enc_rope =
+            CudaRopeTables::new(&gpu.stream, enc_len, head_dim, cpu.cfg.rope_theta as f32)?;
+        let dec_rope = CudaRopeTables::new(
+            &gpu.stream,
+            cpu.cfg.ctx_len,
+            head_dim,
+            cpu.cfg.rope_theta as f32,
+        )?;
         let zero_norm_dw = DeviceBuf::alloc_zeroed(Rc::clone(&gpu.stream), cpu.cfg.d_model)?;
         Ok(Self {
             cfg: cpu.cfg.clone(),
@@ -5321,10 +5449,15 @@ impl CudaDualTalker {
         }
         self.enc_norm_weight
             .download_to_param(&mut dst.enc_norm_weight)?;
-        for (sb, db) in self.decoder_blocks.iter().zip(dst.decoder_blocks.iter_mut()) {
+        for (sb, db) in self
+            .decoder_blocks
+            .iter()
+            .zip(dst.decoder_blocks.iter_mut())
+        {
             sb.sync_to_cpu(db)?;
         }
-        self.norm_f_weight.download_to_param(&mut dst.norm_f_weight)?;
+        self.norm_f_weight
+            .download_to_param(&mut dst.norm_f_weight)?;
         if let (Some(slh), Some(dlh)) = (&self.lm_head, &mut dst.lm_head) {
             slh.download_to_param(dlh)?;
         }
@@ -5726,7 +5859,14 @@ impl CudaDualTalker {
                     drop_offset,
                 )?;
             }
-            gpu.launch_embedding_bwd(d_x.ptr(), ctx_ids_dev.ptr(), vocab, q_rows, d_model, emb_g_ptr)?;
+            gpu.launch_embedding_bwd(
+                d_x.ptr(),
+                ctx_ids_dev.ptr(),
+                vocab,
+                q_rows,
+                d_model,
+                emb_g_ptr,
+            )?;
         }
 
         // LatentEncoder backward

@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 
-use crate::backend::{build_rope_tables, Backend};
+use crate::backend::{Backend, build_rope_tables};
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
 use crate::io::safetensors::TensorData;
 use crate::losses::cross_entropy::chunked_cross_entropy_fwd_bwd;
 use crate::model::{
-    check_exact_keys, get_rope_tables, linear_bwd, linear_fwd, Param, TalkerOutput,
-    TransformerBlock,
+    Param, TalkerOutput, TransformerBlock, check_exact_keys, get_rope_tables, linear_bwd,
+    linear_fwd,
 };
 use crate::rng::ChaCha20Rng;
 
@@ -43,7 +43,12 @@ impl MonoTalker {
             )?);
         }
         let norm_f_weight = Param::ones("norm_f.weight", vec![cfg.d_model])?;
-        let lm_head = Param::normal("lm_head.weight", vec![cfg.vocab_size, cfg.d_model], std, rng)?;
+        let lm_head = Param::normal(
+            "lm_head.weight",
+            vec![cfg.vocab_size, cfg.d_model],
+            std,
+            rng,
+        )?;
 
         let rope_max_len = cfg.ctx_len.max(cfg.latent_steps);
         let (rope_cos, rope_sin) = build_rope_tables(rope_max_len, head_dim, cfg.rope_theta as f32);
@@ -143,7 +148,11 @@ impl MonoTalker {
     }
 
     pub fn load_safetensors(&mut self, state: &BTreeMap<String, TensorData>) -> Result<()> {
-        let expected: Vec<String> = self.all_params().into_iter().map(|p| p.name.clone()).collect();
+        let expected: Vec<String> = self
+            .all_params()
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect();
         let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
         check_exact_keys("MonoTalker", &expected_refs, state)?;
         for p in self.all_params_mut() {

@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
 use crate::io::safetensors::TensorData;
-use crate::model::reasoner::JEPAReasoner;
 use crate::model::Param;
+use crate::model::reasoner::JEPAReasoner;
 use crate::rng::ChaCha20Rng;
 
 /// Low-rank adapter matching `jepa_lab.model.lora.LoRALinear`.
@@ -53,9 +53,9 @@ impl LoRALinear {
 
         // kaiming_uniform_(a = sqrt(5), mode = "fan_in") == U(-1/sqrt(fan_in), +1/sqrt(fan_in)).
         let bound = 1.0f32 / (in_features as f32).sqrt();
-        let a_numel = rank.checked_mul(in_features).ok_or_else(|| {
-            AppError::InvalidInput("LoRA lora_a shape overflow".to_string())
-        })?;
+        let a_numel = rank
+            .checked_mul(in_features)
+            .ok_or_else(|| AppError::InvalidInput("LoRA lora_a shape overflow".to_string()))?;
         let mut a_data = Vec::with_capacity(a_numel);
         for _ in 0..a_numel {
             let u = rng.next_f32() * 2.0 - 1.0;
@@ -190,9 +190,9 @@ impl LoRAAdapter {
             block_attn.push([q, k, v, o]);
         }
 
-        let pred_hidden = d_model.checked_mul(2).ok_or_else(|| {
-            AppError::InvalidInput("predictor hidden dim overflow".to_string())
-        })?;
+        let pred_hidden = d_model
+            .checked_mul(2)
+            .ok_or_else(|| AppError::InvalidInput("predictor hidden dim overflow".to_string()))?;
         let predictor_fc1 = LoRALinear::new(
             "predictor.fc1",
             d_model,
@@ -236,7 +236,10 @@ impl LoRAAdapter {
         })
     }
 
-    pub(crate) fn block_lora(&self, layer_idx: usize) -> Option<(&LoRALinear, &LoRALinear, &LoRALinear, &LoRALinear)> {
+    pub(crate) fn block_lora(
+        &self,
+        layer_idx: usize,
+    ) -> Option<(&LoRALinear, &LoRALinear, &LoRALinear, &LoRALinear)> {
         if layer_idx < self.start_layer {
             return None;
         }
@@ -247,7 +250,12 @@ impl LoRAAdapter {
     pub(crate) fn block_lora_mut(
         &mut self,
         layer_idx: usize,
-    ) -> Option<(&mut LoRALinear, &mut LoRALinear, &mut LoRALinear, &mut LoRALinear)> {
+    ) -> Option<(
+        &mut LoRALinear,
+        &mut LoRALinear,
+        &mut LoRALinear,
+        &mut LoRALinear,
+    )> {
         if layer_idx < self.start_layer {
             return None;
         }
@@ -384,13 +392,13 @@ impl LoRAAdapter {
         }
 
         for l in self.all_linears_mut() {
-            let td_a = state.get(&l.lora_a.name).ok_or_else(|| {
-                AppError::Format(format!("missing LoRA key '{}'", l.lora_a.name))
-            })?;
+            let td_a = state
+                .get(&l.lora_a.name)
+                .ok_or_else(|| AppError::Format(format!("missing LoRA key '{}'", l.lora_a.name)))?;
             l.lora_a.load_from_tensor(td_a)?;
-            let td_b = state.get(&l.lora_b.name).ok_or_else(|| {
-                AppError::Format(format!("missing LoRA key '{}'", l.lora_b.name))
-            })?;
+            let td_b = state
+                .get(&l.lora_b.name)
+                .ok_or_else(|| AppError::Format(format!("missing LoRA key '{}'", l.lora_b.name)))?;
             l.lora_b.load_from_tensor(td_b)?;
         }
         Ok(())
@@ -414,7 +422,8 @@ impl LoRAAdapter {
         }
         self.predictor_fc1.merge_into(&mut reasoner.predictor_fc1)?;
         self.predictor_fc2.merge_into(&mut reasoner.predictor_fc2)?;
-        self.latent_in_proj.merge_into(&mut reasoner.latent_in_proj_proj)?;
+        self.latent_in_proj
+            .merge_into(&mut reasoner.latent_in_proj_proj)?;
         Ok(())
     }
 }

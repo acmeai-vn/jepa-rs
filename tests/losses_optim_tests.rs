@@ -1,15 +1,15 @@
+use jepa_rs::ChaCha20Rng;
 use jepa_rs::backend::Tensor;
 use jepa_rs::losses::cross_entropy::chunked_cross_entropy_fwd_bwd;
 use jepa_rs::losses::infonce::{adaptive_avg_pool1d_varlen_fwd, infonce_fwd_bwd};
 use jepa_rs::losses::sigreg::sigreg_fwd_bwd;
 use jepa_rs::losses::sst::{cosine_sst_fwd_bwd, latent_anchor_fwd_bwd};
 use jepa_rs::losses::vicreg::vicreg_unif_fwd_bwd;
-use jepa_rs::optim::adamw::{adamw_step, clip_grad_norm, AdamWState, ParamGroupMeta};
+use jepa_rs::optim::adamw::{AdamWState, ParamGroupMeta, adamw_step, clip_grad_norm};
 use jepa_rs::optim::ema::ema_update_backbone;
 use jepa_rs::optim::schedule::{
     cosine_ema_momentum, cosine_lr_multiplier, warm_resume_lr_multiplier,
 };
-use jepa_rs::ChaCha20Rng;
 
 const FD_EPS: f32 = 1e-3;
 const FD_TOL: f32 = 1e-3;
@@ -64,10 +64,17 @@ fn test_cosine_sst_and_latent_anchor_gradcheck() {
     assert!(loss.is_finite() && mean_cos.is_finite());
     assert!((loss - 4.0 * (1.0 - mean_cos)).abs() < 1e-6);
     let mut x = pred_data.clone();
-    check_fd("cosine_sst_unmasked", &mut x, d_pred.as_slice(), FD_EPS, FD_TOL, |buf| {
-        let p = Tensor::from_vec(shape.clone(), buf.to_vec()).unwrap();
-        cosine_sst_fwd_bwd(&p, &tgt, None, 4.0).0
-    });
+    check_fd(
+        "cosine_sst_unmasked",
+        &mut x,
+        d_pred.as_slice(),
+        FD_EPS,
+        FD_TOL,
+        |buf| {
+            let p = Tensor::from_vec(shape.clone(), buf.to_vec()).unwrap();
+            cosine_sst_fwd_bwd(&p, &tgt, None, 4.0).0
+        },
+    );
 
     // Masked SST
     let mask = [true, false, true, false, true, true];
@@ -75,19 +82,33 @@ fn test_cosine_sst_and_latent_anchor_gradcheck() {
     assert!(mloss.is_finite() && mcos.is_finite());
     assert!((mloss - 3.5 * (1.0 - mcos)).abs() < 1e-6);
     let mut mx = pred_data.clone();
-    check_fd("cosine_sst_masked", &mut mx, md_pred.as_slice(), FD_EPS, FD_TOL, |buf| {
-        let p = Tensor::from_vec(shape.clone(), buf.to_vec()).unwrap();
-        cosine_sst_fwd_bwd(&p, &tgt, Some(&mask), 3.5).0
-    });
+    check_fd(
+        "cosine_sst_masked",
+        &mut mx,
+        md_pred.as_slice(),
+        FD_EPS,
+        FD_TOL,
+        |buf| {
+            let p = Tensor::from_vec(shape.clone(), buf.to_vec()).unwrap();
+            cosine_sst_fwd_bwd(&p, &tgt, Some(&mask), 3.5).0
+        },
+    );
 
     // Latent anchor (k = 1.0)
     let (aloss, d_lat) = latent_anchor_fwd_bwd(&pred, &tgt);
     assert!((aloss - (1.0 - mean_cos)).abs() < 1e-6);
     let mut ax = pred_data;
-    check_fd("latent_anchor", &mut ax, d_lat.as_slice(), FD_EPS, FD_TOL, |buf| {
-        let p = Tensor::from_vec(shape.clone(), buf.to_vec()).unwrap();
-        latent_anchor_fwd_bwd(&p, &tgt).0
-    });
+    check_fd(
+        "latent_anchor",
+        &mut ax,
+        d_lat.as_slice(),
+        FD_EPS,
+        FD_TOL,
+        |buf| {
+            let p = Tensor::from_vec(shape.clone(), buf.to_vec()).unwrap();
+            latent_anchor_fwd_bwd(&p, &tgt).0
+        },
+    );
 }
 
 #[test]
@@ -96,7 +117,9 @@ fn test_sigreg_gradcheck_and_mask() {
     let n_samples = 6;
     let dim = 4;
     let num_slices = 5;
-    let z: Vec<f32> = (0..n_samples * dim).map(|_| rng.next_normal_f32() * 0.4).collect();
+    let z: Vec<f32> = (0..n_samples * dim)
+        .map(|_| rng.next_normal_f32() * 0.4)
+        .collect();
     // Unnormalized dirs to verify internal column normalization.
     let dirs: Vec<f32> = (0..dim * num_slices)
         .map(|_| rng.next_normal_f32() * 2.3)
@@ -110,7 +133,8 @@ fn test_sigreg_gradcheck_and_mask() {
     });
 
     let mask = [true, false, true, true, false, true];
-    let (mloss, mgrad) = sigreg_fwd_bwd(&z, n_samples, dim, Some(&mask), &dirs, num_slices, 17, 3.0);
+    let (mloss, mgrad) =
+        sigreg_fwd_bwd(&z, n_samples, dim, Some(&mask), &dirs, num_slices, 17, 3.0);
     assert!(mloss > 0.0 && mloss.is_finite());
     let mut mx = z;
     check_fd("sigreg_masked", &mut mx, &mgrad, FD_EPS, FD_TOL, |buf| {
@@ -119,8 +143,16 @@ fn test_sigreg_gradcheck_and_mask() {
 
     // < 2 valid tokens returns (0.0, zeros).
     let mask_one = [false, false, true, false, false, false];
-    let (zloss, zgrad) =
-        sigreg_fwd_bwd(&mx, n_samples, dim, Some(&mask_one), &dirs, num_slices, 17, 3.0);
+    let (zloss, zgrad) = sigreg_fwd_bwd(
+        &mx,
+        n_samples,
+        dim,
+        Some(&mask_one),
+        &dirs,
+        num_slices,
+        17,
+        3.0,
+    );
     assert_eq!(zloss, 0.0);
     assert!(zgrad.iter().all(|&g| g == 0.0));
 }
@@ -146,9 +178,18 @@ fn test_vicreg_unif_gradcheck_and_stride_cap() {
     let (loss_var_only, _) = vicreg_unif_fwd_bwd(&z, n_samples, dim, None, lv, 0.0, 0.0);
     let (loss_cov_only, _) = vicreg_unif_fwd_bwd(&z, n_samples, dim, None, 0.0, lc, 0.0);
     let (loss_unif_only, _) = vicreg_unif_fwd_bwd(&z, n_samples, dim, None, 0.0, 0.0, lu);
-    assert!(loss_var_only > 0.0, "expected active var loss, got {loss_var_only}");
-    assert!(loss_cov_only > 0.0, "expected active cov loss, got {loss_cov_only}");
-    assert!(loss_unif_only > 0.0, "expected active unif loss, got {loss_unif_only}");
+    assert!(
+        loss_var_only > 0.0,
+        "expected active var loss, got {loss_var_only}"
+    );
+    assert!(
+        loss_cov_only > 0.0,
+        "expected active cov loss, got {loss_cov_only}"
+    );
+    assert!(
+        loss_unif_only > 0.0,
+        "expected active unif loss, got {loss_unif_only}"
+    );
 
     let (loss, grad) = vicreg_unif_fwd_bwd(&z, n_samples, dim, None, lv, lc, lu);
     assert!((loss - (loss_var_only + loss_cov_only + loss_unif_only)).abs() < 1e-6);
@@ -166,14 +207,21 @@ fn test_vicreg_unif_gradcheck_and_stride_cap() {
     let (mloss, mgrad) = vicreg_unif_fwd_bwd(&z, n_samples, dim, Some(&mask), lv, lc, lu);
     assert!(mloss > 0.0 && mloss.is_finite());
     let mut mx = z;
-    check_fd("vicreg_unif_masked", &mut mx, &mgrad, FD_EPS, FD_TOL, |buf| {
-        vicreg_unif_fwd_bwd(buf, n_samples, dim, Some(&mask), lv, lc, lu).0
-    });
+    check_fd(
+        "vicreg_unif_masked",
+        &mut mx,
+        &mgrad,
+        FD_EPS,
+        FD_TOL,
+        |buf| vicreg_unif_fwd_bwd(buf, n_samples, dim, Some(&mask), lv, lc, lu).0,
+    );
 
     // Stride cap check for n_samples > 512: matches exact 512 strided indices.
     let big_n = 520;
     let big_d = 4;
-    let big_z: Vec<f32> = (0..big_n * big_d).map(|_| rng.next_normal_f32() * 0.5).collect();
+    let big_z: Vec<f32> = (0..big_n * big_d)
+        .map(|_| rng.next_normal_f32() * 0.5)
+        .collect();
     let (big_loss, big_grad) = vicreg_unif_fwd_bwd(&big_z, big_n, big_d, None, 0.0, 0.0, 1.0);
 
     let mut sampled_mask = vec![false; big_n];
@@ -212,8 +260,12 @@ fn test_infonce_gradcheck_and_b1_zero() {
     let b = 4;
     let m = 3;
     let d = 5;
-    let p_rollout: Vec<f32> = (0..b * m * d).map(|_| rng.next_normal_f32() * 0.5).collect();
-    let z_chunks: Vec<f32> = (0..b * m * d).map(|_| rng.next_normal_f32() * 0.5).collect();
+    let p_rollout: Vec<f32> = (0..b * m * d)
+        .map(|_| rng.next_normal_f32() * 0.5)
+        .collect();
+    let z_chunks: Vec<f32> = (0..b * m * d)
+        .map(|_| rng.next_normal_f32() * 0.5)
+        .collect();
     let temp = 0.07;
 
     let (loss, grad) = infonce_fwd_bwd(&p_rollout, &z_chunks, b, m, d, temp);
@@ -251,9 +303,14 @@ fn test_chunked_cross_entropy_gradcheck() {
     assert_eq!(grad_c2, grad_c99);
 
     let mut x = logits;
-    check_fd("cross_entropy_ls", &mut x, &grad_c2, FD_EPS, FD_TOL, |buf| {
-        chunked_cross_entropy_fwd_bwd(buf, &targets, vocab_size, smoothing, 2).0
-    });
+    check_fd(
+        "cross_entropy_ls",
+        &mut x,
+        &grad_c2,
+        FD_EPS,
+        FD_TOL,
+        |buf| chunked_cross_entropy_fwd_bwd(buf, &targets, vocab_size, smoothing, 2).0,
+    );
 
     // Ignored rows must have exact zero grads.
     for &t in &[1usize, 4usize] {
@@ -266,7 +323,9 @@ fn test_chunked_cross_entropy_gradcheck() {
 #[test]
 fn test_ce_all_ignored_targets_returns_zero() {
     let vocab_size = 6;
-    let logits = vec![1.0, -2.0, 3.0, 0.5, -0.5, 2.0, 4.0, 1.0, -3.0, 2.0, 0.0, -1.0];
+    let logits = vec![
+        1.0, -2.0, 3.0, 0.5, -0.5, 2.0, 4.0, 1.0, -3.0, 2.0, 0.0, -1.0,
+    ];
     let targets = [-100, -100];
     let (loss, valid_count, grad) =
         chunked_cross_entropy_fwd_bwd(&logits, &targets, vocab_size, 0.05, 4);
@@ -282,14 +341,20 @@ fn test_ce_extreme_logits_stable() {
     let logits = vec![
         80.0, -80.0, -80.0, -80.0, // correct is +80
         -80.0, 80.0, -80.0, -80.0, // correct is -80
-        80.0, 80.0, -80.0, 80.0,   // ignored
+        80.0, 80.0, -80.0, 80.0, // ignored
     ];
     let targets = [0, 0, -100];
     let (loss, valid_count, grad) =
         chunked_cross_entropy_fwd_bwd(&logits, &targets, vocab_size, 0.05, 2);
     assert_eq!(valid_count, 2);
-    assert!(loss.is_finite() && loss > 0.0, "expected finite positive loss, got {loss}");
-    assert!(grad.iter().all(|g| g.is_finite()), "non-finite grad in {grad:?}");
+    assert!(
+        loss.is_finite() && loss > 0.0,
+        "expected finite positive loss, got {loss}"
+    );
+    assert!(
+        grad.iter().all(|g| g.is_finite()),
+        "non-finite grad in {grad:?}"
+    );
     for v in 0..vocab_size {
         assert_eq!(grad[2 * vocab_size + v], 0.0);
     }
@@ -324,7 +389,8 @@ fn test_sigreg_vicreg_collapsed_vectors_finite() {
     assert!(z_sr_loss.is_finite());
     assert!(z_sr_grad.iter().all(|g| g.is_finite()));
 
-    let (z_vr_loss, z_vr_grad) = vicreg_unif_fwd_bwd(&z_zero, n_samples, dim, None, 0.05, 0.01, 0.1);
+    let (z_vr_loss, z_vr_grad) =
+        vicreg_unif_fwd_bwd(&z_zero, n_samples, dim, None, 0.05, 0.01, 0.1);
     assert!(z_vr_loss.is_finite());
     assert!(z_vr_grad.iter().all(|g| g.is_finite()));
 }
@@ -383,12 +449,16 @@ fn test_varlen_pool_and_masked_sst_ignore_padding() {
     let shape = vec![2, 2, 3];
     let pred_a = Tensor::from_vec(
         shape.clone(),
-        vec![0.2, 0.3, -0.4, 1.0, 2.0, 3.0, -0.5, 0.6, 0.1, 4.0, -5.0, 6.0],
+        vec![
+            0.2, 0.3, -0.4, 1.0, 2.0, 3.0, -0.5, 0.6, 0.1, 4.0, -5.0, 6.0,
+        ],
     )
     .unwrap();
     let tgt_a = Tensor::from_vec(
         shape.clone(),
-        vec![0.5, -0.2, 0.7, -1.0, 9.0, 2.0, 0.3, 0.4, -0.8, 7.0, 8.0, -9.0],
+        vec![
+            0.5, -0.2, 0.7, -1.0, 9.0, 2.0, 0.3, 0.4, -0.8, 7.0, 8.0, -9.0,
+        ],
     )
     .unwrap();
     let mut pred_b_data = pred_a.data.clone();
@@ -456,15 +526,26 @@ fn test_rewarmup_lr_ramp_and_ema_skips_heads() {
     // Linear ramp inside (start_step, start_step + rewarmup_steps].
     let s1 = start + 1;
     let expected1 = cosine_lr_multiplier(s1, total, warmup, min_r) * (1.0 / rewarmup as f32);
-    assert!((warm_resume_lr_multiplier(s1, start, total, warmup, rewarmup, min_r) - expected1).abs() < 1e-6);
+    assert!(
+        (warm_resume_lr_multiplier(s1, start, total, warmup, rewarmup, min_r) - expected1).abs()
+            < 1e-6
+    );
 
     let smid = start + rewarmup / 2;
     let expected_mid = cosine_lr_multiplier(smid, total, warmup, min_r) * 0.5;
-    assert!((warm_resume_lr_multiplier(smid, start, total, warmup, rewarmup, min_r) - expected_mid).abs() < 1e-6);
+    assert!(
+        (warm_resume_lr_multiplier(smid, start, total, warmup, rewarmup, min_r) - expected_mid)
+            .abs()
+            < 1e-6
+    );
 
     let send = start + rewarmup;
     let expected_end = cosine_lr_multiplier(send, total, warmup, min_r);
-    assert!((warm_resume_lr_multiplier(send, start, total, warmup, rewarmup, min_r) - expected_end).abs() < 1e-6);
+    assert!(
+        (warm_resume_lr_multiplier(send, start, total, warmup, rewarmup, min_r) - expected_end)
+            .abs()
+            < 1e-6
+    );
     assert_eq!(
         warm_resume_lr_multiplier(send + 1, start, total, warmup, rewarmup, min_r),
         cosine_lr_multiplier(send + 1, total, warmup, min_r)
@@ -575,7 +656,8 @@ fn test_clip_grad_norm_and_adamw_step() {
             ref_m0[j] = 0.9 * ref_m0[j] + 0.1 * g;
             ref_v0[j] = 0.95 * ref_v0[j] + 0.05 * g * g;
             let denom = ref_v0[j].sqrt() / bc2s + 1e-8;
-            ref_p0[j] = (ref_p0[j] as f64 * (1.0 - lr0 * 0.1) - (lr0 / bc1) * (ref_m0[j] / denom)) as f32;
+            ref_p0[j] =
+                (ref_p0[j] as f64 * (1.0 - lr0 * 0.1) - (lr0 / bc1) * (ref_m0[j] / denom)) as f32;
             assert!((p0[j] - ref_p0[j]).abs() < 1e-7);
         }
         let g = grad1[0] as f64;

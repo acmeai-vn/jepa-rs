@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (CPU)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (CUDA bindings check-only)
+        env:
+          JEPA_CUDA_CHECK_ONLY: "1"
+        run: cargo clippy --features cuda --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test
+      - name: Run CPU self-test
+        run: cargo run -- self-test --device cpu
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (CUDA bindings check-only)
+        env:
+          JEPA_CUDA_CHECK_ONLY: "1"
+        run: cargo clippy --features cuda --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test

@@ -14,7 +14,7 @@ pub use reasoner::{JEPAReasoner, RolloutCache, RolloutOutput};
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::backend::{build_rope_tables, checked_numel, Backend};
+use crate::backend::{Backend, build_rope_tables, checked_numel};
 use crate::error::{AppError, Result};
 use crate::io::safetensors::{DType, TensorData};
 use crate::rng::ChaCha20Rng;
@@ -198,7 +198,8 @@ pub(crate) fn bshd_to_bhsd(src: &[f32], b: usize, t: usize, h: usize, hd: usize,
             let s_row = (bi * t + ti) * d_model;
             for hi in 0..h {
                 let d_row = ((bi * h + hi) * t + ti) * hd;
-                dst[d_row..d_row + hd].copy_from_slice(&src[s_row + hi * hd..s_row + (hi + 1) * hd]);
+                dst[d_row..d_row + hd]
+                    .copy_from_slice(&src[s_row + hi * hd..s_row + (hi + 1) * hd]);
             }
         }
     }
@@ -211,7 +212,8 @@ pub(crate) fn bhsd_to_bshd(src: &[f32], b: usize, t: usize, h: usize, hd: usize,
             let d_row = (bi * t + ti) * d_model;
             for hi in 0..h {
                 let s_row = ((bi * h + hi) * t + ti) * hd;
-                dst[d_row + hi * hd..d_row + (hi + 1) * hd].copy_from_slice(&src[s_row..s_row + hd]);
+                dst[d_row + hi * hd..d_row + (hi + 1) * hd]
+                    .copy_from_slice(&src[s_row..s_row + hd]);
             }
         }
     }
@@ -296,9 +298,27 @@ pub(crate) fn linear_lora_fwd<B: Backend>(
     }
 
     let mut h = vec![0.0f32; rows * l.rank];
-    backend.gemm_fwd(&lora_in, &l.lora_a.data, &mut h, rows, l.rank, in_f, false, true)?;
+    backend.gemm_fwd(
+        &lora_in,
+        &l.lora_a.data,
+        &mut h,
+        rows,
+        l.rank,
+        in_f,
+        false,
+        true,
+    )?;
     let mut delta = vec![0.0f32; rows * out_f];
-    backend.gemm_fwd(&h, &l.lora_b.data, &mut delta, rows, out_f, l.rank, false, true)?;
+    backend.gemm_fwd(
+        &h,
+        &l.lora_b.data,
+        &mut delta,
+        rows,
+        out_f,
+        l.rank,
+        false,
+        true,
+    )?;
     for (o, &d) in out.iter_mut().zip(delta.iter()) {
         *o += l.scaling * d;
     }
@@ -336,21 +356,57 @@ pub(crate) fn linear_lora_bwd<B: Backend>(
 
     // d_B += d_delta^T @ h
     let mut tmp_db = vec![0.0f32; out_f * l.rank];
-    backend.gemm_fwd(&d_delta, &lc.h, &mut tmp_db, out_f, l.rank, rows, true, false)?;
+    backend.gemm_fwd(
+        &d_delta,
+        &lc.h,
+        &mut tmp_db,
+        out_f,
+        l.rank,
+        rows,
+        true,
+        false,
+    )?;
     add_inplace(&mut l.lora_b.grad, &tmp_db);
 
     // d_h = d_delta @ B
     let mut d_h = vec![0.0f32; rows * l.rank];
-    backend.gemm_fwd(&d_delta, &l.lora_b.data, &mut d_h, rows, l.rank, out_f, false, false)?;
+    backend.gemm_fwd(
+        &d_delta,
+        &l.lora_b.data,
+        &mut d_h,
+        rows,
+        l.rank,
+        out_f,
+        false,
+        false,
+    )?;
 
     // d_A += d_h^T @ lora_in
     let mut tmp_da = vec![0.0f32; l.rank * in_f];
-    backend.gemm_fwd(&d_h, &lc.lora_in, &mut tmp_da, l.rank, in_f, rows, true, false)?;
+    backend.gemm_fwd(
+        &d_h,
+        &lc.lora_in,
+        &mut tmp_da,
+        l.rank,
+        in_f,
+        rows,
+        true,
+        false,
+    )?;
     add_inplace(&mut l.lora_a.grad, &tmp_da);
 
     // d_lora_in = d_h @ A
     let mut d_lora_in = vec![0.0f32; rows * in_f];
-    backend.gemm_fwd(&d_h, &l.lora_a.data, &mut d_lora_in, rows, in_f, l.rank, false, false)?;
+    backend.gemm_fwd(
+        &d_h,
+        &l.lora_a.data,
+        &mut d_lora_in,
+        rows,
+        in_f,
+        l.rank,
+        false,
+        false,
+    )?;
 
     if lc.had_dropout {
         let mut d_x_lora = vec![0.0f32; rows * in_f];
@@ -428,14 +484,49 @@ impl TransformerBlock {
         let std = 0.02f32;
         Ok(Self {
             attn_norm: Param::ones(format!("{prefix}.attn_norm.weight"), vec![d_model])?,
-            q_proj: Param::normal(format!("{prefix}.attn.q_proj.weight"), vec![d_model, d_model], std, rng)?,
-            k_proj: Param::normal(format!("{prefix}.attn.k_proj.weight"), vec![d_model, d_model], std, rng)?,
-            v_proj: Param::normal(format!("{prefix}.attn.v_proj.weight"), vec![d_model, d_model], std, rng)?,
-            o_proj: Param::normal(format!("{prefix}.attn.o_proj.weight"), vec![d_model, d_model], resid_std, rng)?,
+            q_proj: Param::normal(
+                format!("{prefix}.attn.q_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            k_proj: Param::normal(
+                format!("{prefix}.attn.k_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            v_proj: Param::normal(
+                format!("{prefix}.attn.v_proj.weight"),
+                vec![d_model, d_model],
+                std,
+                rng,
+            )?,
+            o_proj: Param::normal(
+                format!("{prefix}.attn.o_proj.weight"),
+                vec![d_model, d_model],
+                resid_std,
+                rng,
+            )?,
             mlp_norm: Param::ones(format!("{prefix}.mlp_norm.weight"), vec![d_model])?,
-            gate_proj: Param::normal(format!("{prefix}.mlp.gate_proj.weight"), vec![d_ff, d_model], std, rng)?,
-            up_proj: Param::normal(format!("{prefix}.mlp.up_proj.weight"), vec![d_ff, d_model], std, rng)?,
-            down_proj: Param::normal(format!("{prefix}.mlp.down_proj.weight"), vec![d_model, d_ff], resid_std, rng)?,
+            gate_proj: Param::normal(
+                format!("{prefix}.mlp.gate_proj.weight"),
+                vec![d_ff, d_model],
+                std,
+                rng,
+            )?,
+            up_proj: Param::normal(
+                format!("{prefix}.mlp.up_proj.weight"),
+                vec![d_ff, d_model],
+                std,
+                rng,
+            )?,
+            down_proj: Param::normal(
+                format!("{prefix}.mlp.down_proj.weight"),
+                vec![d_model, d_ff],
+                resid_std,
+                rng,
+            )?,
         })
     }
 
@@ -668,7 +759,12 @@ impl TransformerBlock {
         extra_dk_bhsd: Option<&[f32]>,
         extra_dv_bhsd: Option<&[f32]>,
         accum_base_grad: bool,
-        mut lora_qkv_o: Option<(&mut LoRALinear, &mut LoRALinear, &mut LoRALinear, &mut LoRALinear)>,
+        mut lora_qkv_o: Option<(
+            &mut LoRALinear,
+            &mut LoRALinear,
+            &mut LoRALinear,
+            &mut LoRALinear,
+        )>,
     ) -> Result<Vec<f32>> {
         let d_model = h * hd;
         let rows = b * t;
@@ -926,10 +1022,7 @@ mod tests {
         let mut model = JEPAReasoner::new_phase2_sst(&cfg, &mut rng).unwrap();
 
         // Row 0: t0=5, rk=2 (slots 5..7); Row 1: t0=3, rk=4 (slots 3..7, overlapping prefill t_max=5!).
-        let ids = vec![
-            1, 2, 3, 4, 5,
-            6, 7, 8, 99, 99,
-        ];
+        let ids = vec![1, 2, 3, 4, 5, 6, 7, 8, 99, 99];
         let valid_lens = vec![5usize, 3usize];
         let t0s = vec![5usize, 3usize];
         let rollout_ks = vec![2usize, 4usize];
@@ -943,7 +1036,17 @@ mod tests {
         let eval_loss = |m: &JEPAReasoner| -> f32 {
             let (out, _) = m
                 .prefill_and_rollout_fwd_cached(
-                    &backend, &ids, 2, 5, &valid_lens, &t0s, &rollout_ks, true, None, false, None,
+                    &backend,
+                    &ids,
+                    2,
+                    5,
+                    &valid_lens,
+                    &t0s,
+                    &rollout_ks,
+                    true,
+                    None,
+                    false,
+                    None,
                 )
                 .unwrap();
             let zm = out.z_mid_rollout.as_ref().unwrap();
@@ -953,7 +1056,17 @@ mod tests {
         model.zero_grad();
         let (_, cache) = model
             .prefill_and_rollout_fwd_cached(
-                &backend, &ids, 2, 5, &valid_lens, &t0s, &rollout_ks, true, None, false, None,
+                &backend,
+                &ids,
+                2,
+                5,
+                &valid_lens,
+                &t0s,
+                &rollout_ks,
+                true,
+                None,
+                false,
+                None,
             )
             .unwrap();
         model
@@ -1054,7 +1167,17 @@ mod tests {
         lora.merge_into_reasoner(&mut merged).unwrap();
         let (out_merged, _) = merged
             .prefill_and_rollout_fwd_cached(
-                &backend, &ids, 2, 3, &valid_lens, &t0s, &rollout_ks, true, None, false, None,
+                &backend,
+                &ids,
+                2,
+                3,
+                &valid_lens,
+                &t0s,
+                &rollout_ks,
+                true,
+                None,
+                false,
+                None,
             )
             .unwrap();
         let max_diff = out_lora
@@ -1063,7 +1186,10 @@ mod tests {
             .zip(out_merged.p_rollout.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(max_diff < 1e-5, "LoRA forward vs merged mismatch: {max_diff}");
+        assert!(
+            max_diff < 1e-5,
+            "LoRA forward vs merged mismatch: {max_diff}"
+        );
 
         // Backward populates LoRA grads while leaving base grads strictly zero.
         reasoner.zero_grad();
@@ -1082,7 +1208,10 @@ mod tests {
             .unwrap();
         for (name, g) in reasoner.named_grads() {
             let max_abs = g.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-            assert_eq!(max_abs, 0.0, "base param {name} must stay frozen when LoRA active");
+            assert_eq!(
+                max_abs, 0.0,
+                "base param {name} must stay frozen when LoRA active"
+            );
         }
 
         let eps = 1e-3f32;
@@ -1152,7 +1281,15 @@ mod tests {
         let mut d_lat_mono = vec![0.0f32; latents.len()];
         mono.zero_grad();
         let mono_out = mono
-            .forward_bwd(&backend, &latents, 2, 4, &mono_targets, 3, Some(&mut d_lat_mono))
+            .forward_bwd(
+                &backend,
+                &latents,
+                2,
+                4,
+                &mono_targets,
+                3,
+                Some(&mut d_lat_mono),
+            )
             .unwrap();
         assert_eq!(mono_out.valid_tokens, 4);
         let eps = 1e-3f32;
@@ -1161,8 +1298,14 @@ mod tests {
         let mut lm = latents.clone();
         lm[2] -= eps;
         let mut m_tmp = mono.clone();
-        let fp = m_tmp.forward_bwd(&backend, &lp, 2, 4, &mono_targets, 3, None).unwrap().loss;
-        let fm = m_tmp.forward_bwd(&backend, &lm, 2, 4, &mono_targets, 3, None).unwrap().loss;
+        let fp = m_tmp
+            .forward_bwd(&backend, &lp, 2, 4, &mono_targets, 3, None)
+            .unwrap()
+            .loss;
+        let fm = m_tmp
+            .forward_bwd(&backend, &lm, 2, 4, &mono_targets, 3, None)
+            .unwrap()
+            .loss;
         let fd_lat = (fp - fm) / (2.0 * eps);
         assert!(
             (d_lat_mono[2] - fd_lat).abs() < 2e-3,
@@ -1174,7 +1317,9 @@ mod tests {
         let mut dual = DualTalker::new(&cfg, &mut rng).unwrap();
         let ctx_ids = vec![1u32, 2, 3, 4, 5, 2, 6, 7, 8, 9]; // [2, 5]
         let dual_targets = vec![-100i32, -100, 4, 5, 6, -100, 8, 9, 10, -100];
-        let prompt_mask = vec![true, true, false, false, false, true, false, false, false, false];
+        let prompt_mask = vec![
+            true, true, false, false, false, true, false, false, false, false,
+        ];
         let mut d_lat_dual = vec![0.0f32; latents.len()];
         dual.zero_grad();
         let eval_out = dual
@@ -1216,11 +1361,39 @@ mod tests {
 
         let mut d_tmp = dual.clone();
         let dfp = d_tmp
-            .forward_bwd(&backend, &ctx_ids, 2, 5, &lp, 4, &dual_targets, Some(&prompt_mask), 0.0, 0.0, false, None, None)
+            .forward_bwd(
+                &backend,
+                &ctx_ids,
+                2,
+                5,
+                &lp,
+                4,
+                &dual_targets,
+                Some(&prompt_mask),
+                0.0,
+                0.0,
+                false,
+                None,
+                None,
+            )
             .unwrap()
             .loss;
         let dfm = d_tmp
-            .forward_bwd(&backend, &ctx_ids, 2, 5, &lm, 4, &dual_targets, Some(&prompt_mask), 0.0, 0.0, false, None, None)
+            .forward_bwd(
+                &backend,
+                &ctx_ids,
+                2,
+                5,
+                &lm,
+                4,
+                &dual_targets,
+                Some(&prompt_mask),
+                0.0,
+                0.0,
+                false,
+                None,
+                None,
+            )
             .unwrap()
             .loss;
         let fd_dual_lat = (dfp - dfm) / (2.0 * eps);
@@ -1236,11 +1409,39 @@ mod tests {
             let mut dm = dual.clone();
             dm.tok_emb.data[2 * cfg.d_model + 1] -= eps;
             let p_l = dp
-                .forward_bwd(&backend, &ctx_ids, 2, 5, &latents, 4, &dual_targets, Some(&prompt_mask), 0.0, 0.0, false, None, None)
+                .forward_bwd(
+                    &backend,
+                    &ctx_ids,
+                    2,
+                    5,
+                    &latents,
+                    4,
+                    &dual_targets,
+                    Some(&prompt_mask),
+                    0.0,
+                    0.0,
+                    false,
+                    None,
+                    None,
+                )
                 .unwrap()
                 .loss;
             let m_l = dm
-                .forward_bwd(&backend, &ctx_ids, 2, 5, &latents, 4, &dual_targets, Some(&prompt_mask), 0.0, 0.0, false, None, None)
+                .forward_bwd(
+                    &backend,
+                    &ctx_ids,
+                    2,
+                    5,
+                    &latents,
+                    4,
+                    &dual_targets,
+                    Some(&prompt_mask),
+                    0.0,
+                    0.0,
+                    false,
+                    None,
+                    None,
+                )
                 .unwrap()
                 .loss;
             (p_l - m_l) / (2.0 * eps)
@@ -1288,7 +1489,16 @@ mod tests {
         // 1. encode_latents_bwd rejects too-short and too-long d_z without mutating grads.
         let enc_ids = vec![1u32, 2, 3, 4, 5, 6]; // [2, 3]
         let (_, enc_cache) = model
-            .forward_encode_latents_with_cache(&backend, &enc_ids, 2, 3, Some(&[3, 2]), None, false, None)
+            .forward_encode_latents_with_cache(
+                &backend,
+                &enc_ids,
+                2,
+                3,
+                Some(&[3, 2]),
+                None,
+                false,
+                None,
+            )
             .unwrap();
         let enc_expected = 2 * 3 * d;
         for bad_len in [enc_expected - 1, enc_expected + 1] {

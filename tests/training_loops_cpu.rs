@@ -5,30 +5,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use jepa_rs::backend::CpuBackend;
 use jepa_rs::config::ExperimentConfig;
-use jepa_rs::io::checkpoint::{
-    load_checkpoint, load_warm_resume_weights, save_checkpoint_atomic,
-};
-use jepa_rs::io::json::{parse_json, JsonValue};
+use jepa_rs::io::checkpoint::{load_checkpoint, load_warm_resume_weights, save_checkpoint_atomic};
+use jepa_rs::io::json::{JsonValue, parse_json};
 use jepa_rs::io::qa_pack::{
     JBIN_MAGIC, JBIN_VERSION, KIND_MONO_PROBE, KIND_QA_ALIGN, KIND_QA_DUAL, KIND_QA_SST,
 };
-use jepa_rs::io::safetensors::{read_safetensors, write_safetensors_atomic, DType, TensorData};
+use jepa_rs::io::safetensors::{DType, TensorData, read_safetensors, write_safetensors_atomic};
 use jepa_rs::model::{DualTalker, JEPAReasoner, MonoTalker};
 use jepa_rs::optim::schedule::cosine_lr_multiplier;
 use jepa_rs::rng::ChaCha20Rng;
 use jepa_rs::train::collapse::compute_collapse_metrics;
-use jepa_rs::train::dual::{run_dual, DualArgs};
-use jepa_rs::train::mono::{run_mono, MonoArgs};
-use jepa_rs::train::phase2::{run_phase2, Phase2Args};
+use jepa_rs::train::dual::{DualArgs, run_dual};
+use jepa_rs::train::mono::{MonoArgs, run_mono};
+use jepa_rs::train::phase2::{Phase2Args, run_phase2};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
     let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "jepa_rs_t6_{prefix}_{}_{seq}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("jepa_rs_t6_{prefix}_{}_{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -302,16 +298,24 @@ fn test_phase2_mixed_rollout_k0_and_answer_align_decreases_loss() {
     let init_state = init_reasoner.to_safetensors().unwrap();
 
     let backbone_diff_tgt_vs_init = max_abs_diff(
-        &target_state["blocks.0.attn.q_proj.weight"].to_f32_vec().unwrap(),
-        &init_state["blocks.0.attn.q_proj.weight"].to_f32_vec().unwrap(),
+        &target_state["blocks.0.attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
+        &init_state["blocks.0.attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
     );
     assert!(
         backbone_diff_tgt_vs_init > 1e-6,
         "EMA target backbone should have updated from init"
     );
     let backbone_diff_tgt_vs_online = max_abs_diff(
-        &target_state["blocks.0.attn.q_proj.weight"].to_f32_vec().unwrap(),
-        &online_state["blocks.0.attn.q_proj.weight"].to_f32_vec().unwrap(),
+        &target_state["blocks.0.attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
+        &online_state["blocks.0.attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
     );
     assert!(
         backbone_diff_tgt_vs_online > 1e-6,
@@ -328,8 +332,12 @@ fn test_phase2_mixed_rollout_k0_and_answer_align_decreases_loss() {
         "EMA must NOT update predictor.fc1.weight, got diff={pred_diff}"
     );
     let in_proj_diff = max_abs_diff(
-        &target_state["latent_in_proj.proj.weight"].to_f32_vec().unwrap(),
-        &init_state["latent_in_proj.proj.weight"].to_f32_vec().unwrap(),
+        &target_state["latent_in_proj.proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
+        &init_state["latent_in_proj.proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
     );
     assert!(
         in_proj_diff == 0.0,
@@ -352,15 +360,27 @@ fn test_phase2_mixed_rollout_k0_and_answer_align_decreases_loss() {
         let loss = rec.get("train_loss").and_then(JsonValue::as_f64).unwrap();
         assert!(loss.is_finite(), "non-finite train_loss: {loss}");
         let std_d = rec.get("std_per_dim").and_then(JsonValue::as_f64).unwrap();
-        let cos_p = rec.get("avg_pairwise_cos").and_then(JsonValue::as_f64).unwrap();
-        let eff_r = rec.get("effective_rank").and_then(JsonValue::as_f64).unwrap();
+        let cos_p = rec
+            .get("avg_pairwise_cos")
+            .and_then(JsonValue::as_f64)
+            .unwrap();
+        let eff_r = rec
+            .get("effective_rank")
+            .and_then(JsonValue::as_f64)
+            .unwrap();
         assert!(std_d.is_finite() && cos_p.is_finite() && eff_r.is_finite());
     }
     assert!(saw_p2a && saw_p2b);
 
     // Verify loss decreased in Phase 2b mixed batch run (step 5 vs step 8).
-    let loss_p2b_start = metrics[4].get("train_loss").and_then(JsonValue::as_f64).unwrap();
-    let loss_p2b_end = metrics[7].get("train_loss").and_then(JsonValue::as_f64).unwrap();
+    let loss_p2b_start = metrics[4]
+        .get("train_loss")
+        .and_then(JsonValue::as_f64)
+        .unwrap();
+    let loss_p2b_end = metrics[7]
+        .get("train_loss")
+        .and_then(JsonValue::as_f64)
+        .unwrap();
     assert!(
         loss_p2b_end < loss_p2b_start,
         "expected Phase 2b loss to decrease: start={loss_p2b_start}, end={loss_p2b_end}"
@@ -368,13 +388,14 @@ fn test_phase2_mixed_rollout_k0_and_answer_align_decreases_loss() {
 
     // Also sanity-check standalone collapse metrics helper.
     let z = vec![
-        1.0f32, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     let cm = compute_collapse_metrics(&z, 4, 4).unwrap();
-    assert!((cm.effective_rank - 4.0).abs() < 1e-4, "expected rank 4, got {}", cm.effective_rank);
+    assert!(
+        (cm.effective_rank - 4.0).abs() < 1e-4,
+        "expected rank 4, got {}",
+        cm.effective_rank
+    );
     assert!(cm.avg_pairwise_cos.abs() < 1e-4);
     assert!(!cm.collapsed_warning);
 
@@ -450,18 +471,48 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
     write_qa_dual_jbin(
         &qa_train_path,
         &[
-            (vec![3, 8, 9, 6], vec![3, 8, 9, 10, 11], vec![-100, -100, 10, 11, 2], 3),
-            (vec![3, 10, 6], vec![3, 10, 12, 13], vec![-100, 12, 13, 2], 2),
-            (vec![3, 11, 12, 13, 6], vec![3, 11, 12, 13], vec![-100, -100, -100, -100], 4),
-            (vec![3, 14, 6], vec![3, 14, 15, 8, 9, 10], vec![-100, 15, 8, 9, 10, 2], 2),
+            (
+                vec![3, 8, 9, 6],
+                vec![3, 8, 9, 10, 11],
+                vec![-100, -100, 10, 11, 2],
+                3,
+            ),
+            (
+                vec![3, 10, 6],
+                vec![3, 10, 12, 13],
+                vec![-100, 12, 13, 2],
+                2,
+            ),
+            (
+                vec![3, 11, 12, 13, 6],
+                vec![3, 11, 12, 13],
+                vec![-100, -100, -100, -100],
+                4,
+            ),
+            (
+                vec![3, 14, 6],
+                vec![3, 14, 15, 8, 9, 10],
+                vec![-100, 15, 8, 9, 10, 2],
+                2,
+            ),
         ],
     );
     let qa_val_path = dir.join("qa_val.jbin");
     write_qa_dual_jbin(
         &qa_val_path,
         &[
-            (vec![3, 9, 10, 6], vec![3, 9, 10, 11, 12], vec![-100, -100, 11, 12, 2], 3),
-            (vec![3, 12, 6], vec![3, 12, 13, 14], vec![-100, 13, 14, 2], 2),
+            (
+                vec![3, 9, 10, 6],
+                vec![3, 9, 10, 11, 12],
+                vec![-100, -100, 11, 12, 2],
+                3,
+            ),
+            (
+                vec![3, 12, 6],
+                vec![3, 12, 13, 14],
+                vec![-100, 13, 14, 2],
+                2,
+            ),
         ],
     );
 
@@ -487,7 +538,12 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
         &backend,
     )
     .unwrap();
-    assert!(dual_ckpt_dir.join("latest").join("optimizer.safetensors").is_file());
+    assert!(
+        dual_ckpt_dir
+            .join("latest")
+            .join("optimizer.safetensors")
+            .is_file()
+    );
 
     // Resume into full 4 + 4 run.
     let dual_out = run_dual(
@@ -528,19 +584,30 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
     assert!(adapted_path.is_file());
     let adapted_state = read_safetensors(&adapted_path).unwrap();
     for key in adapted_state.keys() {
-        assert!(!key.contains("lora_"), "unexpected lora_ key in adapted reasoner: {key}");
+        assert!(
+            !key.contains("lora_"),
+            "unexpected lora_ key in adapted reasoner: {key}"
+        );
     }
-    let mut adapted_loaded = JEPAReasoner::new_phase2_sst(&cfg.model, &mut ChaCha20Rng::new(4)).unwrap();
+    let mut adapted_loaded =
+        JEPAReasoner::new_phase2_sst(&cfg.model, &mut ChaCha20Rng::new(4)).unwrap();
     adapted_loaded.load_safetensors(&adapted_state).unwrap();
 
     // Top layer (blocks.1) was LoRA-injected and should differ; bottom layer (blocks.0) untouched.
     let blk0_diff = max_abs_diff(
-        &adapted_state["blocks.0.attn.q_proj.weight"].to_f32_vec().unwrap(),
+        &adapted_state["blocks.0.attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
         &p2_orig["blocks.0.attn.q_proj.weight"].to_f32_vec().unwrap(),
     );
-    assert_eq!(blk0_diff, 0.0, "blocks.0 must remain unchanged with top_n_layers=1");
+    assert_eq!(
+        blk0_diff, 0.0,
+        "blocks.0 must remain unchanged with top_n_layers=1"
+    );
     let blk1_diff = max_abs_diff(
-        &adapted_state["blocks.1.attn.q_proj.weight"].to_f32_vec().unwrap(),
+        &adapted_state["blocks.1.attn.q_proj.weight"]
+            .to_f32_vec()
+            .unwrap(),
         &p2_orig["blocks.1.attn.q_proj.weight"].to_f32_vec().unwrap(),
     );
     let pred_diff = max_abs_diff(
@@ -553,7 +620,12 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
     );
 
     // Verify best_val/extra_tensors.safetensors holds LoRA weights and val_loss was logged.
-    let best_extra = read_safetensors(&dual_ckpt_dir.join("best_val").join("extra_tensors.safetensors")).unwrap();
+    let best_extra = read_safetensors(
+        &dual_ckpt_dir
+            .join("best_val")
+            .join("extra_tensors.safetensors"),
+    )
+    .unwrap();
     assert!(best_extra.keys().any(|k| k.contains("lora_a")));
     assert!(best_extra.keys().any(|k| k.contains("lora_b")));
 
@@ -561,13 +633,24 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
         &fs::read_to_string(dual_ckpt_dir.join("latest").join("train_state.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(latest_state.get("step").and_then(JsonValue::as_f64), Some(8.0));
-    assert!(latest_state.get("val_loss").and_then(JsonValue::as_f64).unwrap().is_finite());
-    assert!(latest_state
-        .get("best_s3b_val_loss")
-        .and_then(JsonValue::as_f64)
-        .unwrap()
-        .is_finite());
+    assert_eq!(
+        latest_state.get("step").and_then(JsonValue::as_f64),
+        Some(8.0)
+    );
+    assert!(
+        latest_state
+            .get("val_loss")
+            .and_then(JsonValue::as_f64)
+            .unwrap()
+            .is_finite()
+    );
+    assert!(
+        latest_state
+            .get("best_s3b_val_loss")
+            .and_then(JsonValue::as_f64)
+            .unwrap()
+            .is_finite()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -579,7 +662,11 @@ fn test_checkpoint_rotation_stale_tmp_and_warm_resume() {
     fs::create_dir_all(ckpt_dir.join("latest")).unwrap();
     fs::create_dir_all(ckpt_dir.join("step_10")).unwrap();
     fs::write(ckpt_dir.join("step_10").join("train_state.json"), "{}").unwrap();
-    fs::write(ckpt_dir.join("latest").join(".model.safetensors.123.tmp"), b"stale").unwrap();
+    fs::write(
+        ckpt_dir.join("latest").join(".model.safetensors.123.tmp"),
+        b"stale",
+    )
+    .unwrap();
     fs::write(ckpt_dir.join(".model.safetensors.999.tmp"), b"stale").unwrap();
 
     let mut model_t = BTreeMap::new();
@@ -629,13 +716,30 @@ fn test_checkpoint_rotation_stale_tmp_and_warm_resume() {
         .collect();
     entries.sort();
     assert_eq!(entries, vec!["best_val".to_string(), "latest".to_string()]);
-    assert!(!ckpt_dir.join("latest").join(".model.safetensors.123.tmp").exists());
+    assert!(
+        !ckpt_dir
+            .join("latest")
+            .join(".model.safetensors.123.tmp")
+            .exists()
+    );
 
     let loaded = load_checkpoint(&ckpt_dir, "latest").unwrap();
-    assert_eq!(loaded.model["w"].to_f32_vec().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-    assert_eq!(loaded.optimizer.unwrap()["w.m"].to_f32_vec().unwrap(), vec![0.1, 0.2, 0.3, 0.4]);
-    assert_eq!(loaded.extra.unwrap()["e"].to_f32_vec().unwrap(), vec![5.0, 6.0]);
-    assert_eq!(loaded.state.get("step").and_then(JsonValue::as_f64), Some(12.0));
+    assert_eq!(
+        loaded.model["w"].to_f32_vec().unwrap(),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
+    assert_eq!(
+        loaded.optimizer.unwrap()["w.m"].to_f32_vec().unwrap(),
+        vec![0.1, 0.2, 0.3, 0.4]
+    );
+    assert_eq!(
+        loaded.extra.unwrap()["e"].to_f32_vec().unwrap(),
+        vec![5.0, 6.0]
+    );
+    assert_eq!(
+        loaded.state.get("step").and_then(JsonValue::as_f64),
+        Some(12.0)
+    );
 
     // Create synthetic Python-style latest/ directory (no optimizer.safetensors, step=40, best_val_loss=2.5).
     let cfg = tiny_config();
@@ -648,7 +752,8 @@ fn test_checkpoint_rotation_stale_tmp_and_warm_resume() {
     write_synthetic_phase1(&p1_path, &cfg, 19);
 
     let mut r = JEPAReasoner::new_phase2_sst(&cfg.model, &mut ChaCha20Rng::new(21)).unwrap();
-    r.load_phase1_state_dict(&read_safetensors(&p1_path).unwrap()).unwrap();
+    r.load_phase1_state_dict(&read_safetensors(&p1_path).unwrap())
+        .unwrap();
     let py_tensors = r.to_safetensors().unwrap();
     // Negate target's norm_f.rms_norm.weight so initial cosine ~ -1 and train_loss ~ 8 > 2.5.
     let mut py_target_tensors = py_tensors.clone();
@@ -666,8 +771,11 @@ fn test_checkpoint_rotation_stale_tmp_and_warm_resume() {
     let py_latest = dir.join("py_latest");
     fs::create_dir_all(&py_latest).unwrap();
     write_safetensors_atomic(&py_latest.join("model.safetensors"), &py_tensors).unwrap();
-    write_safetensors_atomic(&py_latest.join("extra_tensors.safetensors"), &py_target_tensors)
-        .unwrap();
+    write_safetensors_atomic(
+        &py_latest.join("extra_tensors.safetensors"),
+        &py_target_tensors,
+    )
+    .unwrap();
     fs::write(
         py_latest.join("train_state.json"),
         r#"{"phase":"phase2a","step":40,"ema_step":40,"best_val_loss":2.5}"#,
@@ -725,14 +833,29 @@ fn test_checkpoint_rotation_stale_tmp_and_warm_resume() {
     let mult_41 = step_41.get("lr_mult").and_then(JsonValue::as_f64).unwrap();
     let mult_42 = step_42.get("lr_mult").and_then(JsonValue::as_f64).unwrap();
     let mult_43 = step_43.get("lr_mult").and_then(JsonValue::as_f64).unwrap();
-    assert!((mult_41 - base_41 * (1.0 / 50.0)).abs() < 1e-6, "mult_41={mult_41}");
-    assert!((mult_42 - base_42 * (2.0 / 50.0)).abs() < 1e-6, "mult_42={mult_42}");
-    assert!((mult_43 - base_43 * (3.0 / 50.0)).abs() < 1e-6, "mult_43={mult_43}");
+    assert!(
+        (mult_41 - base_41 * (1.0 / 50.0)).abs() < 1e-6,
+        "mult_41={mult_41}"
+    );
+    assert!(
+        (mult_42 - base_42 * (2.0 / 50.0)).abs() < 1e-6,
+        "mult_42={mult_42}"
+    );
+    assert!(
+        (mult_43 - base_43 * (3.0 / 50.0)).abs() < 1e-6,
+        "mult_43={mult_43}"
+    );
     assert!(mult_41 < mult_42 && mult_42 < mult_43);
 
     // Verify best_val_loss = 2.5 from Python train_state.json was preserved (loss > 2.5 with cosine_k=4).
-    let best_after = step_41.get("best_val_loss").and_then(JsonValue::as_f64).unwrap();
-    assert_eq!(best_after, 2.5, "expected best_val_loss 2.5 preserved, got {best_after}");
+    let best_after = step_41
+        .get("best_val_loss")
+        .and_then(JsonValue::as_f64)
+        .unwrap();
+    assert_eq!(
+        best_after, 2.5,
+        "expected best_val_loss 2.5 preserved, got {best_after}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -785,8 +908,14 @@ fn test_phase2_resume_guard_rejects_latest_without_optimizer() {
         msg.contains("--warm-resume-weights"),
         "expected error message to instruct --warm-resume-weights, got: {msg}"
     );
-    assert_eq!(fs::read_to_string(latest_dir.join("train_state.json")).unwrap(), state_json);
-    assert_eq!(fs::read(&sentinel_path).unwrap(), b"sentinel-python-weights");
+    assert_eq!(
+        fs::read_to_string(latest_dir.join("train_state.json")).unwrap(),
+        state_json
+    );
+    assert_eq!(
+        fs::read(&sentinel_path).unwrap(),
+        b"sentinel-python-weights"
+    );
     assert!(!latest_dir.join("optimizer.safetensors").exists());
 
     let _ = fs::remove_dir_all(&dir);
@@ -929,8 +1058,18 @@ fn test_v3_1_configs_param_groups_freeze_and_cpu_loops() {
     write_qa_dual_jbin(
         &qa_train_path,
         &[
-            (vec![3, 8, 9, 6], vec![3, 8, 9, 10, 11], vec![-100, -100, 10, 11, 2], 3),
-            (vec![3, 10, 6], vec![3, 10, 12, 13], vec![-100, 12, 13, 2], 2),
+            (
+                vec![3, 8, 9, 6],
+                vec![3, 8, 9, 10, 11],
+                vec![-100, -100, 10, 11, 2],
+                3,
+            ),
+            (
+                vec![3, 10, 6],
+                vec![3, 10, 12, 13],
+                vec![-100, 12, 13, 2],
+                2,
+            ),
         ],
     );
     let qa_val_path = dir.join("qa_val.jbin");
@@ -960,7 +1099,11 @@ fn test_v3_1_configs_param_groups_freeze_and_cpu_loops() {
     )
     .unwrap();
     assert!(dual_out.is_file());
-    assert!(dir.join("ckpt_dual").join("reasoner_adapted.safetensors").is_file());
+    assert!(
+        dir.join("ckpt_dual")
+            .join("reasoner_adapted.safetensors")
+            .is_file()
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -984,7 +1127,7 @@ impl Drop for TempDirGuard {
 
 #[test]
 fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
-    use jepa_rs::train::phase1::{run_phase1, Phase1Args};
+    use jepa_rs::train::phase1::{Phase1Args, run_phase1};
 
     let guard = TempDirGuard::new("full_4stage");
     let dir = guard.path();
@@ -1030,8 +1173,18 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
     .unwrap();
     assert_eq!(p1_out_2, p1_ckpt_dir.join("reasoner_phase1.safetensors"));
     assert!(p1_out_2.is_file());
-    assert!(p1_ckpt_dir.join("latest").join("optimizer.safetensors").is_file());
-    assert!(p1_ckpt_dir.join("best_val").join("model.safetensors").is_file());
+    assert!(
+        p1_ckpt_dir
+            .join("latest")
+            .join("optimizer.safetensors")
+            .is_file()
+    );
+    assert!(
+        p1_ckpt_dir
+            .join("best_val")
+            .join("model.safetensors")
+            .is_file()
+    );
 
     let p1_sd = read_safetensors(&p1_out_2).unwrap();
     assert!(p1_sd.contains_key("lm_head.weight"));
@@ -1042,7 +1195,10 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
     assert_eq!(metrics_2.len(), 2);
     for rec in &metrics_2 {
         let vl = rec.get("val_loss").and_then(JsonValue::as_f64).unwrap();
-        assert!(vl.is_finite(), "expected finite partial-tail val_loss, got {vl}");
+        assert!(
+            vl.is_finite(),
+            "expected finite partial-tail val_loss, got {vl}"
+        );
     }
     let state_2 = parse_json(
         &fs::read_to_string(p1_ckpt_dir.join("latest").join("train_state.json")).unwrap(),
@@ -1075,11 +1231,20 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
     assert_eq!(state_4.get("step").and_then(JsonValue::as_f64), Some(4.0));
     let metrics_4 = read_metrics_jsonl(&p1_ckpt_dir.join("metrics.jsonl"));
     assert_eq!(metrics_4.len(), 4);
-    assert_eq!(metrics_4[2].get("step").and_then(JsonValue::as_f64), Some(3.0));
-    assert_eq!(metrics_4[3].get("step").and_then(JsonValue::as_f64), Some(4.0));
+    assert_eq!(
+        metrics_4[2].get("step").and_then(JsonValue::as_f64),
+        Some(3.0)
+    );
+    assert_eq!(
+        metrics_4[3].get("step").and_then(JsonValue::as_f64),
+        Some(4.0)
+    );
     for rec in &metrics_4 {
         let vl = rec.get("val_loss").and_then(JsonValue::as_f64).unwrap();
-        assert!(vl.is_finite(), "expected finite val_loss after resume, got {vl}");
+        assert!(
+            vl.is_finite(),
+            "expected finite val_loss after resume, got {vl}"
+        );
     }
 
     // Resuming when total_steps == start_step is a safe no-op export.
@@ -1139,7 +1304,10 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
         &backend,
     )
     .unwrap();
-    assert_eq!(p2_out, dir.join("ckpt_p2").join("reasoner_phase2.safetensors"));
+    assert_eq!(
+        p2_out,
+        dir.join("ckpt_p2").join("reasoner_phase2.safetensors")
+    );
     assert!(p2_out.is_file());
 
     let mono_probe_path = dir.join("mono_probe.jbin");
@@ -1164,15 +1332,28 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
         &backend,
     )
     .unwrap();
-    assert_eq!(mono_out, dir.join("ckpt_mono").join("mono_talker.safetensors"));
+    assert_eq!(
+        mono_out,
+        dir.join("ckpt_mono").join("mono_talker.safetensors")
+    );
     assert!(mono_out.is_file());
 
     let qa_train_path = dir.join("qa_train.jbin");
     write_qa_dual_jbin(
         &qa_train_path,
         &[
-            (vec![3, 8, 9, 6], vec![3, 8, 9, 10, 11], vec![-100, -100, 10, 11, 2], 3),
-            (vec![3, 10, 6], vec![3, 10, 12, 13], vec![-100, 12, 13, 2], 2),
+            (
+                vec![3, 8, 9, 6],
+                vec![3, 8, 9, 10, 11],
+                vec![-100, -100, 10, 11, 2],
+                3,
+            ),
+            (
+                vec![3, 10, 6],
+                vec![3, 10, 12, 13],
+                vec![-100, 12, 13, 2],
+                2,
+            ),
         ],
     );
     let qa_val_path = dir.join("qa_val.jbin");

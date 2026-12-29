@@ -1,5 +1,5 @@
-use jepa_rs::backend::{build_rope_tables, Backend, CpuBackend, Tensor};
 use jepa_rs::ChaCha20Rng;
+use jepa_rs::backend::{Backend, CpuBackend, Tensor, build_rope_tables};
 
 const FD_EPS: f32 = 1e-3;
 const FD_TOL: f64 = 1e-3;
@@ -168,7 +168,11 @@ fn test_embedding_fwd_and_gradcheck() {
     let seed_grad = rand_vec(&mut rng, vocab * dim, 0.1);
     d_w.copy_from_slice(&seed_grad);
     backend.embedding_bwd(&u, &ids, dim, &mut d_w).unwrap();
-    let d_w_only: Vec<f32> = d_w.iter().zip(seed_grad.iter()).map(|(a, b)| a - b).collect();
+    let d_w_only: Vec<f32> = d_w
+        .iter()
+        .zip(seed_grad.iter())
+        .map(|(a, b)| a - b)
+        .collect();
 
     let num_w = finite_diff(&mut w, FD_EPS, |w_try| {
         let mut o = vec![0.0f32; ids.len() * dim];
@@ -178,7 +182,11 @@ fn test_embedding_fwd_and_gradcheck() {
     assert_close("embedding.dW", &d_w_only, &num_w, FD_TOL);
 
     let mut bad_out = vec![0.0f32; dim];
-    assert!(backend.embedding_fwd(&w, &[vocab as u32], dim, &mut bad_out).is_err());
+    assert!(
+        backend
+            .embedding_fwd(&w, &[vocab as u32], dim, &mut bad_out)
+            .is_err()
+    );
 }
 
 #[test]
@@ -326,7 +334,9 @@ fn test_hybridnorm_gradcheck() {
         let mut inv = vec![0.0f32; rows];
         let mut l2 = vec![0.0f32; rows];
         backend
-            .hybridnorm_fwd(x_try, &w, rows, dim, eps, &mut o, &mut ro, &mut inv, &mut l2)
+            .hybridnorm_fwd(
+                x_try, &w, rows, dim, eps, &mut o, &mut ro, &mut inv, &mut l2,
+            )
             .unwrap();
         dot_f64(&o, &u)
     });
@@ -336,7 +346,9 @@ fn test_hybridnorm_gradcheck() {
         let mut inv = vec![0.0f32; rows];
         let mut l2 = vec![0.0f32; rows];
         backend
-            .hybridnorm_fwd(&x, w_try, rows, dim, eps, &mut o, &mut ro, &mut inv, &mut l2)
+            .hybridnorm_fwd(
+                &x, w_try, rows, dim, eps, &mut o, &mut ro, &mut inv, &mut l2,
+            )
             .unwrap();
         dot_f64(&o, &u)
     });
@@ -634,23 +646,26 @@ fn test_attn_step_multistep_kv_cache_gradcheck() {
         .map(|_| rand_vec(&mut rng, b * h * hd, 0.5))
         .collect();
 
-    let run_rollout = |qs: &[Vec<f32>], kc: &[f32], vc: &[f32]| -> (Vec<Vec<f32>>, Vec<Vec<f32>>, f64) {
-        let mut outs = Vec::with_capacity(steps);
-        let mut lses = Vec::with_capacity(steps);
-        let mut loss = 0.0f64;
-        for s in 0..steps {
-            let pos: Vec<usize> = base_offsets.iter().map(|&p| p + s).collect();
-            let mut out_s = vec![0.0f32; b * h * hd];
-            let mut lse_s = vec![0.0f32; b * h];
-            backend
-                .attn_step_fwd(&qs[s], kc, vc, b, cache_cap, h, hd, &pos, &mut out_s, &mut lse_s)
-                .unwrap();
-            loss += dot_f64(&out_s, &u_steps[s]);
-            outs.push(out_s);
-            lses.push(lse_s);
-        }
-        (outs, lses, loss)
-    };
+    let run_rollout =
+        |qs: &[Vec<f32>], kc: &[f32], vc: &[f32]| -> (Vec<Vec<f32>>, Vec<Vec<f32>>, f64) {
+            let mut outs = Vec::with_capacity(steps);
+            let mut lses = Vec::with_capacity(steps);
+            let mut loss = 0.0f64;
+            for s in 0..steps {
+                let pos: Vec<usize> = base_offsets.iter().map(|&p| p + s).collect();
+                let mut out_s = vec![0.0f32; b * h * hd];
+                let mut lse_s = vec![0.0f32; b * h];
+                backend
+                    .attn_step_fwd(
+                        &qs[s], kc, vc, b, cache_cap, h, hd, &pos, &mut out_s, &mut lse_s,
+                    )
+                    .unwrap();
+                loss += dot_f64(&out_s, &u_steps[s]);
+                outs.push(out_s);
+                lses.push(lse_s);
+            }
+            (outs, lses, loss)
+        };
 
     let (outs, lses, _) = run_rollout(&q_steps, &k_cache, &v_cache);
 
@@ -788,10 +803,28 @@ fn test_varlen_padding_invariance() {
         let mut k_u = k_base.clone();
         let v_u = v_base.clone();
         backend
-            .rope_inplace_fwd(&mut q_u, &cos_tab, &sin_tab, &pos_offsets, b, t_unpad, h, hd)
+            .rope_inplace_fwd(
+                &mut q_u,
+                &cos_tab,
+                &sin_tab,
+                &pos_offsets,
+                b,
+                t_unpad,
+                h,
+                hd,
+            )
             .unwrap();
         backend
-            .rope_inplace_fwd(&mut k_u, &cos_tab, &sin_tab, &pos_offsets, b, t_unpad, h, hd)
+            .rope_inplace_fwd(
+                &mut k_u,
+                &cos_tab,
+                &sin_tab,
+                &pos_offsets,
+                b,
+                t_unpad,
+                h,
+                hd,
+            )
             .unwrap();
         let mut out_u = vec![0.0f32; b * h * t_unpad * hd];
         let mut lse_u = vec![0.0f32; b * h * t_unpad];
@@ -811,10 +844,28 @@ fn test_varlen_padding_invariance() {
             )
             .unwrap();
         backend
-            .rope_inplace_bwd(&mut dq_u, &cos_tab, &sin_tab, &pos_offsets, b, t_unpad, h, hd)
+            .rope_inplace_bwd(
+                &mut dq_u,
+                &cos_tab,
+                &sin_tab,
+                &pos_offsets,
+                b,
+                t_unpad,
+                h,
+                hd,
+            )
             .unwrap();
         backend
-            .rope_inplace_bwd(&mut dk_u, &cos_tab, &sin_tab, &pos_offsets, b, t_unpad, h, hd)
+            .rope_inplace_bwd(
+                &mut dk_u,
+                &cos_tab,
+                &sin_tab,
+                &pos_offsets,
+                b,
+                t_unpad,
+                h,
+                hd,
+            )
             .unwrap();
 
         // Padded run (garbage 9999.0 at positions 5..32 in q, k, v, AND d_out)
@@ -927,7 +978,20 @@ fn test_varlen_padding_invariance() {
     let mut lse = vec![0.0f32; b * h * t_pad];
     backend
         .attn_prefill_fwd(
-            &q, &k, &v, b, t_pad, h, hd, true, Some(&valid_lens), 0, None, None, &mut out, &mut lse,
+            &q,
+            &k,
+            &v,
+            b,
+            t_pad,
+            h,
+            hd,
+            true,
+            Some(&valid_lens),
+            0,
+            None,
+            None,
+            &mut out,
+            &mut lse,
         )
         .unwrap();
     let mut dq = vec![0.0f32; b * h * t_pad * hd];
@@ -935,7 +999,20 @@ fn test_varlen_padding_invariance() {
     let mut dv = vec![0.0f32; b * h * t_pad * hd];
     backend
         .attn_prefill_bwd(
-            &u, &q, &k, &v, &out, &lse, b, t_pad, h, hd, true, Some(&valid_lens), &mut dq, &mut dk,
+            &u,
+            &q,
+            &k,
+            &v,
+            &out,
+            &lse,
+            b,
+            t_pad,
+            h,
+            hd,
+            true,
+            Some(&valid_lens),
+            &mut dq,
+            &mut dk,
             &mut dv,
         )
         .unwrap();
@@ -988,12 +1065,30 @@ fn test_hybridnorm_near_zero_finite() {
             )
             .unwrap();
 
-        assert!(out.iter().all(|v| v.is_finite()), "fill={fill} out non-finite: {out:?}");
-        assert!(rms_out.iter().all(|v| v.is_finite()), "fill={fill} rms_out non-finite");
-        assert!(inv_rms.iter().all(|v| v.is_finite()), "fill={fill} inv_rms non-finite");
-        assert!(l2_norm.iter().all(|v| v.is_finite()), "fill={fill} l2_norm non-finite");
-        assert!(d_x.iter().all(|v| v.is_finite()), "fill={fill} d_x non-finite: {d_x:?}");
-        assert!(d_w.iter().all(|v| v.is_finite()), "fill={fill} d_w non-finite: {d_w:?}");
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "fill={fill} out non-finite: {out:?}"
+        );
+        assert!(
+            rms_out.iter().all(|v| v.is_finite()),
+            "fill={fill} rms_out non-finite"
+        );
+        assert!(
+            inv_rms.iter().all(|v| v.is_finite()),
+            "fill={fill} inv_rms non-finite"
+        );
+        assert!(
+            l2_norm.iter().all(|v| v.is_finite()),
+            "fill={fill} l2_norm non-finite"
+        );
+        assert!(
+            d_x.iter().all(|v| v.is_finite()),
+            "fill={fill} d_x non-finite: {d_x:?}"
+        );
+        assert!(
+            d_w.iter().all(|v| v.is_finite()),
+            "fill={fill} d_w non-finite: {d_w:?}"
+        );
     }
 }
 
@@ -1004,42 +1099,86 @@ fn test_backend_shape_and_input_validation() {
 
     // Odd head_dim
     let mut x = vec![0.0f32; 6];
-    assert!(backend
-        .rope_inplace_fwd(&mut x, &cos_tab, &sin_tab, &[0], 1, 2, 1, 3)
-        .is_err());
+    assert!(
+        backend
+            .rope_inplace_fwd(&mut x, &cos_tab, &sin_tab, &[0], 1, 2, 1, 3)
+            .is_err()
+    );
     // Out-of-bounds pos_offset + t
     let mut x4 = vec![0.0f32; 16];
-    assert!(backend
-        .rope_inplace_fwd(&mut x4, &cos_tab, &sin_tab, &[6], 1, 4, 1, 4)
-        .is_err());
+    assert!(
+        backend
+            .rope_inplace_fwd(&mut x4, &cos_tab, &sin_tab, &[6], 1, 4, 1, 4)
+            .is_err()
+    );
     // valid_len > t
     let q = vec![0.0f32; 16];
     let mut out = vec![0.0f32; 16];
     let mut lse = vec![0.0f32; 4];
-    assert!(backend
-        .attn_prefill_fwd(
-            &q, &q, &q, 1, 4, 1, 4, true, Some(&[5]), 0, None, None, &mut out, &mut lse
-        )
-        .is_err());
+    assert!(
+        backend
+            .attn_prefill_fwd(
+                &q,
+                &q,
+                &q,
+                1,
+                4,
+                1,
+                4,
+                true,
+                Some(&[5]),
+                0,
+                None,
+                None,
+                &mut out,
+                &mut lse
+            )
+            .is_err()
+    );
     // Mismatched k_cache / v_cache Option pairing
     let mut kc = vec![0.0f32; 16];
-    assert!(backend
-        .attn_prefill_fwd(
-            &q, &q, &q, 1, 4, 1, 4, true, None, 4, Some(&mut kc), None, &mut out, &mut lse
-        )
-        .is_err());
+    assert!(
+        backend
+            .attn_prefill_fwd(
+                &q,
+                &q,
+                &q,
+                1,
+                4,
+                1,
+                4,
+                true,
+                None,
+                4,
+                Some(&mut kc),
+                None,
+                &mut out,
+                &mut lse
+            )
+            .is_err()
+    );
     // pos_offset >= cache_cap
     let os = vec![0.0f32; 4];
     let mut ls = vec![0.0f32; 1];
-    assert!(backend
-        .attn_step_fwd(&os, &q, &q, 1, 4, 1, 4, &[4], &mut os.clone(), &mut ls)
-        .is_err());
+    assert!(
+        backend
+            .attn_step_fwd(&os, &q, &q, 1, 4, 1, 4, &[4], &mut os.clone(), &mut ls)
+            .is_err()
+    );
     // Invalid dropout p
     let mut m = vec![0u8; 4];
     let mut o = vec![0.0f32; 4];
     let mut rng = ChaCha20Rng::new(1);
-    assert!(backend.dropout_fwd(&os, 1.0, &mut m, &mut o, &mut rng).is_err());
-    assert!(backend.dropout_fwd(&os, -0.1, &mut m, &mut o, &mut rng).is_err());
+    assert!(
+        backend
+            .dropout_fwd(&os, 1.0, &mut m, &mut o, &mut rng)
+            .is_err()
+    );
+    assert!(
+        backend
+            .dropout_fwd(&os, -0.1, &mut m, &mut o, &mut rng)
+            .is_err()
+    );
 }
 
 #[test]
@@ -1112,7 +1251,10 @@ fn test_reasoner_phase1_tied_and_untied_gradcheck() {
                 .find(|(n, _)| *n == target_name)
                 .unwrap()
                 .1[idx] as f64;
-            assert!(ana_grad.is_finite(), "tie={tie_embeddings} {target_name}[{idx}] non-finite");
+            assert!(
+                ana_grad.is_finite(),
+                "tie={tie_embeddings} {target_name}[{idx}] non-finite"
+            );
 
             let mut m_plus = model.clone();
             m_plus

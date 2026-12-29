@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::backend::{build_rope_tables, Backend};
+use crate::backend::{Backend, build_rope_tables};
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
 use crate::io::safetensors::TensorData;
 use crate::model::lora::LoRAAdapter;
 use crate::model::{
-    add_inplace, check_exact_keys, compute_rms, get_rope_tables, linear_lora_bwd, linear_lora_fwd,
-    silu_bwd, silu_fwd, BlockPrefillCache, LoRALinearCache, Param, TransformerBlock,
+    BlockPrefillCache, LoRALinearCache, Param, TransformerBlock, add_inplace, check_exact_keys,
+    compute_rms, get_rope_tables, linear_lora_bwd, linear_lora_fwd, silu_bwd, silu_fwd,
 };
 use crate::rng::ChaCha20Rng;
 
@@ -149,7 +149,12 @@ impl JEPAReasoner {
         let resid_std = std / (2.0f64 * cfg.n_layers as f64).sqrt() as f32;
         let head_dim = cfg.d_model / cfg.n_heads;
 
-        let tok_emb = Param::normal("tok_emb.weight", vec![cfg.vocab_size, cfg.d_model], std, rng)?;
+        let tok_emb = Param::normal(
+            "tok_emb.weight",
+            vec![cfg.vocab_size, cfg.d_model],
+            std,
+            rng,
+        )?;
         let init_alpha = compute_rms(&tok_emb.data);
 
         let mut blocks = Vec::with_capacity(cfg.n_layers);
@@ -173,9 +178,10 @@ impl JEPAReasoner {
         let latent_in_proj_norm = Param::ones("latent_in_proj.norm.weight", vec![cfg.d_model])?;
         let latent_in_proj_alpha = Param::scalar("latent_in_proj.alpha", init_alpha);
 
-        let pred_hidden = cfg.d_model.checked_mul(2).ok_or_else(|| {
-            AppError::InvalidInput("predictor hidden dim overflow".to_string())
-        })?;
+        let pred_hidden = cfg
+            .d_model
+            .checked_mul(2)
+            .ok_or_else(|| AppError::InvalidInput("predictor hidden dim overflow".to_string()))?;
         let predictor_norm = Param::ones("predictor.norm.weight", vec![cfg.d_model])?;
         let predictor_fc1 = Param::normal(
             "predictor.fc1.weight",
@@ -310,7 +316,11 @@ impl JEPAReasoner {
     }
 
     pub fn load_safetensors(&mut self, state: &BTreeMap<String, TensorData>) -> Result<()> {
-        let expected: Vec<String> = self.all_params().into_iter().map(|p| p.name.clone()).collect();
+        let expected: Vec<String> = self
+            .all_params()
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect();
         let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
         check_exact_keys("JEPAReasoner(phase2_sst)", &expected_refs, state)?;
         for p in self.all_params_mut() {
@@ -349,7 +359,11 @@ impl JEPAReasoner {
             }
         }
         let expected_refs: Vec<&str> = expected_backbone.iter().map(String::as_str).collect();
-        check_exact_keys("JEPAReasoner::load_phase1_state_dict", &expected_refs, &remapped)?;
+        check_exact_keys(
+            "JEPAReasoner::load_phase1_state_dict",
+            &expected_refs,
+            &remapped,
+        )?;
 
         self.tok_emb.load_from_tensor(
             remapped
@@ -714,14 +728,7 @@ impl JEPAReasoner {
         seq_len: usize,
     ) -> Result<Vec<f32>> {
         let (out, _) = self.forward_encode_latents_with_cache(
-            backend,
-            input_ids,
-            batch_size,
-            seq_len,
-            None,
-            None,
-            false,
-            None,
+            backend, input_ids, batch_size, seq_len, None, None, false, None,
         )?;
         Ok(out)
     }
@@ -846,7 +853,8 @@ impl JEPAReasoner {
             }
         }
 
-        let mut d_x = self.hybrid_norm_bwd(backend, &d_z_masked, &cache.norm_f, rows, accum_base)?;
+        let mut d_x =
+            self.hybrid_norm_bwd(backend, &d_z_masked, &cache.norm_f, rows, accum_base)?;
         let mut rope_scratch = None;
         let (cos_tab, sin_tab) = get_rope_tables(
             self.rope_max_len,
@@ -979,7 +987,9 @@ impl JEPAReasoner {
                 got: vec![prefix_ids.len()],
             });
         }
-        if valid_lens.len() != batch_size || t0s.len() != batch_size || rollout_ks.len() != batch_size
+        if valid_lens.len() != batch_size
+            || t0s.len() != batch_size
+            || rollout_ks.len() != batch_size
         {
             return Err(AppError::InvalidInput(
                 "valid_lens, t0s, and rollout_ks must each have length batch_size".to_string(),
@@ -1096,7 +1106,8 @@ impl JEPAReasoner {
         for (bi, &t0) in t0s.iter().enumerate().take(batch_size) {
             let last_off = (bi * t_max + (t0 - 1)) * d_model;
             let dst_off = bi * d_model;
-            z_cur[dst_off..dst_off + d_model].copy_from_slice(&p_prefix[last_off..last_off + d_model]);
+            z_cur[dst_off..dst_off + d_model]
+                .copy_from_slice(&p_prefix[last_off..last_off + d_model]);
         }
 
         for s in 0..max_steps {
@@ -1215,8 +1226,7 @@ impl JEPAReasoner {
                         let dst = (bh * cache_cap + pos) * hd;
                         k_caches[layer_idx][dst..dst + hd]
                             .copy_from_slice(&k_step_rot[src..src + hd]);
-                        v_caches[layer_idx][dst..dst + hd]
-                            .copy_from_slice(&v_step[src..src + hd]);
+                        v_caches[layer_idx][dst..dst + hd].copy_from_slice(&v_step[src..src + hd]);
                     }
                 }
 
@@ -1264,12 +1274,30 @@ impl JEPAReasoner {
 
                 let mut gate = vec![0.0f32; batch_size * self.cfg.d_ff];
                 let mut up = vec![0.0f32; batch_size * self.cfg.d_ff];
-                crate::model::linear_fwd(backend, &mlp_norm_out, &blk.gate_proj, batch_size, &mut gate)?;
-                crate::model::linear_fwd(backend, &mlp_norm_out, &blk.up_proj, batch_size, &mut up)?;
+                crate::model::linear_fwd(
+                    backend,
+                    &mlp_norm_out,
+                    &blk.gate_proj,
+                    batch_size,
+                    &mut gate,
+                )?;
+                crate::model::linear_fwd(
+                    backend,
+                    &mlp_norm_out,
+                    &blk.up_proj,
+                    batch_size,
+                    &mut up,
+                )?;
                 let mut swiglu_out = vec![0.0f32; batch_size * self.cfg.d_ff];
                 backend.swiglu_fwd(&gate, &up, &mut swiglu_out)?;
                 let mut mlp_out = vec![0.0f32; batch_size * d_model];
-                crate::model::linear_fwd(backend, &swiglu_out, &blk.down_proj, batch_size, &mut mlp_out)?;
+                crate::model::linear_fwd(
+                    backend,
+                    &swiglu_out,
+                    &blk.down_proj,
+                    batch_size,
+                    &mut mlp_out,
+                )?;
 
                 h_step = x_mid.clone();
                 add_inplace(&mut h_step, &mlp_out);
@@ -1483,7 +1511,10 @@ impl JEPAReasoner {
                 for bi in 0..b {
                     if sc.active[bi] {
                         let src = (bi * max_steps + s) * d_model;
-                        add_inplace(&mut d_p_step[bi * d_model..(bi + 1) * d_model], &ext[src..src + d_model]);
+                        add_inplace(
+                            &mut d_p_step[bi * d_model..(bi + 1) * d_model],
+                            &ext[src..src + d_model],
+                        );
                     } else {
                         d_p_step[bi * d_model..(bi + 1) * d_model].fill(0.0);
                     }
@@ -1521,7 +1552,8 @@ impl JEPAReasoner {
                 }
             }
 
-            let mut d_h = self.hybrid_norm_bwd(backend, &d_z_enc_step, &sc.norm_f, b, accum_base)?;
+            let mut d_h =
+                self.hybrid_norm_bwd(backend, &d_z_enc_step, &sc.norm_f, b, accum_base)?;
             for bi in 0..b {
                 if !sc.active[bi] {
                     d_h[bi * d_model..(bi + 1) * d_model].fill(0.0);
@@ -1530,9 +1562,11 @@ impl JEPAReasoner {
 
             for layer_idx in (0..n_layers).rev() {
                 if cache.return_mid && layer_idx == cache.mid_idx {
-                    if let (Some(ext_mid), Some(hm), Some(zm_norm)) =
-                        (d_z_mid_rollout_ext, sc.h_mid.as_deref(), sc.z_mid_norm.as_deref())
-                    {
+                    if let (Some(ext_mid), Some(hm), Some(zm_norm)) = (
+                        d_z_mid_rollout_ext,
+                        sc.h_mid.as_deref(),
+                        sc.z_mid_norm.as_deref(),
+                    ) {
                         let mut d_zm = vec![0.0f32; b * d_model];
                         for bi in 0..b {
                             if sc.active[bi] {
@@ -1542,15 +1576,7 @@ impl JEPAReasoner {
                             }
                         }
                         let mut d_h_mid = vec![0.0f32; b * d_model];
-                        backend.l2_norm_bwd(
-                            &d_zm,
-                            hm,
-                            zm_norm,
-                            b,
-                            d_model,
-                            eps,
-                            &mut d_h_mid,
-                        )?;
+                        backend.l2_norm_bwd(&d_zm, hm, zm_norm, b, d_model, eps, &mut d_h_mid)?;
                         for bi in 0..b {
                             if sc.active[bi] {
                                 add_inplace(
@@ -1796,8 +1822,8 @@ impl JEPAReasoner {
 
         // 2. Prefill backward (combining KV-cache [0..t0s[b]] prefix slices only!)
         let prefix_rows = b * t_max;
-        let mut d_p_prefix = d_p_prefix_ext
-            .map_or_else(|| vec![0.0f32; prefix_rows * d_model], <[f32]>::to_vec);
+        let mut d_p_prefix =
+            d_p_prefix_ext.map_or_else(|| vec![0.0f32; prefix_rows * d_model], <[f32]>::to_vec);
         for bi in 0..b {
             if cache.t0s[bi] < t_max {
                 d_p_prefix[(bi * t_max + cache.t0s[bi]) * d_model..(bi + 1) * t_max * d_model]
@@ -1830,8 +1856,13 @@ impl JEPAReasoner {
             }
         }
 
-        let mut d_x =
-            self.hybrid_norm_bwd(backend, &d_z_enc_prefix, &cache.prefix_norm_f, prefix_rows, accum_base)?;
+        let mut d_x = self.hybrid_norm_bwd(
+            backend,
+            &d_z_enc_prefix,
+            &cache.prefix_norm_f,
+            prefix_rows,
+            accum_base,
+        )?;
         for bi in 0..b {
             if cache.t0s[bi] < t_max {
                 d_x[(bi * t_max + cache.t0s[bi]) * d_model..(bi + 1) * t_max * d_model].fill(0.0);

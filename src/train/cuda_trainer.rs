@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode, MetricSlot};
-use crate::backend::{estimate_dual_checkpointing, DeviceSpec};
+use crate::backend::{DeviceSpec, estimate_dual_checkpointing};
 use crate::config::ExperimentConfig;
 use crate::error::{AppError, Result};
 use crate::io::checkpoint::{
@@ -18,13 +18,13 @@ use crate::io::checkpoint::{
     load_warm_resume_weights, save_checkpoint_atomic,
 };
 use crate::io::json::JsonValue;
-use crate::io::memmap::{discover_train_shards, discover_val_shards, MemmapShardDataset};
+use crate::io::memmap::{MemmapShardDataset, discover_train_shards, discover_val_shards};
 use crate::io::qa_pack::{QaAlignRecord, QaDualRecord, QaSstRecord};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::model::cuda_model::{
-    ema_update_backbone_cuda, CudaAdamW, CudaDualTalker, CudaLoRAAdapter, CudaMonoTalker,
-    CudaParam, CudaReasoner, CudaReasonerPhase1,
+    CudaAdamW, CudaDualTalker, CudaLoRAAdapter, CudaMonoTalker, CudaParam, CudaReasoner,
+    CudaReasonerPhase1, ema_update_backbone_cuda,
 };
 use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker, ReasonerPhase1};
 use crate::optim::adamw::ParamGroupMeta;
@@ -32,24 +32,23 @@ use crate::optim::schedule::{
     cosine_ema_momentum, cosine_lr_multiplier, warm_resume_lr_multiplier,
 };
 use crate::rng::ChaCha20Rng;
-use crate::train::collapse::{compute_collapse_metrics, CollapseMetrics};
+use crate::train::collapse::{CollapseMetrics, compute_collapse_metrics};
 use crate::train::dual::{
-    load_filtered_qa_dual, pad_qa_dual_batch, resolve_dual_steps, DualArgs, CROSS_LR_SCALE,
-    LORA_DROPOUT, MAX_VAL_SAMPLES, MIN_LR_RATIO as DUAL_MIN_LR_RATIO, STAGE3B_LR_MULT,
+    CROSS_LR_SCALE, DualArgs, LORA_DROPOUT, MAX_VAL_SAMPLES, MIN_LR_RATIO as DUAL_MIN_LR_RATIO,
+    STAGE3B_LR_MULT, load_filtered_qa_dual, pad_qa_dual_batch, resolve_dual_steps,
 };
-use crate::train::mono::{load_filtered_mono_pairs, MonoArgs, MIN_LR_RATIO as MONO_MIN_LR_RATIO};
-use crate::train::phase1::{Phase1Args, MIN_LR_RATIO as P1_MIN_LR_RATIO};
+use crate::train::mono::{MIN_LR_RATIO as MONO_MIN_LR_RATIO, MonoArgs, load_filtered_mono_pairs};
+use crate::train::phase1::{MIN_LR_RATIO as P1_MIN_LR_RATIO, Phase1Args};
 use crate::train::phase2::{
-    load_filtered_qa_align, load_filtered_qa_sst, pad_u16_rows, resolve_phase2_steps,
-    sample_sigreg_dirs, Phase2Args, INFONCE_TEMP, INFONCE_WEIGHT, MIN_LR_RATIO as P2_MIN_LR_RATIO,
-    SIGREG_NUM_KNOTS, SIGREG_T_MAX,
+    INFONCE_TEMP, INFONCE_WEIGHT, MIN_LR_RATIO as P2_MIN_LR_RATIO, Phase2Args, SIGREG_NUM_KNOTS,
+    SIGREG_T_MAX, load_filtered_qa_align, load_filtered_qa_sst, pad_u16_rows, resolve_phase2_steps,
+    sample_sigreg_dirs,
 };
 use crate::train::{
-    adamw_state_to_safetensors, build_param_group_meta, build_param_group_meta_with_base,
-    insert_f64, insert_str, insert_usize, is_latent_bridge_param,
+    CheckpointTimer, ShardCursor, adamw_state_to_safetensors, build_param_group_meta,
+    build_param_group_meta_with_base, insert_f64, insert_str, insert_usize, is_latent_bridge_param,
     load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize,
-    resolve_stage3a_freeze_steps, should_log_step, validate_ema_key_sets, CheckpointTimer,
-    ShardCursor,
+    resolve_stage3a_freeze_steps, should_log_step, validate_ema_key_sets,
 };
 
 const COSINE_EPS: f32 = 1e-8;
@@ -127,8 +126,7 @@ pub(crate) fn phase2_parallel_sst_cuda(
         Some(valid_lens),
         prefill_ckpt,
     )?;
-    let (pred_bf16, pred_cache) =
-        online.predict_next_latent_with_cache(gpu, &z_enc_bf16, rows)?;
+    let (pred_bf16, pred_cache) = online.predict_next_latent_with_cache(gpu, &z_enc_bf16, rows)?;
 
     let z_enc_f32 = bf16_to_new_f32(gpu, &z_enc_bf16)?;
     let pred_f32 = bf16_to_new_f32(gpu, &pred_bf16)?;
@@ -356,10 +354,14 @@ pub(crate) fn phase2_rollout_sst_cuda(
         )?;
     }
 
-    let roll_offsets_dev =
-        upload_i32(gpu, &t0s.iter().map(|&v| (v + 1) as i32).collect::<Vec<_>>())?;
-    let roll_lens_dev =
-        upload_i32(gpu, &rollout_ks.iter().map(|&v| v as i32).collect::<Vec<_>>())?;
+    let roll_offsets_dev = upload_i32(
+        gpu,
+        &t0s.iter().map(|&v| (v + 1) as i32).collect::<Vec<_>>(),
+    )?;
+    let roll_lens_dev = upload_i32(
+        gpu,
+        &rollout_ks.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+    )?;
     let tgt_rollout_f32 = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?;
     if max_steps > 0 {
         // SAFETY: Builds rollout shifted targets `z_target[bi, t0s[bi] + 1 + s]`.
@@ -762,7 +764,16 @@ pub(crate) fn phase2_answer_align_cuda(
         }
     }
 
-    online.prefill_and_rollout_bwd(gpu, &cache, None, None, None, Some(&d_p_rollout), None, None)
+    online.prefill_and_rollout_bwd(
+        gpu,
+        &cache,
+        None,
+        None,
+        None,
+        Some(&d_p_rollout),
+        None,
+        None,
+    )
 }
 
 /// GPU collapse-metrics probe matching `phase2::run_collapse_probe`.
@@ -802,19 +813,7 @@ pub(crate) fn run_collapse_probe_cuda(
         p_ks.push(k);
     }
     let (out, _) = online.prefill_and_rollout_fwd_cached(
-        gpu,
-        &p_ids,
-        pb,
-        t_max,
-        &p_vlens,
-        &p_t0s,
-        &p_ks,
-        false,
-        None,
-        false,
-        0,
-        0,
-        false,
+        gpu, &p_ids, pb, t_max, &p_vlens, &p_t0s, &p_ks, false, None, false, 0, 0, false,
     )?;
     let p_f32_dev = bf16_to_new_f32(gpu, &out.p_rollout)?;
     let mut p_host = vec![0.0f32; p_f32_dev.len()];
@@ -832,7 +831,9 @@ pub(crate) fn run_collapse_probe_cuda(
     if n_samples == 0 {
         return Ok(None);
     }
-    Ok(Some(compute_collapse_metrics(&latents, n_samples, d_model)?))
+    Ok(Some(compute_collapse_metrics(
+        &latents, n_samples, d_model,
+    )?))
 }
 
 /// GPU Dual-Talker validation NLL matching `dual::evaluate_dual_qa_val_loss`.
@@ -980,7 +981,11 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
     let val_ds = if val_shards.is_empty() {
         None
     } else {
-        Some(MemmapShardDataset::open(&val_shards, cfg.model.ctx_len, None)?)
+        Some(MemmapShardDataset::open(
+            &val_shards,
+            cfg.model.ctx_len,
+            None,
+        )?)
     };
 
     let mut init_rng = ChaCha20Rng::new(cfg.train.seed);
@@ -1208,9 +1213,9 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         args.phase2a_steps,
         args.phase2b_steps,
     );
-    let total_steps = p2a_steps.checked_add(p2b_steps).ok_or_else(|| {
-        AppError::InvalidInput("Phase 2 total_steps overflow".to_string())
-    })?;
+    let total_steps = p2a_steps
+        .checked_add(p2b_steps)
+        .ok_or_else(|| AppError::InvalidInput("Phase 2 total_steps overflow".to_string()))?;
     if total_steps == 0 {
         return Err(AppError::InvalidInput(
             "Phase 2 total steps must be > 0".to_string(),
@@ -1252,7 +1257,11 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
     let mut loaded_opt = None;
 
     let has_rust_latest = args.resume
-        && args.ckpt_dir.join("latest").join("train_state.json").is_file()
+        && args
+            .ckpt_dir
+            .join("latest")
+            .join("train_state.json")
+            .is_file()
         && args
             .ckpt_dir
             .join("latest")
@@ -1324,7 +1333,12 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         train_ds.len(),
         cfg.train.seed.wrapping_add(start_step as u64),
     )?;
-    let mut rng = ChaCha20Rng::new(cfg.train.seed.wrapping_add(17).wrapping_add(start_step as u64));
+    let mut rng = ChaCha20Rng::new(
+        cfg.train
+            .seed
+            .wrapping_add(17)
+            .wrapping_add(start_step as u64),
+    );
     let mut timer = CheckpointTimer::new(
         cfg.train.checkpoint_every_steps,
         cfg.train.checkpoint_every_minutes,
@@ -1370,16 +1384,16 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                 0.0
             };
             let qa_budget = 1.0 - replay_w;
-            let align_w = if is_phase2b && !qa_align.is_empty() && cfg.train.answer_align_weight > 0.0
-            {
-                if qa_sst.is_empty() {
-                    qa_budget
+            let align_w =
+                if is_phase2b && !qa_align.is_empty() && cfg.train.answer_align_weight > 0.0 {
+                    if qa_sst.is_empty() {
+                        qa_budget
+                    } else {
+                        qa_budget * (cfg.train.answer_align_weight as f32)
+                    }
                 } else {
-                    qa_budget * (cfg.train.answer_align_weight as f32)
-                }
-            } else {
-                0.0
-            };
+                    0.0
+                };
             let sst_w = qa_budget - align_w;
 
             if !is_phase2b {
@@ -1460,7 +1474,8 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                     if !parallel_rows.is_empty() {
                         let sub_w = sst_w * (parallel_rows.len() as f32 / b as f32);
                         let (padded, t_max, vlens) = pad_u16_rows(&parallel_rows);
-                        last_probe = Some((padded.clone(), parallel_rows.len(), t_max, vlens.clone()));
+                        last_probe =
+                            Some((padded.clone(), parallel_rows.len(), t_max, vlens.clone()));
                         phase2_parallel_sst_cuda(
                             cfg,
                             &mut online,
@@ -1662,7 +1677,11 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                         run_collapse_probe_cuda(&mut online, &mut gpu, p_ids, pb, pt_max, p_vlens)?
                     {
                         insert_f64(&mut state_map, "std_per_dim", cm.std_per_dim as f64);
-                        insert_f64(&mut state_map, "avg_pairwise_cos", cm.avg_pairwise_cos as f64);
+                        insert_f64(
+                            &mut state_map,
+                            "avg_pairwise_cos",
+                            cm.avg_pairwise_cos as f64,
+                        );
                         insert_f64(&mut state_map, "effective_rank", cm.effective_rank as f64);
                         state_map.insert(
                             "collapsed_warning".to_string(),
@@ -1758,7 +1777,13 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
     let mut start_step = 0usize;
     let mut best_loss = f64::INFINITY;
     let mut loaded_opt = None;
-    if args.resume && args.ckpt_dir.join("latest").join("train_state.json").is_file() {
+    if args.resume
+        && args
+            .ckpt_dir
+            .join("latest")
+            .join("train_state.json")
+            .is_file()
+    {
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         mono_cpu.load_safetensors(&ckpt.model)?;
         if let Some(ref opt_t) = ckpt.optimizer {
@@ -1787,7 +1812,12 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
         opt.load_from_cpu_state(st)?;
     }
 
-    let mut rng = ChaCha20Rng::new(cfg.train.seed.wrapping_add(31).wrapping_add(start_step as u64));
+    let mut rng = ChaCha20Rng::new(
+        cfg.train
+            .seed
+            .wrapping_add(31)
+            .wrapping_add(start_step as u64),
+    );
     let mut timer = CheckpointTimer::new(
         cfg.train.checkpoint_every_steps,
         cfg.train.checkpoint_every_minutes,
@@ -1807,9 +1837,8 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
 
         mono.zero_grad_async()?;
         for _ in 0..grad_accum {
-            let chosen: Vec<&(Vec<u32>, Vec<i32>)> = (0..b)
-                .map(|_| &pairs[rng.gen_range(pairs.len())])
-                .collect();
+            let chosen: Vec<&(Vec<u32>, Vec<i32>)> =
+                (0..b).map(|_| &pairs[rng.gen_range(pairs.len())]).collect();
             let p_max = chosen.iter().map(|p| p.0.len()).max().unwrap_or(1);
             let mut prefix_padded = vec![0u32; b * p_max];
             let mut valid_lens = Vec::with_capacity(b);
@@ -1957,9 +1986,9 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         ));
     }
     let (s3a_steps, s3b_steps) = resolve_dual_steps(cfg, args.stage3a_steps, args.stage3b_steps);
-    let total_steps = s3a_steps.checked_add(s3b_steps).ok_or_else(|| {
-        AppError::InvalidInput("Dual-Talker total_steps overflow".to_string())
-    })?;
+    let total_steps = s3a_steps
+        .checked_add(s3b_steps)
+        .ok_or_else(|| AppError::InvalidInput("Dual-Talker total_steps overflow".to_string()))?;
     if total_steps == 0 {
         return Err(AppError::InvalidInput(
             "Dual-Talker total steps must be > 0".to_string(),
@@ -2051,7 +2080,13 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
     let mut best_s3b_val_loss = f64::INFINITY;
     let mut loaded_opt = None;
 
-    if args.resume && args.ckpt_dir.join("latest").join("train_state.json").is_file() {
+    if args.resume
+        && args
+            .ckpt_dir
+            .join("latest")
+            .join("train_state.json")
+            .is_file()
+    {
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         dual_cpu.load_safetensors(&ckpt.model)?;
         if let (Some(l), Some(extra)) = (&mut lora_cpu, &ckpt.extra) {
@@ -2103,7 +2138,12 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         pretrain_ds.len(),
         cfg.train.seed.wrapping_add(start_step as u64),
     )?;
-    let mut rng = ChaCha20Rng::new(cfg.train.seed.wrapping_add(47).wrapping_add(start_step as u64));
+    let mut rng = ChaCha20Rng::new(
+        cfg.train
+            .seed
+            .wrapping_add(47)
+            .wrapping_add(start_step as u64),
+    );
     let mut timer = CheckpointTimer::new(
         cfg.train.checkpoint_every_steps,
         cfg.train.checkpoint_every_minutes,
@@ -2168,7 +2208,17 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                             tgt.push(tok as i32);
                         }
                     }
-                    (rp, split, vec![split; b], ctx, tgt, None, t_q, 0.0f32, 0.0f32)
+                    (
+                        rp,
+                        split,
+                        vec![split; b],
+                        ctx,
+                        tgt,
+                        None,
+                        t_q,
+                        0.0f32,
+                        0.0f32,
+                    )
                 } else {
                     let chosen: Vec<&QaDualRecord> = (0..b)
                         .map(|_| &qa_train[rng.gen_range(qa_train.len())])
@@ -2211,9 +2261,12 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                     )?;
                     let ref_bf16 = if use_multilayer {
                         let zm = z_ref_out.z_mid_rollout.as_ref().ok_or_else(|| {
-                            AppError::InvalidInput("missing z_mid_rollout on ref_reasoner".to_string())
+                            AppError::InvalidInput(
+                                "missing z_mid_rollout on ref_reasoner".to_string(),
+                            )
                         })?;
-                        let packed = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), b * m_lat * d_model)?;
+                        let packed =
+                            DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), b * m_lat * d_model)?;
                         // SAFETY: Packs `[z_mid, p_rollout]` -> `[B, 2*M, D]` BF16.
                         unsafe {
                             gpu.launch_pack_multilayer_bf16(
@@ -2249,13 +2302,17 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                 train_lora_this_step.then_some(lora.as_ref()).flatten(),
                 train_lora_this_step,
                 philox_seed,
-                (step as u64).wrapping_mul(1024).wrapping_add(micro_idx as u64),
+                (step as u64)
+                    .wrapping_mul(1024)
+                    .wrapping_add(micro_idx as u64),
                 prefill_ckpt && train_lora_this_step,
             )?;
 
             let latents_bf16 = if use_multilayer {
                 let zm = r_out.z_mid_rollout.as_ref().ok_or_else(|| {
-                    AppError::InvalidInput("missing z_mid_rollout for multilayer latents".to_string())
+                    AppError::InvalidInput(
+                        "missing z_mid_rollout for multilayer latents".to_string(),
+                    )
                 })?;
                 let packed = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), b * m_lat * d_model)?;
                 // SAFETY: Packs `[z_mid, p_rollout]` -> `[B, 2*M, D]` BF16.

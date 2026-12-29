@@ -3,13 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jepa_rs::io::json::{parse_json, to_json_string, JsonValue};
+use jepa_rs::AppError;
+use jepa_rs::io::json::{JsonValue, parse_json, to_json_string};
 use jepa_rs::io::memmap::MemmapShardDataset;
 use jepa_rs::io::qa_pack::{load_mono_probe, load_qa_align, load_qa_dual, load_qa_sst};
 use jepa_rs::io::safetensors::{
-    read_safetensors, restore_tied_tok_emb, write_safetensors_atomic, DType, TensorData,
+    DType, TensorData, read_safetensors, restore_tied_tok_emb, write_safetensors_atomic,
 };
-use jepa_rs::AppError;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -154,7 +154,8 @@ fn test_safetensors_atomic_roundtrip_f32_bf16_and_dedup() {
 
     // Verify __metadata__ entry is skipped cleanly when reading safetensors
     let meta_path = dir.0.join("with_meta.safetensors");
-    let hdr = r#"{"__metadata__":{"format":"pt"},"x":{"dtype":"I32","shape":[2],"data_offsets":[0,8]}}"#;
+    let hdr =
+        r#"{"__metadata__":{"format":"pt"},"x":{"dtype":"I32","shape":[2],"data_offsets":[0,8]}}"#;
     let mut raw = Vec::new();
     raw.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
     raw.extend_from_slice(hdr.as_bytes());
@@ -348,7 +349,10 @@ fn test_jbin_readers_reject_bad_magic_and_kind() {
     // Reject wrong kind
     assert!(matches!(load_qa_align(&sst_path), Err(AppError::Format(_))));
     assert!(matches!(load_qa_sst(&dual_path), Err(AppError::Format(_))));
-    assert!(matches!(load_mono_probe(&align_path), Err(AppError::Format(_))));
+    assert!(matches!(
+        load_mono_probe(&align_path),
+        Err(AppError::Format(_))
+    ));
     assert!(matches!(load_qa_dual(&mono_path), Err(AppError::Format(_))));
 
     // Reject bad magic
@@ -375,7 +379,10 @@ fn test_jbin_readers_reject_bad_magic_and_kind() {
     let mut tr = mono.clone();
     tr.push(0xAA);
     fs::write(&trailing, &tr).unwrap();
-    assert!(matches!(load_mono_probe(&trailing), Err(AppError::Format(_))));
+    assert!(matches!(
+        load_mono_probe(&trailing),
+        Err(AppError::Format(_))
+    ));
 
     // Reject out-of-range prompt_len > seq_len
     let bad_plen = dir.0.join("bad_plen.jbin");

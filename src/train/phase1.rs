@@ -8,16 +8,16 @@ use crate::io::checkpoint::{
     append_metrics_jsonl, copy_file_atomic, load_checkpoint, save_checkpoint_atomic,
 };
 use crate::io::json::JsonValue;
-use crate::io::memmap::{discover_train_shards, discover_val_shards, MemmapShardDataset};
+use crate::io::memmap::{MemmapShardDataset, discover_train_shards, discover_val_shards};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::model::ReasonerPhase1;
-use crate::optim::adamw::{adamw_step, clip_grad_norm, AdamWState};
+use crate::optim::adamw::{AdamWState, adamw_step, clip_grad_norm};
 use crate::optim::schedule::cosine_lr_multiplier;
 use crate::rng::ChaCha20Rng;
 use crate::train::{
-    adamw_state_to_safetensors, build_param_group_meta, insert_f64, insert_str, insert_usize,
-    load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize, should_log_step,
-    CheckpointTimer, ShardCursor,
+    CheckpointTimer, ShardCursor, adamw_state_to_safetensors, build_param_group_meta, insert_f64,
+    insert_str, insert_usize, load_adamw_state_from_safetensors, parse_state_f64,
+    parse_state_usize, should_log_step,
 };
 
 pub(crate) const MIN_LR_RATIO: f32 = 0.1;
@@ -97,7 +97,11 @@ pub fn run_phase1<B: Backend>(
     let val_ds = if val_shards.is_empty() {
         None
     } else {
-        Some(MemmapShardDataset::open(&val_shards, cfg.model.ctx_len, None)?)
+        Some(MemmapShardDataset::open(
+            &val_shards,
+            cfg.model.ctx_len,
+            None,
+        )?)
     };
 
     let mut init_rng = ChaCha20Rng::new(cfg.train.seed);
@@ -118,7 +122,11 @@ pub fn run_phase1<B: Backend>(
         .iter()
         .map(|(n, s)| (n.as_str(), s.as_slice()))
         .collect();
-    let param_lens: Vec<usize> = model.named_params().into_iter().map(|(_, p)| p.len()).collect();
+    let param_lens: Vec<usize> = model
+        .named_params()
+        .into_iter()
+        .map(|(_, p)| p.len())
+        .collect();
     let group_meta = build_param_group_meta(&shapes_refs, cfg.train.weight_decay, 1.0, 1.0, 1.0);
     let mut opt_state = {
         let p_slices: Vec<&[f32]> = model.named_params().into_iter().map(|(_, p)| p).collect();
@@ -191,7 +199,13 @@ pub fn run_phase1<B: Backend>(
             }
             let _ = clip_grad_norm(&mut grads_mut, cfg.train.grad_clip as f32);
             let grads_ref: Vec<&[f32]> = grads_mut.iter().map(|g| &**g).collect();
-            adamw_step(&mut params_mut, &grads_ref, &mut opt_state, lr_mult, cfg.train.lr as f32);
+            adamw_step(
+                &mut params_mut,
+                &grads_ref,
+                &mut opt_state,
+                lr_mult,
+                cfg.train.lr as f32,
+            );
         }
 
         let save_now = timer.should_save(step, total_steps);

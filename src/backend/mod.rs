@@ -34,11 +34,12 @@ pub fn plan_sigreg_smem(
     max_optin_smem_bytes: u32,
 ) -> Result<(bool, u32)> {
     let cap = max_optin_smem_bytes as usize;
-    let base_doubles = SIGREG_MAX_WARPS_PER_BLOCK
-        .checked_add(num_knots.checked_mul(2).ok_or_else(|| {
-            AppError::InvalidInput("sigreg smem num_knots overflow".to_string())
-        })?)
-        .ok_or_else(|| AppError::InvalidInput("sigreg smem overflow".to_string()))?;
+    let base_doubles =
+        SIGREG_MAX_WARPS_PER_BLOCK
+            .checked_add(num_knots.checked_mul(2).ok_or_else(|| {
+                AppError::InvalidInput("sigreg smem num_knots overflow".to_string())
+            })?)
+            .ok_or_else(|| AppError::InvalidInput("sigreg smem overflow".to_string()))?;
     let base_bytes = base_doubles
         .checked_mul(std::mem::size_of::<f64>())
         .ok_or_else(|| AppError::InvalidInput("sigreg smem byte overflow".to_string()))?;
@@ -261,8 +262,13 @@ impl StaticKvArenaLayout {
             .checked_add(model.latent_steps)
             .ok_or_else(|| AppError::InvalidInput("ctx_len + latent_steps overflow".to_string()))?;
         let head_dim = model.d_model / model.n_heads;
-        let elems_per_tensor =
-            checked_numel(&[model.n_layers, max_batch_size, model.n_heads, seq_cap, head_dim])?;
+        let elems_per_tensor = checked_numel(&[
+            model.n_layers,
+            max_batch_size,
+            model.n_heads,
+            seq_cap,
+            head_dim,
+        ])?;
         let bf16_bytes = elems_per_tensor
             .checked_mul(std::mem::size_of::<u16>())
             .ok_or_else(|| AppError::InvalidInput("KV BF16 byte size overflow".to_string()))?;
@@ -272,7 +278,9 @@ impl StaticKvArenaLayout {
         let total_bytes = bf16_bytes
             .checked_mul(2)
             .and_then(|v| v.checked_add(f32_bytes.checked_mul(2)?))
-            .ok_or_else(|| AppError::InvalidInput("StaticKvArena total bytes overflow".to_string()))?;
+            .ok_or_else(|| {
+                AppError::InvalidInput("StaticKvArena total bytes overflow".to_string())
+            })?;
 
         Ok(Self {
             n_layers: model.n_layers,
@@ -445,7 +453,9 @@ fn estimate_reasoner_params(model: &ModelConfig) -> Result<usize> {
         .and_then(|v| v.checked_add(d.checked_mul(d_ff)?.checked_mul(3)?))
         .and_then(|v| v.checked_add(d.checked_mul(2)?));
     let blocks = per_block.and_then(|v| v.checked_mul(model.n_layers));
-    let latent_in_proj = d.checked_mul(d).and_then(|v| v.checked_add(d)?.checked_add(1));
+    let latent_in_proj = d
+        .checked_mul(d)
+        .and_then(|v| v.checked_add(d)?.checked_add(1));
     let predictor = d
         .checked_mul(d)
         .and_then(|v| v.checked_mul(4))
@@ -692,7 +702,9 @@ pub fn checked_numel(shape: &[usize]) -> Result<usize> {
     let mut total = 1usize;
     for &dim in shape {
         total = total.checked_mul(dim).ok_or_else(|| {
-            AppError::InvalidInput(format!("tensor shape overflow computing numel for {shape:?}"))
+            AppError::InvalidInput(format!(
+                "tensor shape overflow computing numel for {shape:?}"
+            ))
         })?;
     }
     Ok(total)
@@ -1263,9 +1275,18 @@ mod tests {
         let t2 = tier2_prod_model();
 
         // Mode parsing
-        assert_eq!(GradCheckpointMode::parse("auto").unwrap(), GradCheckpointMode::Auto);
-        assert_eq!(GradCheckpointMode::parse("ON").unwrap(), GradCheckpointMode::On);
-        assert_eq!(GradCheckpointMode::parse("off").unwrap(), GradCheckpointMode::Off);
+        assert_eq!(
+            GradCheckpointMode::parse("auto").unwrap(),
+            GradCheckpointMode::Auto
+        );
+        assert_eq!(
+            GradCheckpointMode::parse("ON").unwrap(),
+            GradCheckpointMode::On
+        );
+        assert_eq!(
+            GradCheckpointMode::parse("off").unwrap(),
+            GradCheckpointMode::Off
+        );
         assert!(GradCheckpointMode::parse("maybe").is_err());
 
         // Tier 1 on empty 40 GiB A100: stays well below 80% -> prefill recompute OFF.

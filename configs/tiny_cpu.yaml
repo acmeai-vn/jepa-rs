@@ -1,0 +1,56 @@
+name: tiny_cpu
+tier: smoke
+
+model:
+  vocab_size: 4096
+  ctx_len: 128
+  d_model: 128
+  n_heads: 4
+  d_ff: 384
+  n_layers: 2
+  mono_layers: 2
+  dual_enc_layers: 2
+  dual_dec_layers: 2
+  latent_steps: 4
+  rope_theta: 10000.0
+  norm_eps: 1e-6
+  tie_embeddings: true
+
+train:
+  ema_m_start: 0.98
+  ema_m_end: 0.996
+  cosine_k: 4.0
+  rollout_k_schedule: [2, 4]
+  parallel_sst_frac: 0.40
+  rollout_loss_weight: 0.65
+  qa_align_frac: 0.10
+  phase2b_replay_frac: 0.25
+  use_vicreg_reg: true
+  lambda_var: 0.40
+  lambda_cov: 0.02
+  lambda_unif: 0.15
+  use_sigreg: true
+  lambda_sigreg: 0.25
+  sigreg_num_slices: 32
+  answer_align_weight: 0.50
+  use_multilayer_latents: true
+  stage3a_freeze_frac: 0.10
+  dual_decoder_lr_scale: 1.0
+  reasoner_lora_rank: 8
+  reasoner_lora_alpha: 16.0
+  reasoner_lora_layers: 2
+  reasoner_lora_lr_scale: 0.25
+  latent_anchor_weight: 0.10
+  context_dropout_p: 0.35
+  batch_size: 4
+  grad_accum_steps: 1
+  lr: 3e-4
+  weight_decay: 0.1
+  warmup_steps: 10
+  max_steps: 100
+  grad_clip: 1.0
+  seed: 20261215
+  bf16: false
+  grad_checkpointing: false
+  checkpoint_every_steps: 50
+  checkpoint_every_minutes: 10

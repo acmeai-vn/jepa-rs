@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use jepa_rs::backend::DeviceSpec;
-use jepa_rs::config::{parse_config_str, DataConfig};
+use jepa_rs::config::{DataConfig, parse_config_str};
 use jepa_rs::io::memmap::{discover_train_shards, discover_val_shards};
 
 #[test]
@@ -31,8 +31,13 @@ fn test_device_spec_parses_ordinals_and_rejects_invalid() {
     assert_eq!(DeviceSpec::parse("cuda").unwrap(), DeviceSpec::Cuda(0));
     assert_eq!(DeviceSpec::parse("cuda:0").unwrap(), DeviceSpec::Cuda(0));
     assert_eq!(DeviceSpec::parse("cuda:3").unwrap(), DeviceSpec::Cuda(3));
-    for bad in ["", "mps", "cuda:", "cuda:-1", "cuda:+1", "cuda:abc", "cpu:0"] {
-        assert!(DeviceSpec::parse(bad).is_err(), "expected error for {bad:?}");
+    for bad in [
+        "", "mps", "cuda:", "cuda:-1", "cuda:+1", "cuda:abc", "cpu:0",
+    ] {
+        assert!(
+            DeviceSpec::parse(bad).is_err(),
+            "expected error for {bad:?}"
+        );
     }
 }
 
@@ -172,7 +177,10 @@ use jepa_rs::cuda_build_spec::{parse_nvcc_list_gpu_code, resolve_cuda_arch_flags
 #[test]
 fn test_parse_nvcc_list_gpu_code_handles_suffixes_and_sorts() {
     let sample = "sm_75\nsm_80\nsm_86\nsm_89\nsm_90\nsm_90a\nsm_100\nsm_100a\nsm_120\n";
-    assert_eq!(parse_nvcc_list_gpu_code(sample), vec![75, 80, 86, 89, 90, 100, 120]);
+    assert_eq!(
+        parse_nvcc_list_gpu_code(sample),
+        vec![75, 80, 86, 89, 90, 100, 120]
+    );
 }
 
 #[test]
@@ -182,10 +190,14 @@ fn test_resolve_cuda_arch_flags_default_native_custom_and_invalid() {
     assert_eq!(
         flags_12_4,
         vec![
-            "-gencode", "arch=compute_80,code=sm_80",
-            "-gencode", "arch=compute_86,code=sm_86",
-            "-gencode", "arch=compute_89,code=sm_89",
-            "-gencode", "arch=compute_90,code=[sm_90,compute_90]",
+            "-gencode",
+            "arch=compute_80,code=sm_80",
+            "-gencode",
+            "arch=compute_86,code=sm_86",
+            "-gencode",
+            "arch=compute_89,code=sm_89",
+            "-gencode",
+            "arch=compute_90,code=[sm_90,compute_90]",
         ]
     );
 
@@ -200,8 +212,10 @@ fn test_resolve_cuda_arch_flags_default_native_custom_and_invalid() {
     assert_eq!(
         custom,
         vec![
-            "-gencode", "arch=compute_86,code=sm_86",
-            "-gencode", "arch=compute_89,code=[sm_89,compute_89]",
+            "-gencode",
+            "arch=compute_86,code=sm_86",
+            "-gencode",
+            "arch=compute_89,code=[sm_89,compute_89]",
         ]
     );
 
@@ -240,7 +254,7 @@ fn test_plan_sigreg_smem_adapts_to_sm86_99kb_and_sm80_163kb_caps() {
     assert!(plan_sigreg_smem(64, 10_000, sm86_cap).is_err());
 }
 
-use jepa_rs::backend::{estimate_dual_checkpointing, GradCheckpointMode};
+use jepa_rs::backend::{GradCheckpointMode, estimate_dual_checkpointing};
 use jepa_rs::config::ModelConfig;
 
 #[test]
@@ -307,4 +321,47 @@ fn test_estimate_dual_checkpointing_enables_on_16gb_and_disables_on_80gb() {
     .unwrap();
     assert!(!forced_off.prefill_checkpoint);
     assert!(!forced_off.rollout_checkpoint);
+}
+
+use jepa_rs::config::load_config;
+use std::path::Path;
+use std::process::Command;
+
+#[test]
+fn test_shipped_preset_configs_load_without_data_block() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs");
+    for name in ["tiny_cpu.yaml", "small_16gb_gpu.yaml", "base_40gb_gpu.yaml"] {
+        let cfg = load_config(&root.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            cfg.data.is_none(),
+            "{name} should omit domain-specific data block"
+        );
+    }
+}
+
+#[test]
+fn test_cli_help_and_rejection_of_removed_or_bad_device_flags() {
+    let exe = env!("CARGO_BIN_EXE_jepa-rs");
+    let help = Command::new(exe).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    for cmd in [
+        "jepa-rs phase1",
+        "jepa-rs phase2",
+        "jepa-rs mono",
+        "jepa-rs dual",
+        "jepa-rs self-test",
+    ] {
+        assert!(help_txt.contains(cmd), "missing {cmd} in --help");
+    }
+    assert!(!help_txt.contains("parity-dump"));
+
+    let removed = Command::new(exe).arg("parity-dump").output().unwrap();
+    assert!(!removed.status.success());
+
+    let bad_dev = Command::new(exe)
+        .args(["self-test", "--device", "cuda:-1"])
+        .output()
+        .unwrap();
+    assert!(!bad_dev.status.success());
 }

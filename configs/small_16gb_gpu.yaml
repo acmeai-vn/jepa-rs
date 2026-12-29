@@ -1,0 +1,56 @@
+name: small_16gb_gpu
+tier: small
+
+model:
+  vocab_size: 32768
+  ctx_len: 512
+  d_model: 512
+  n_heads: 8
+  d_ff: 1408
+  n_layers: 8
+  mono_layers: 3
+  dual_enc_layers: 3
+  dual_dec_layers: 8
+  latent_steps: 8
+  rope_theta: 10000.0
+  norm_eps: 1e-6
+  tie_embeddings: true
+
+train:
+  ema_m_start: 0.98
+  ema_m_end: 0.996
+  cosine_k: 4.0
+  rollout_k_schedule: [4, 8]
+  parallel_sst_frac: 0.40
+  rollout_loss_weight: 0.65
+  qa_align_frac: 0.10
+  phase2b_replay_frac: 0.25
+  use_vicreg_reg: true
+  lambda_var: 0.40
+  lambda_cov: 0.02
+  lambda_unif: 0.15
+  use_sigreg: true
+  lambda_sigreg: 0.25
+  sigreg_num_slices: 64
+  answer_align_weight: 0.50
+  use_multilayer_latents: true
+  stage3a_freeze_frac: 0.10
+  dual_decoder_lr_scale: 1.0
+  reasoner_lora_rank: 16
+  reasoner_lora_alpha: 32.0
+  reasoner_lora_layers: 4
+  reasoner_lora_lr_scale: 0.25
+  latent_anchor_weight: 0.10
+  context_dropout_p: 0.35
+  batch_size: 8
+  grad_accum_steps: 2
+  lr: 3e-4
+  weight_decay: 0.1
+  warmup_steps: 200
+  max_steps: 10000
+  grad_clip: 1.0
+  seed: 20261215
+  bf16: true
+  grad_checkpointing: true
+  checkpoint_every_steps: 500
+  checkpoint_every_minutes: 20

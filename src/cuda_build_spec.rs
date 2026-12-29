@@ -64,7 +64,9 @@ pub fn resolve_cuda_arch_flags(
         for part in trimmed.split(',') {
             let token = part.trim();
             if token.is_empty() {
-                return Err(format!("empty architecture entry in JEPA_CUDA_ARCHS={raw:?}"));
+                return Err(format!(
+                    "empty architecture entry in JEPA_CUDA_ARCHS={raw:?}"
+                ));
             }
             let digits = token
                 .strip_prefix("sm_")
@@ -142,14 +144,16 @@ mod tests {
             "-gencode",
             "arch=compute_90,code=[sm_90,compute_90]",
         ];
-        assert_eq!(resolve_cuda_arch_flags(None, None).unwrap(), expected_fallback);
+        assert_eq!(
+            resolve_cuda_arch_flags(None, None).unwrap(),
+            expected_fallback
+        );
         assert_eq!(
             resolve_cuda_arch_flags(None, Some(&[])).unwrap(),
             expected_fallback
         );
 
-        let blackwell =
-            resolve_cuda_arch_flags(None, Some(&[80, 86, 89, 90, 100, 120])).unwrap();
+        let blackwell = resolve_cuda_arch_flags(None, Some(&[80, 86, 89, 90, 100, 120])).unwrap();
         assert_eq!(
             blackwell,
             vec![

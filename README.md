@@ -1,0 +1,184 @@
+[English](README.md) | [Tiếng Việt](README.vi.md)
+
+# `jepa-rs`
+
+Zero-dependency Rust + CUDA (`sm_80+`) training engine for **JEPA-Reasoner** and **Mono/Dual-Talker** language models.
+
+`jepa-rs` compiles the entire 4-stage training pipeline—Phase 1 next-token pretraining, Phase 2 JEPA-Reasoner latent rollout & alignment, Mono-Talker probing, and Dual-Talker decoding—into a single native binary with **zero proc-macro crates** and **zero Python runtime dependencies**.
+
+---
+
+## Key Features
+
+- **Minimal dependency footprint**: Rust `2024` edition (`rust-version = 1.85`), only `memmap2 =0.9.5` and `half =2.4.1`, plus built-in `std`-only YAML config parser, JSON parser/serializer, `.safetensors` reader/writer, `JEPQ` binary QA loader, and `ChaCha20Rng`.
+- **Custom `sm_80+` CUDA kernels + `cuBLASLt`**:
+  - Six `.cu` modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`) compiled directly to `.fatbin` by `build.rs` using `nvcc`.
+  - FP32 master weights, BF16 forward/backward activations, `cuBLASLt` tensor-core GEMMs, multi-GPU device selection (`--device cuda:<N>`), and dynamic shared-memory planning for `SIGReg`.
+  - Adaptive activation gradient checkpointing (`--grad-checkpointing auto|on|off`) that estimates VRAM headroom against 80% of total GPU memory.
+- **Full 4-stage JEPA-LM architecture**:
+  - **Phase 1 (`phase1`)**: Causal Transformer LM pretraining (`ReasonerPhase1`) with RoPE, RMSNorm/HybridNorm, and SwiGLU.
+  - **Phase 2 (`phase2`)**: `JEPAReasoner` Self-Supervised Thinking (SST) with online/EMA target backbones, parallel + BPTT latent rollouts, VICReg + SIGReg Epps-Pulley collapse prevention, InfoNCE + Cosine QA alignment, and Phase 2B pretraining replay.
+  - **Mono-Talker (`mono`)**: Lightweight latent-to-token probe decoder conditioned on frozen Reasoner rollouts.
+  - **Dual-Talker (`dual`)**: Skydive Duo V3.1 encoder-decoder with cross-attention over multi-layer Reasoner latents, Top-K Reasoner LoRA adaptation, Latent Anchor regularization, and two-stage training (Stage 3A/3B).
+- **Built-in parity & stress verifier (`self-test`)**: Verifies CPU math and every CUDA kernel + end-to-end step against CPU FP32 references and numerical edge cases.
+
+---
+
+## Supported NVIDIA GPUs (`sm_80+`)
+
+| Architecture | Compute Capability | Example GPUs |
+|--------------|--------------------|--------------|
+| Ampere | `sm_80`, `sm_86` | A100, A10G, RTX 3060–3090 |
+| Ada Lovelace | `sm_89` | L4, L40S, RTX 4070–4090 |
+| Hopper | `sm_90` | H100 |
+| Blackwell | `sm_100`, `sm_120` | B200, RTX 50xx |
+
+Pre-Ampere GPUs (`< sm_80`, e.g., T4 / V100) are not supported because the custom kernels rely on `sm_80+` BF16 / tensor-core instructions.
+
+### Controlling `nvcc` Target Architectures (`JEPA_CUDA_ARCHS`)
+
+| `JEPA_CUDA_ARCHS` | Behavior |
+|-------------------|----------|
+| *(unset)* | Auto-intersects `[80, 86, 89, 90, 100, 120]` with `nvcc --list-gpu-code` (embeds PTX on the highest target SM for forward compatibility). |
+| `native` | Passes `-arch=native` for fast single-machine builds. |
+| `80,89` (or `sm_80,sm_89`) | Compiles only the listed `sm_80+` architectures. |
+
+---
+
+## Building
+
+### 1. CPU-Only
+
+```bash
+cargo build --release
+./target/release/jepa-rs self-test --device cpu
+```
+
+### 2. Linux / Google Colab (CUDA)
+
+Requires `nvcc` and CUDA Driver/cuBLASLt libraries (`libcuda`, `libcublasLt`).
+
+```bash
+# Auto-installs minimal rustup if needed, builds --release --features cuda,
+# and runs `jepa-rs self-test --device cuda`:
+./scripts/build_cuda.sh
+
+# Fast build for a single GPU (e.g., L4 sm_89) and custom output binary path:
+JEPA_CUDA_ARCHS=89 OUT_BIN=/usr/local/bin/jepa-rs ./scripts/build_cuda.sh
+```
+
+Or directly via Cargo:
+
+```bash
+cargo build --release --features cuda
+./target/release/jepa-rs self-test --device cuda
+```
+
+### 3. Windows (MSVC + CUDA Toolkit)
+
+Requires Visual Studio Build Tools (MSVC x64 C++ toolchain) and the NVIDIA CUDA Toolkit (`CUDA_PATH` set, `nvcc.exe` on `PATH` or under `%CUDA_PATH%\bin`).
+
+```powershell
+cargo build --release --features cuda
+.\target\release\jepa-rs.exe self-test --device cuda
+```
+
+### 4. Typechecking CUDA Bindings Without a GPU / Toolkit
+
+```bash
+JEPA_CUDA_CHECK_ONLY=1 cargo check --features cuda --all-targets
+```
+
+---
+
+## Preset Configurations (`configs/`)
+
+All shipped presets are domain-agnostic and omit the optional `data:` section:
+
+- [`configs/tiny_cpu.yaml`](configs/tiny_cpu.yaml): 2-layer smoke config (`d_model=128`, `ctx_len=128`, FP32) for fast CPU verification.
+- [`configs/small_16gb_gpu.yaml`](configs/small_16gb_gpu.yaml): 8-layer BF16 config (`d_model=512`, `ctx_len=512`, `grad_checkpointing=true`) sized for 16 GB GPUs (L4, RTX 4080, A10G).
+- [`configs/base_40gb_gpu.yaml`](configs/base_40gb_gpu.yaml): 12L JEPA-Reasoner + 12L Skydive Duo V3.1 recipe (`d_model=640`, `n_heads=10`, `d_ff=1792`, `ctx_len=1024`, `latent_steps=16`, VICReg + SIGReg + LS-JEPA replay + Top-4 LoRA + Latent Anchor) sized for 40 GB+ GPUs (A100, H100, L40S).
+
+---
+
+## 4-Stage CLI Quickstart
+
+Prepare `.bin` token shards and `.jbin` QA/probe packs following [`docs/data-formats.md`](docs/data-formats.md). Use `--device cuda` (or `--device cuda:0`, `cuda:1`, ...) for GPU runs, or `--device cpu` for small CPU experiments.
+
+```bash
+# 0. Verify numerical parity & device health
+jepa-rs self-test --device cuda
+
+# 1. Phase 1: Causal next-token pretraining
+jepa-rs phase1 \
+  --config configs/base_40gb_gpu.yaml \
+  --shards ./data/shards \
+  --ckpt-dir ./runs/phase1 \
+  --device cuda \
+  --grad-checkpointing auto
+
+# 2. Phase 2: JEPA-Reasoner SST + VICReg/SIGReg + QA Alignment
+jepa-rs phase2 \
+  --config configs/base_40gb_gpu.yaml \
+  --shards ./data/shards \
+  --qa-sst ./data/qa_sst.jbin \
+  --qa-align ./data/qa_align.jbin \
+  --phase1-ckpt ./runs/phase1/reasoner_phase1.safetensors \
+  --ckpt-dir ./runs/phase2 \
+  --device cuda
+
+# 3. Stage 3 (Mono): Mono-Talker latent probe
+jepa-rs mono \
+  --config configs/base_40gb_gpu.yaml \
+  --reasoner-ckpt ./runs/phase2/reasoner_phase2.safetensors \
+  --mono-probe ./data/mono_probe.jbin \
+  --ckpt-dir ./runs/mono \
+  --device cuda
+
+# 4. Stage 3 (Dual): Skydive Duo V3.1 encoder-decoder + Top-4 Reasoner LoRA
+jepa-rs dual \
+  --config configs/base_40gb_gpu.yaml \
+  --shards ./data/shards \
+  --qa-train ./data/qa_dual_train.jbin \
+  --qa-val ./data/qa_dual_val.jbin \
+  --phase1-ckpt ./runs/phase1/reasoner_phase1.safetensors \
+  --reasoner-ckpt ./runs/phase2/reasoner_phase2.safetensors \
+  --ckpt-dir ./runs/dual \
+  --device cuda
+```
+
+Run `jepa-rs --help` to inspect all flags (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`).
+
+---
+
+## Checkpoints, Resume & `.safetensors` Layout
+
+Every training stage saves atomically (temp file + `fsync` + rename) inside `--ckpt-dir`:
+
+```text
+<ckpt-dir>/
+├── latest/
+│   ├── model.safetensors          # FP32 master weights
+│   ├── optimizer.safetensors      # AdamW m/v moments + step metadata
+│   ├── train_state.json           # Step counters, EMA step, best_val_loss, metrics
+│   └── extra_tensors.safetensors  # Phase 2 EMA target / Dual LoRA adapter weights (when applicable)
+├── best_val/                      # Present in phase1 and dual when validation improves
+│   └── ...
+├── metrics.jsonl                  # Append-only per-save JSON metrics log
+└── <stage_output>.safetensors     # Final exported weights
+```
+
+Final exported weights per subcommand:
+
+- `phase1` → `reasoner_phase1.safetensors`
+- `phase2` → `reasoner_phase2.safetensors`
+- `mono` → `mono_talker.safetensors`
+- `dual` → `dual_talker.safetensors` (plus `reasoner_adapted.safetensors` when LoRA weights are present)
+
+Pass `--resume` to continue an interrupted run from `<ckpt-dir>/latest/` (refuses to overwrite an incomplete `latest/` missing `optimizer.safetensors` so progress is never silently lost).
+
+---
+
+## License
+
+`jepa-rs` is licensed under [`AGPL-3.0-only`](LICENSE).

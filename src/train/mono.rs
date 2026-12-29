@@ -12,13 +12,13 @@ use crate::io::qa_pack::load_mono_probe;
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::model::{JEPAReasoner, MonoTalker};
-use crate::optim::adamw::{adamw_step, clip_grad_norm, AdamWState};
+use crate::optim::adamw::{AdamWState, adamw_step, clip_grad_norm};
 use crate::optim::schedule::cosine_lr_multiplier;
 use crate::rng::ChaCha20Rng;
 use crate::train::{
-    adamw_state_to_safetensors, build_param_group_meta, insert_f64, insert_str, insert_usize,
-    load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize, scale_grads_inplace,
-    should_log_step, CheckpointTimer,
+    CheckpointTimer, adamw_state_to_safetensors, build_param_group_meta, insert_f64, insert_str,
+    insert_usize, load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize,
+    scale_grads_inplace, should_log_step,
 };
 
 pub(crate) const BOS_ID: u32 = 1;
@@ -120,7 +120,11 @@ pub fn run_mono<B: Backend>(
         .iter()
         .map(|(n, s)| (n.as_str(), s.as_slice()))
         .collect();
-    let param_lens: Vec<usize> = mono.named_params().into_iter().map(|(_, p)| p.len()).collect();
+    let param_lens: Vec<usize> = mono
+        .named_params()
+        .into_iter()
+        .map(|(_, p)| p.len())
+        .collect();
     let group_meta = build_param_group_meta(&shapes_refs, cfg.train.weight_decay, 1.0, 1.0, 1.0);
     let mut opt_state = {
         let p_slices: Vec<&[f32]> = mono.named_params().into_iter().map(|(_, p)| p).collect();
@@ -129,7 +133,13 @@ pub fn run_mono<B: Backend>(
 
     let mut start_step = 0usize;
     let mut best_loss = f64::INFINITY;
-    if args.resume && args.ckpt_dir.join("latest").join("train_state.json").is_file() {
+    if args.resume
+        && args
+            .ckpt_dir
+            .join("latest")
+            .join("train_state.json")
+            .is_file()
+    {
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         mono.load_safetensors(&ckpt.model)?;
         if let Some(ref opt_t) = ckpt.optimizer {
@@ -144,7 +154,12 @@ pub fn run_mono<B: Backend>(
         best_loss = parse_state_f64(&ckpt.state, "best_val_loss", f64::INFINITY);
     }
 
-    let mut rng = ChaCha20Rng::new(cfg.train.seed.wrapping_add(31).wrapping_add(start_step as u64));
+    let mut rng = ChaCha20Rng::new(
+        cfg.train
+            .seed
+            .wrapping_add(31)
+            .wrapping_add(start_step as u64),
+    );
     let mut timer = CheckpointTimer::new(
         cfg.train.checkpoint_every_steps,
         cfg.train.checkpoint_every_minutes,
@@ -161,9 +176,8 @@ pub fn run_mono<B: Backend>(
         let mut accum_loss = 0.0f64;
 
         for _ in 0..grad_accum {
-            let chosen: Vec<&(Vec<u32>, Vec<i32>)> = (0..b)
-                .map(|_| &pairs[rng.gen_range(pairs.len())])
-                .collect();
+            let chosen: Vec<&(Vec<u32>, Vec<i32>)> =
+                (0..b).map(|_| &pairs[rng.gen_range(pairs.len())]).collect();
             let p_max = chosen.iter().map(|p| p.0.len()).max().unwrap_or(1);
             let mut prefix_padded = vec![0u32; b * p_max];
             let mut valid_lens = Vec::with_capacity(b);
@@ -216,7 +230,13 @@ pub fn run_mono<B: Backend>(
             scale_grads_inplace(&mut grads_mut, 1.0 / (grad_accum as f32));
             let _ = clip_grad_norm(&mut grads_mut, cfg.train.grad_clip as f32);
             let grads_ref: Vec<&[f32]> = grads_mut.iter().map(|g| &**g).collect();
-            adamw_step(&mut params_mut, &grads_ref, &mut opt_state, lr_mult, cfg.train.lr as f32);
+            adamw_step(
+                &mut params_mut,
+                &grads_ref,
+                &mut opt_state,
+                lr_mult,
+                cfg.train.lr as f32,
+            );
         }
 
         let save_now = timer.should_save(step, total_steps);

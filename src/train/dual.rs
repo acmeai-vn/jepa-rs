@@ -9,8 +9,8 @@ use crate::io::checkpoint::{
     save_checkpoint_atomic,
 };
 use crate::io::json::JsonValue;
-use crate::io::memmap::{discover_train_shards, MemmapShardDataset};
-use crate::io::qa_pack::{load_qa_dual, QaDualRecord};
+use crate::io::memmap::{MemmapShardDataset, discover_train_shards};
+use crate::io::qa_pack::{QaDualRecord, load_qa_dual};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::losses::sst::latent_anchor_fwd_bwd;
@@ -19,10 +19,10 @@ use crate::optim::adamw::{AdamWState, ParamGroupMeta};
 use crate::optim::schedule::cosine_lr_multiplier;
 use crate::rng::ChaCha20Rng;
 use crate::train::{
-    adamw_state_to_safetensors, build_param_group_meta_with_base, insert_f64, insert_str,
-    insert_usize, is_latent_bridge_param, load_adamw_state_from_safetensors, parse_state_f64,
-    parse_state_usize, resolve_stage3a_freeze_steps, scale_grads_inplace, should_log_step,
-    step_optimizer_masked, CheckpointTimer, ShardCursor,
+    CheckpointTimer, ShardCursor, adamw_state_to_safetensors, build_param_group_meta_with_base,
+    insert_f64, insert_str, insert_usize, is_latent_bridge_param,
+    load_adamw_state_from_safetensors, parse_state_f64, parse_state_usize,
+    resolve_stage3a_freeze_steps, scale_grads_inplace, should_log_step, step_optimizer_masked,
 };
 
 pub(crate) const LORA_DROPOUT: f32 = 0.05;
@@ -115,7 +115,15 @@ pub fn split_multilayer_grad(
     (d_mid, d_p)
 }
 
-type QaDualPaddedBatch = (Vec<u32>, usize, Vec<usize>, Vec<u32>, Vec<i32>, Vec<bool>, usize);
+type QaDualPaddedBatch = (
+    Vec<u32>,
+    usize,
+    Vec<usize>,
+    Vec<u32>,
+    Vec<i32>,
+    Vec<bool>,
+    usize,
+);
 
 pub(crate) fn pad_qa_dual_batch(rows: &[&QaDualRecord]) -> QaDualPaddedBatch {
     let b = rows.len();
@@ -142,7 +150,15 @@ pub(crate) fn pad_qa_dual_batch(rows: &[&QaDualRecord]) -> QaDualPaddedBatch {
             }
         }
     }
-    (rp_padded, rp_max, rp_lens, ctx_padded, tgt_padded, prompt_mask, seq_max)
+    (
+        rp_padded,
+        rp_max,
+        rp_lens,
+        ctx_padded,
+        tgt_padded,
+        prompt_mask,
+        seq_max,
+    )
 }
 
 fn cross_entropy_nll_sum(logits: &[f32], targets: &[i32], vocab_size: usize) -> (f64, usize) {
@@ -233,7 +249,9 @@ pub(crate) fn load_filtered_qa_dual(path: &Path) -> Result<Vec<QaDualRecord>> {
     let raw = load_qa_dual(path)?;
     Ok(raw
         .into_iter()
-        .filter(|r| !r.rp_ids.is_empty() && !r.ctx_ids.is_empty() && r.ctx_ids.len() == r.tgt_ids.len())
+        .filter(|r| {
+            !r.rp_ids.is_empty() && !r.ctx_ids.is_empty() && r.ctx_ids.len() == r.tgt_ids.len()
+        })
         .collect())
 }
 
@@ -279,9 +297,9 @@ pub fn run_dual<B: Backend>(
     }
 
     let (s3a_steps, s3b_steps) = resolve_dual_steps(cfg, args.stage3a_steps, args.stage3b_steps);
-    let total_steps = s3a_steps.checked_add(s3b_steps).ok_or_else(|| {
-        AppError::InvalidInput("Dual-Talker total_steps overflow".to_string())
-    })?;
+    let total_steps = s3a_steps
+        .checked_add(s3b_steps)
+        .ok_or_else(|| AppError::InvalidInput("Dual-Talker total_steps overflow".to_string()))?;
     if total_steps == 0 {
         return Err(AppError::InvalidInput(
             "Dual-Talker total steps must be > 0".to_string(),
@@ -349,11 +367,12 @@ pub fn run_dual<B: Backend>(
         1.0,
         CROSS_LR_SCALE,
     );
-    let mut param_names: Vec<String> = dual_shapes_owned
-        .iter()
-        .map(|(n, _)| n.clone())
+    let mut param_names: Vec<String> = dual_shapes_owned.iter().map(|(n, _)| n.clone()).collect();
+    let mut param_lens: Vec<usize> = dual
+        .named_params()
+        .into_iter()
+        .map(|(_, p)| p.len())
         .collect();
-    let mut param_lens: Vec<usize> = dual.named_params().into_iter().map(|(_, p)| p.len()).collect();
     let mut bridge_active: Vec<bool> = dual_shapes_owned
         .iter()
         .map(|(n, _)| is_latent_bridge_param(n))
@@ -387,7 +406,13 @@ pub fn run_dual<B: Backend>(
     let mut best_loss = f64::INFINITY;
     let mut best_s3b_val_loss = f64::INFINITY;
 
-    if args.resume && args.ckpt_dir.join("latest").join("train_state.json").is_file() {
+    if args.resume
+        && args
+            .ckpt_dir
+            .join("latest")
+            .join("train_state.json")
+            .is_file()
+    {
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         dual.load_safetensors(&ckpt.model)?;
         if let (Some(l), Some(extra)) = (&mut lora, &ckpt.extra) {
@@ -410,7 +435,12 @@ pub fn run_dual<B: Backend>(
         pretrain_ds.len(),
         cfg.train.seed.wrapping_add(start_step as u64),
     )?;
-    let mut rng = ChaCha20Rng::new(cfg.train.seed.wrapping_add(47).wrapping_add(start_step as u64));
+    let mut rng = ChaCha20Rng::new(
+        cfg.train
+            .seed
+            .wrapping_add(47)
+            .wrapping_add(start_step as u64),
+    );
     let mut timer = CheckpointTimer::new(
         cfg.train.checkpoint_every_steps,
         cfg.train.checkpoint_every_minutes,
@@ -471,7 +501,17 @@ pub fn run_dual<B: Backend>(
                             tgt.push(tok as i32);
                         }
                     }
-                    (rp, split, vec![split; b], ctx, tgt, None, t_q, 0.0f32, 0.0f32)
+                    (
+                        rp,
+                        split,
+                        vec![split; b],
+                        ctx,
+                        tgt,
+                        None,
+                        t_q,
+                        0.0f32,
+                        0.0f32,
+                    )
                 } else {
                     let chosen: Vec<&QaDualRecord> = (0..b)
                         .map(|_| &qa_train[rng.gen_range(qa_train.len())])
