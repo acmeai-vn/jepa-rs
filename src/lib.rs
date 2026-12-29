@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod config;
+pub mod cuda_build_spec;
 pub mod error;
 pub mod io;
 pub mod losses;

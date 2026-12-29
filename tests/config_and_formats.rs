@@ -166,3 +166,50 @@ fn test_discover_shards_case_insensitive_and_boundary_safety() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+use jepa_rs::cuda_build_spec::{parse_nvcc_list_gpu_code, resolve_cuda_arch_flags};
+
+#[test]
+fn test_parse_nvcc_list_gpu_code_handles_suffixes_and_sorts() {
+    let sample = "sm_75\nsm_80\nsm_86\nsm_89\nsm_90\nsm_90a\nsm_100\nsm_100a\nsm_120\n";
+    assert_eq!(parse_nvcc_list_gpu_code(sample), vec![75, 80, 86, 89, 90, 100, 120]);
+}
+
+#[test]
+fn test_resolve_cuda_arch_flags_default_native_custom_and_invalid() {
+    // Toolkit supporting up to sm_90 -> emits sm_80, sm_86, sm_89, and [sm_90,compute_90]
+    let flags_12_4 = resolve_cuda_arch_flags(None, Some(&[75, 80, 86, 89, 90])).unwrap();
+    assert_eq!(
+        flags_12_4,
+        vec![
+            "-gencode", "arch=compute_80,code=sm_80",
+            "-gencode", "arch=compute_86,code=sm_86",
+            "-gencode", "arch=compute_89,code=sm_89",
+            "-gencode", "arch=compute_90,code=[sm_90,compute_90]",
+        ]
+    );
+
+    // Native single-GPU fast build
+    assert_eq!(
+        resolve_cuda_arch_flags(Some(" native "), Some(&[80, 89])).unwrap(),
+        vec!["-arch=native"]
+    );
+
+    // Messy user list with sm_ prefix, whitespace, duplicates
+    let custom = resolve_cuda_arch_flags(Some(" sm_89 , 86, sm_86 "), None).unwrap();
+    assert_eq!(
+        custom,
+        vec![
+            "-gencode", "arch=compute_86,code=sm_86",
+            "-gencode", "arch=compute_89,code=[sm_89,compute_89]",
+        ]
+    );
+
+    // Rejects empty, pre-Ampere (< 80), or non-numeric entries
+    for bad in ["", "   ", "75", "sm_70", "80,75", "80,abc", "80,"] {
+        assert!(
+            resolve_cuda_arch_flags(Some(bad), None).is_err(),
+            "expected error for JEPA_CUDA_ARCHS={bad:?}"
+        );
+    }
+}
