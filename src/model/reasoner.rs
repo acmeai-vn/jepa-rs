@@ -106,6 +106,31 @@ pub struct RolloutCache {
     steps: Vec<RolloutStepCache>,
 }
 
+impl PredictorCache {
+    pub fn l2_norm(&self) -> &[f32] {
+        &self.l2_norm
+    }
+}
+
+impl RolloutCache {
+    pub fn prefix_l2_norm(&self) -> &[f32] {
+        self.prefix_predictor.l2_norm()
+    }
+
+    /// Returns rollout pre-L2 predictor norms in `[batch_size, max_steps]` (`bi * max_steps + s`) layout.
+    pub fn rollout_l2_norm(&self) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.batch_size * self.max_steps];
+        for (s, sc) in self.steps.iter().enumerate() {
+            for bi in 0..self.batch_size {
+                if sc.active[bi] {
+                    out[bi * self.max_steps + s] = sc.predictor.l2_norm[bi];
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Saved forward state for parallel `forward_encode_latents_with_cache`.
 #[derive(Debug, Clone)]
 pub struct EncodeCache {
@@ -122,6 +147,12 @@ pub struct EncodeCache {
 pub struct PredictCache {
     pub rows: usize,
     inner: PredictorCache,
+}
+
+impl PredictCache {
+    pub fn l2_norm(&self) -> &[f32] {
+        self.inner.l2_norm()
+    }
 }
 
 /// Decoder-only `JEPAReasoner` in `phase2_sst` mode matching `jepa_lab.model.reasoner.JEPAReasoner`.
@@ -534,6 +565,7 @@ impl JEPAReasoner {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn predictor_bwd<B: Backend>(
         &mut self,
         backend: &B,
@@ -542,6 +574,7 @@ impl JEPAReasoner {
         rows: usize,
         accum_base_grad: bool,
         mut lora: Option<&mut LoRAAdapter>,
+        d_l2_norm: Option<&[f32]>,
     ) -> Result<Vec<f32>> {
         let d_model = self.cfg.d_model;
         let hidden = d_model * 2;
@@ -557,6 +590,24 @@ impl JEPAReasoner {
             eps,
             &mut d_sum,
         )?;
+        if let Some(d_rho) = d_l2_norm {
+            if d_rho.len() != rows {
+                return Err(AppError::ShapeMismatch {
+                    name: "JEPAReasoner::predictor_bwd.d_l2_norm".to_string(),
+                    expected: vec![rows],
+                    got: vec![d_rho.len()],
+                });
+            }
+            for (r, (&dr, &r_norm)) in d_rho.iter().zip(cache.l2_norm.iter()).enumerate() {
+                if dr != 0.0 && r_norm > 0.0 {
+                    let scale = (dr as f64) / (r_norm as f64);
+                    let off = r * d_model;
+                    for j in 0..d_model {
+                        d_sum[off + j] += ((cache.sum_zh[off + j] as f64) * scale) as f32;
+                    }
+                }
+            }
+        }
 
         let mut d_a1 = vec![0.0f32; rows * hidden];
         let l_fc2 = lora.as_mut().map(|l| &mut l.predictor_fc2);
@@ -940,8 +991,27 @@ impl JEPAReasoner {
         cache: &PredictCache,
         lora: Option<&mut LoRAAdapter>,
     ) -> Result<Vec<f32>> {
+        self.predict_next_latent_bwd_with_radial(backend, d_out, cache, lora, None)
+    }
+
+    pub fn predict_next_latent_bwd_with_radial<B: Backend>(
+        &mut self,
+        backend: &B,
+        d_out: &[f32],
+        cache: &PredictCache,
+        lora: Option<&mut LoRAAdapter>,
+        d_l2_norm: Option<&[f32]>,
+    ) -> Result<Vec<f32>> {
         let accum_base = lora.is_none();
-        self.predictor_bwd(backend, d_out, &cache.inner, cache.rows, accum_base, lora)
+        self.predictor_bwd(
+            backend,
+            d_out,
+            &cache.inner,
+            cache.rows,
+            accum_base,
+            lora,
+            d_l2_norm,
+        )
     }
 
     fn validate_lora(&self, lora: &LoRAAdapter) -> Result<()> {
@@ -1427,7 +1497,36 @@ impl JEPAReasoner {
         d_z_enc_rollout_ext: Option<&[f32]>,
         d_p_rollout_ext: Option<&[f32]>,
         d_z_mid_rollout_ext: Option<&[f32]>,
+        lora: Option<&mut LoRAAdapter>,
+    ) -> Result<()> {
+        self.prefill_and_rollout_bwd_with_radial(
+            backend,
+            cache,
+            d_z_enc_prefix_ext,
+            d_p_prefix_ext,
+            d_z_enc_rollout_ext,
+            d_p_rollout_ext,
+            d_z_mid_rollout_ext,
+            lora,
+            None,
+            None,
+        )
+    }
+
+    /// Backpropagate through rollout and prefill with optional pre-L2 predictor radial gradients.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_and_rollout_bwd_with_radial<B: Backend>(
+        &mut self,
+        backend: &B,
+        cache: &RolloutCache,
+        d_z_enc_prefix_ext: Option<&[f32]>,
+        d_p_prefix_ext: Option<&[f32]>,
+        d_z_enc_rollout_ext: Option<&[f32]>,
+        d_p_rollout_ext: Option<&[f32]>,
+        d_z_mid_rollout_ext: Option<&[f32]>,
         mut lora: Option<&mut LoRAAdapter>,
+        d_prefix_l2_norm: Option<&[f32]>,
+        d_rollout_l2_norm: Option<&[f32]>,
     ) -> Result<()> {
         let d_model = self.cfg.d_model;
         let h = self.cfg.n_heads;
@@ -1489,6 +1588,24 @@ impl JEPAReasoner {
             d_z_mid_rollout_ext,
             max_steps,
         )?;
+        if let Some(s) = d_prefix_l2_norm {
+            if s.len() != b * t_max {
+                return Err(AppError::ShapeMismatch {
+                    name: "JEPAReasoner::prefill_and_rollout_bwd.d_prefix_l2_norm".to_string(),
+                    expected: vec![b, t_max],
+                    got: vec![s.len()],
+                });
+            }
+        }
+        if let Some(s) = d_rollout_l2_norm {
+            if s.len() != b * max_steps {
+                return Err(AppError::ShapeMismatch {
+                    name: "JEPAReasoner::prefill_and_rollout_bwd.d_rollout_l2_norm".to_string(),
+                    expected: vec![b, max_steps],
+                    got: vec![s.len()],
+                });
+            }
+        }
 
         let (cos_tab, sin_tab) = if cache_cap <= self.rope_max_len {
             (self.rope_cos.clone(), self.rope_sin.clone())
@@ -1527,6 +1644,15 @@ impl JEPAReasoner {
                 }
             }
 
+            let step_d_rho = d_rollout_l2_norm.map(|ext| {
+                let mut v = vec![0.0f32; b];
+                for bi in 0..b {
+                    if sc.active[bi] {
+                        v[bi] = ext[bi * max_steps + s];
+                    }
+                }
+                v
+            });
             let mut d_z_enc_step = self.predictor_bwd(
                 backend,
                 &d_p_step,
@@ -1534,6 +1660,7 @@ impl JEPAReasoner {
                 b,
                 accum_base,
                 lora.as_deref_mut(),
+                step_d_rho.as_deref(),
             )?;
             if let Some(ext) = d_z_enc_rollout_ext {
                 for bi in 0..b {
@@ -1838,6 +1965,15 @@ impl JEPAReasoner {
             }
         }
 
+        let masked_prefix_l2 = d_prefix_l2_norm.map(|ext| {
+            let mut v = ext.to_vec();
+            for bi in 0..b {
+                if cache.t0s[bi] < t_max {
+                    v[bi * t_max + cache.t0s[bi]..(bi + 1) * t_max].fill(0.0);
+                }
+            }
+            v
+        });
         let mut d_z_enc_prefix = self.predictor_bwd(
             backend,
             &d_p_prefix,
@@ -1845,6 +1981,7 @@ impl JEPAReasoner {
             prefix_rows,
             accum_base,
             lora.as_deref_mut(),
+            masked_prefix_l2.as_deref(),
         )?;
         if let Some(ext) = d_z_enc_prefix_ext {
             add_inplace(&mut d_z_enc_prefix, ext);

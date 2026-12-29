@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, DeviceSpec, Tensor};
-use crate::config::ExperimentConfig;
+use crate::config::{ExperimentConfig, RegMode};
 use crate::error::{AppError, Result};
 use crate::io::checkpoint::{
     append_metrics_jsonl, load_checkpoint, load_model_safetensors, load_warm_resume_weights,
@@ -13,9 +13,11 @@ use crate::io::memmap::{MemmapShardDataset, discover_train_shards};
 use crate::io::qa_pack::{QaAlignRecord, QaSstRecord, load_qa_align, load_qa_sst};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::infonce::{adaptive_avg_pool1d_varlen_fwd, infonce_fwd_bwd};
+use crate::losses::polarreg::{polarreg_dir_fwd_bwd, polarreg_radial_fwd_bwd};
 use crate::losses::sigreg::sigreg_fwd_bwd;
 use crate::losses::sst::cosine_sst_fwd_bwd;
 use crate::losses::vicreg::vicreg_unif_fwd_bwd;
+use crate::losses::weak_sigreg::weak_sigreg_fwd_bwd;
 use crate::model::JEPAReasoner;
 use crate::optim::ema::ema_update_backbone;
 use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
@@ -288,51 +290,99 @@ pub fn parallel_sst_step_with_dirs<B: Backend>(
     }
 
     let mut sigreg_loss = 0.0f32;
-    if cfg.train.use_sigreg && cfg.train.lambda_sigreg > 0.0 {
+    let mut d_pred_l2_norm: Option<Vec<f32>> = None;
+    if let Some(reg_mode) = cfg.train.active_reg_mode() {
         let lam = cfg.train.lambda_sigreg as f32;
         let ns = cfg.train.sigreg_num_slices;
-        let sampled_e;
-        let sampled_p;
-        let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
-            Some((de, dp, nk, tm)) => (de, dp, nk, tm),
-            None => {
-                sampled_e = sample_sigreg_dirs(d_model, ns, rng);
-                sampled_p = sample_sigreg_dirs(d_model, ns, rng);
-                (
-                    sampled_e.as_slice(),
-                    sampled_p.as_slice(),
-                    SIGREG_NUM_KNOTS,
-                    SIGREG_T_MAX,
-                )
+        match reg_mode {
+            RegMode::Sigreg => {
+                let sampled_e;
+                let sampled_p;
+                let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
+                    Some((de, dp, nk, tm)) => (de, dp, nk, tm),
+                    None => {
+                        sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                        (
+                            sampled_e.as_slice(),
+                            sampled_p.as_slice(),
+                            SIGREG_NUM_KNOTS,
+                            SIGREG_T_MAX,
+                        )
+                    }
+                };
+                let (se, d_se) = sigreg_fwd_bwd(
+                    &z_enc_online,
+                    rows,
+                    d_model,
+                    Some(&valid_mask),
+                    dirs_e,
+                    ns,
+                    num_knots,
+                    t_max_s,
+                );
+                let (sp, d_sp) = sigreg_fwd_bwd(
+                    &pred_online,
+                    rows,
+                    d_model,
+                    Some(&valid_mask),
+                    dirs_p,
+                    ns,
+                    num_knots,
+                    t_max_s,
+                );
+                sigreg_loss = lam * (0.5 * se + 0.5 * sp);
+                add_scaled(&mut d_enc_total, &d_se, 0.5 * lam * loss_scale);
+                add_scaled(&mut d_pred_total, &d_sp, 0.5 * lam * loss_scale);
             }
-        };
-        let (se, d_se) = sigreg_fwd_bwd(
-            &z_enc_online,
-            rows,
-            d_model,
-            Some(&valid_mask),
-            dirs_e,
-            ns,
-            num_knots,
-            t_max_s,
-        );
-        let (sp, d_sp) = sigreg_fwd_bwd(
-            &pred_online,
-            rows,
-            d_model,
-            Some(&valid_mask),
-            dirs_p,
-            ns,
-            num_knots,
-            t_max_s,
-        );
-        sigreg_loss = lam * (0.5 * se + 0.5 * sp);
-        add_scaled(&mut d_enc_total, &d_se, 0.5 * lam * loss_scale);
-        add_scaled(&mut d_pred_total, &d_sp, 0.5 * lam * loss_scale);
+            RegMode::WeakSigreg => {
+                let sampled_e;
+                let sampled_p;
+                let (dirs_e, dirs_p) = match fixed_dirs {
+                    Some((de, dp, _, _)) => (de, dp),
+                    None => {
+                        sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                        (sampled_e.as_slice(), sampled_p.as_slice())
+                    }
+                };
+                let (se, d_se) = weak_sigreg_fwd_bwd(
+                    &z_enc_online,
+                    rows,
+                    d_model,
+                    Some(&valid_mask),
+                    dirs_e,
+                    ns,
+                );
+                let (sp, d_sp) =
+                    weak_sigreg_fwd_bwd(&pred_online, rows, d_model, Some(&valid_mask), dirs_p, ns);
+                sigreg_loss = lam * (0.5 * se + 0.5 * sp);
+                add_scaled(&mut d_enc_total, &d_se, 0.5 * lam * loss_scale);
+                add_scaled(&mut d_pred_total, &d_sp, 0.5 * lam * loss_scale);
+            }
+            RegMode::PolarReg => {
+                let (de, d_de) =
+                    polarreg_dir_fwd_bwd(&z_enc_online, rows, d_model, Some(&valid_mask));
+                let (dp, d_dp) =
+                    polarreg_dir_fwd_bwd(&pred_online, rows, d_model, Some(&valid_mask));
+                let (rp, d_rp) =
+                    polarreg_radial_fwd_bwd(pred_cache.l2_norm(), rows, d_model, Some(&valid_mask));
+                let s = 0.5 * lam * loss_scale;
+                sigreg_loss = lam * (0.5 * de + 0.5 * dp + 0.5 * rp);
+                add_scaled(&mut d_enc_total, &d_de, s);
+                add_scaled(&mut d_pred_total, &d_dp, s);
+                d_pred_l2_norm = Some(d_rp.into_iter().map(|v| v * s).collect());
+            }
+        }
     }
 
-    let d_enc_from_pred =
-        online.predict_next_latent_bwd(backend, &d_pred_total, &pred_cache, None)?;
+    let d_enc_from_pred = online.predict_next_latent_bwd_with_radial(
+        backend,
+        &d_pred_total,
+        &pred_cache,
+        None,
+        d_pred_l2_norm.as_deref(),
+    )?;
     for (de, &dp) in d_enc_total.iter_mut().zip(d_enc_from_pred.iter()) {
         *de += dp;
     }
@@ -503,53 +553,112 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
     }
 
     let mut sigreg_loss = 0.0f32;
-    if cfg.train.use_sigreg && cfg.train.lambda_sigreg > 0.0 {
+    let mut d_prefix_l2_norm: Option<Vec<f32>> = None;
+    let mut d_rollout_l2_norm: Option<Vec<f32>> = None;
+    if let Some(reg_mode) = cfg.train.active_reg_mode() {
         let lam = cfg.train.lambda_sigreg as f32;
         let ns = cfg.train.sigreg_num_slices;
-        let sampled_e;
-        let sampled_p;
-        let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
-            Some((de, dp, nk, tm)) => (de, dp, nk, tm),
-            None => {
-                sampled_e = sample_sigreg_dirs(d_model, ns, rng);
-                sampled_p = sample_sigreg_dirs(d_model, ns, rng);
-                (
-                    sampled_e.as_slice(),
-                    sampled_p.as_slice(),
-                    SIGREG_NUM_KNOTS,
-                    SIGREG_T_MAX,
-                )
-            }
-        };
-        let (se, d_se) = sigreg_fwd_bwd(
-            &enc_comb,
-            comb_rows,
-            d_model,
-            Some(&comb_mask),
-            dirs_e,
-            ns,
-            num_knots,
-            t_max_s,
-        );
-        let (sp, d_sp) = sigreg_fwd_bwd(
-            &pred_comb,
-            comb_rows,
-            d_model,
-            Some(&comb_mask),
-            dirs_p,
-            ns,
-            num_knots,
-            t_max_s,
-        );
-        sigreg_loss = lam * (0.5 * se + 0.5 * sp);
         let s = 0.5 * lam * loss_scale;
-        add_scaled(&mut d_z_enc_prefix, &d_se[..pref_elems], s);
-        add_scaled(&mut d_z_enc_rollout, &d_se[pref_elems..], s);
-        add_scaled(&mut d_p_prefix, &d_sp[..pref_elems], s);
-        add_scaled(&mut d_p_rollout, &d_sp[pref_elems..], s);
+        match reg_mode {
+            RegMode::Sigreg => {
+                let sampled_e;
+                let sampled_p;
+                let (dirs_e, dirs_p, num_knots, t_max_s) = match fixed_dirs {
+                    Some((de, dp, nk, tm)) => (de, dp, nk, tm),
+                    None => {
+                        sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                        (
+                            sampled_e.as_slice(),
+                            sampled_p.as_slice(),
+                            SIGREG_NUM_KNOTS,
+                            SIGREG_T_MAX,
+                        )
+                    }
+                };
+                let (se, d_se) = sigreg_fwd_bwd(
+                    &enc_comb,
+                    comb_rows,
+                    d_model,
+                    Some(&comb_mask),
+                    dirs_e,
+                    ns,
+                    num_knots,
+                    t_max_s,
+                );
+                let (sp, d_sp) = sigreg_fwd_bwd(
+                    &pred_comb,
+                    comb_rows,
+                    d_model,
+                    Some(&comb_mask),
+                    dirs_p,
+                    ns,
+                    num_knots,
+                    t_max_s,
+                );
+                sigreg_loss = lam * (0.5 * se + 0.5 * sp);
+                add_scaled(&mut d_z_enc_prefix, &d_se[..pref_elems], s);
+                add_scaled(&mut d_z_enc_rollout, &d_se[pref_elems..], s);
+                add_scaled(&mut d_p_prefix, &d_sp[..pref_elems], s);
+                add_scaled(&mut d_p_rollout, &d_sp[pref_elems..], s);
+            }
+            RegMode::WeakSigreg => {
+                let sampled_e;
+                let sampled_p;
+                let (dirs_e, dirs_p) = match fixed_dirs {
+                    Some((de, dp, _, _)) => (de, dp),
+                    None => {
+                        sampled_e = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_p = sample_sigreg_dirs(d_model, ns, rng);
+                        (sampled_e.as_slice(), sampled_p.as_slice())
+                    }
+                };
+                let (se, d_se) = weak_sigreg_fwd_bwd(
+                    &enc_comb,
+                    comb_rows,
+                    d_model,
+                    Some(&comb_mask),
+                    dirs_e,
+                    ns,
+                );
+                let (sp, d_sp) = weak_sigreg_fwd_bwd(
+                    &pred_comb,
+                    comb_rows,
+                    d_model,
+                    Some(&comb_mask),
+                    dirs_p,
+                    ns,
+                );
+                sigreg_loss = lam * (0.5 * se + 0.5 * sp);
+                add_scaled(&mut d_z_enc_prefix, &d_se[..pref_elems], s);
+                add_scaled(&mut d_z_enc_rollout, &d_se[pref_elems..], s);
+                add_scaled(&mut d_p_prefix, &d_sp[..pref_elems], s);
+                add_scaled(&mut d_p_rollout, &d_sp[pref_elems..], s);
+            }
+            RegMode::PolarReg => {
+                let prefix_l2 = cache.prefix_l2_norm();
+                let rollout_l2 = cache.rollout_l2_norm();
+                let mut l2_comb = Vec::with_capacity(comb_rows);
+                l2_comb.extend_from_slice(prefix_l2);
+                l2_comb.extend_from_slice(&rollout_l2);
+                let (de, d_de) =
+                    polarreg_dir_fwd_bwd(&enc_comb, comb_rows, d_model, Some(&comb_mask));
+                let (dp, d_dp) =
+                    polarreg_dir_fwd_bwd(&pred_comb, comb_rows, d_model, Some(&comb_mask));
+                let (rp, d_rp) =
+                    polarreg_radial_fwd_bwd(&l2_comb, comb_rows, d_model, Some(&comb_mask));
+                sigreg_loss = lam * (0.5 * de + 0.5 * dp + 0.5 * rp);
+                add_scaled(&mut d_z_enc_prefix, &d_de[..pref_elems], s);
+                add_scaled(&mut d_z_enc_rollout, &d_de[pref_elems..], s);
+                add_scaled(&mut d_p_prefix, &d_dp[..pref_elems], s);
+                add_scaled(&mut d_p_rollout, &d_dp[pref_elems..], s);
+                d_prefix_l2_norm = Some(d_rp[..pref_rows].iter().map(|&v| v * s).collect());
+                d_rollout_l2_norm = Some(d_rp[pref_rows..].iter().map(|&v| v * s).collect());
+            }
+        }
     }
 
-    online.prefill_and_rollout_bwd(
+    online.prefill_and_rollout_bwd_with_radial(
         backend,
         &cache,
         Some(&d_z_enc_prefix),
@@ -558,6 +667,8 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
         Some(&d_p_rollout),
         None,
         None,
+        d_prefix_l2_norm.as_deref(),
+        d_rollout_l2_norm.as_deref(),
     )?;
 
     let total = (sst_loss + vicreg_loss + sigreg_loss) as f64;
@@ -716,32 +827,59 @@ pub fn answer_align_step_with_dirs<B: Backend>(
     }
 
     let mut sigreg_loss = 0.0f32;
-    if cfg.train.use_sigreg && cfg.train.lambda_sigreg > 0.0 {
+    let mut d_rollout_l2_norm: Option<Vec<f32>> = None;
+    if let Some(reg_mode) = cfg.train.active_reg_mode() {
         let lam = cfg.train.lambda_sigreg as f32;
         let ns = cfg.train.sigreg_num_slices;
-        let sampled_dirs;
-        let (dirs, num_knots, t_max_s) = match fixed_dirs {
-            Some((d, nk, tm)) => (d, nk, tm),
-            None => {
-                sampled_dirs = sample_sigreg_dirs(d_model, ns, rng);
-                (sampled_dirs.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX)
+        let s = lam * loss_scale;
+        match reg_mode {
+            RegMode::Sigreg => {
+                let sampled_dirs;
+                let (dirs, num_knots, t_max_s) = match fixed_dirs {
+                    Some((d, nk, tm)) => (d, nk, tm),
+                    None => {
+                        sampled_dirs = sample_sigreg_dirs(d_model, ns, rng);
+                        (sampled_dirs.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX)
+                    }
+                };
+                let (sl, d_sl) = sigreg_fwd_bwd(
+                    &out.p_rollout,
+                    rows,
+                    d_model,
+                    None,
+                    dirs,
+                    ns,
+                    num_knots,
+                    t_max_s,
+                );
+                sigreg_loss = lam * sl;
+                add_scaled(&mut d_p_rollout, &d_sl, s);
             }
-        };
-        let (sl, d_sl) = sigreg_fwd_bwd(
-            &out.p_rollout,
-            rows,
-            d_model,
-            None,
-            dirs,
-            ns,
-            num_knots,
-            t_max_s,
-        );
-        sigreg_loss = lam * sl;
-        add_scaled(&mut d_p_rollout, &d_sl, lam * loss_scale);
+            RegMode::WeakSigreg => {
+                let sampled_dirs;
+                let dirs = match fixed_dirs {
+                    Some((d, _, _)) => d,
+                    None => {
+                        sampled_dirs = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_dirs.as_slice()
+                    }
+                };
+                let (sl, d_sl) = weak_sigreg_fwd_bwd(&out.p_rollout, rows, d_model, None, dirs, ns);
+                sigreg_loss = lam * sl;
+                add_scaled(&mut d_p_rollout, &d_sl, s);
+            }
+            RegMode::PolarReg => {
+                let (dp, d_dp) = polarreg_dir_fwd_bwd(&out.p_rollout, rows, d_model, None);
+                let rollout_l2 = cache.rollout_l2_norm();
+                let (rp, d_rp) = polarreg_radial_fwd_bwd(&rollout_l2, rows, d_model, None);
+                sigreg_loss = lam * (dp + rp);
+                add_scaled(&mut d_p_rollout, &d_dp, s);
+                d_rollout_l2_norm = Some(d_rp.into_iter().map(|v| v * s).collect());
+            }
+        }
     }
 
-    online.prefill_and_rollout_bwd(
+    online.prefill_and_rollout_bwd_with_radial(
         backend,
         &cache,
         None,
@@ -750,6 +888,8 @@ pub fn answer_align_step_with_dirs<B: Backend>(
         Some(&d_p_rollout),
         None,
         None,
+        None,
+        d_rollout_l2_norm.as_deref(),
     )?;
 
     let total = (chunk_loss + INFONCE_WEIGHT * infonce_loss + vicreg_loss + sigreg_loss) as f64;
