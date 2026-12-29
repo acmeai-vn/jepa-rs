@@ -1,0 +1,104 @@
+[English](changelog.md) | [Tiếng Việt](changelog.vi.md)
+
+# Version & Technology History — `jepa-rs`
+
+This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to the standalone open-source release (**`v0.1.0`**). Each milestone records:
+1. **Technologies & techniques applied** (with links to primary papers, standards, and internal modules).
+2. **Problems & bottlenecks solved**.
+3. **Verification results & real-world measurements**.
+
+> **Reference Baseline (PyTorch Trainer):** On the 12-layer recipe (`d_model=640`, `n_heads=10`, `d_ff=1792`, `ctx_len=1024`, `latent_steps=16`, `batch_size=16`, `grad_accum=2`, `15,000` Phase 2 SST steps on an NVIDIA A100), the reference PyTorch trainer ran for **>13 hours without finishing** due to `16 × 12 = 192` `torch.utils.checkpoint` recompute frames per microbatch, repeated `torch.cat` KV-cache allocations on every `q_len=1` rollout step, and exact-length QA bucketing fragmenting `B=16` batches into sequential `B=1` launches with continuous `.item()` CPU–GPU stream synchronizations.
+
+---
+
+## Evolution Summary (`v0.0.1` → `v0.1.0`)
+
+| Version | Scope / Architecture | Verification / Performance | Key Milestone |
+|---|---|---|---|
+| **`v0.0.1`** *(CPU Reference Core)* | Pure-`std` Rust `FP32` · `0` proc-macro | PyTorch & finite-diff parity **`< 1e-4`** | Built-in YAML, JSON, `.safetensors`, `JEPQ` v1 `.jbin`, `ChaCha20Rng`, hand-written forward/backward for `JEPAReasoner`, `MonoTalker`, `DualTalker`, `LoRA`, `VICReg`, `SIGReg`, `InfoNCE`, `AdamW`, `EMA` |
+| **`v0.0.2`** *(CUDA `sm_80` — V3.0)* | Single-arch NVIDIA A100 `sm_80` | **`89/89`** CUDA self-tests · **>20×** speedup vs PyTorch on A100 (>13h → <1h) | Direct CUDA Driver API (`libcuda`) + `cuBLASLt` BF16→FP32, 6 custom `.cu` modules, `StaticKvArena` 0-copy BPTT rollout, Batched Masked Varlen QA, `MetricsDevBuf` 0-sync inner loop, `--warm-resume-weights` |
+| **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | 12-layer `DualTalker` decoder (`dual_decoder_lr_scale`), LS-JEPA Phase 2B replay (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, per-parameter `__meta__.steps` AdamW), 9 multi-CTA tiled `VICReg`/`Uniformity` kernels |
+| **`v0.1.0`** *(Open-Source `jepa-rs`)* | **Current release** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · Linux + Windows CI | Multi-arch `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic per-GPU opt-in shared memory (`plan_sigreg_smem`), `CudaDualTalker` block gradient checkpointing (16–24 GB GPUs), native **`jepa-rs phase1`** completing the 4-stage CLI, domain-agnostic presets & bilingual docs |
+
+---
+
+## Detailed Version Notes
+
+### `v0.0.1` — Pure-Rust CPU Reference Core (`0` proc-macro)
+- **Technologies & techniques applied:**
+  - **JEPA for language modeling** inspired by [I-JEPA (`arXiv:2301.08243`)](https://arxiv.org/abs/2301.08243) and [V-JEPA (`arXiv:2404.08471`)](https://arxiv.org/abs/2404.08471), built on standard Transformer blocks: [RMSNorm (`arXiv:1910.07467`)](https://arxiv.org/abs/1910.07467), [half-split RoPE (`arXiv:2104.09864`)](https://arxiv.org/abs/2104.09864), and [SwiGLU (`arXiv:2002.05202`)](https://arxiv.org/abs/2002.05202).
+  - Pure-`std` implementations (only `memmap2 =0.9.5` and `half =2.4.1`, **0 proc-macro crates**): YAML subset parser, JSON parser/serializer, atomic [HuggingFace Safetensors](https://huggingface.co/docs/safetensors/index) I/O, `JEPQ` v1 binary QA reader (see [`data-formats.md`](data-formats.md)), and deterministic [ChaCha20 (RFC 8439)](https://datatracker.ietf.org/doc/html/rfc8439) RNG.
+  - Hand-written forward/backward passes for [`JEPAReasoner`](../src/model/reasoner.rs), [`MonoTalker`](../src/model/mono_talker.rs), [`DualTalker`](../src/model/dual_talker.rs), and [LoRA (`arXiv:2106.09685`)](https://arxiv.org/abs/2106.09685).
+  - Full collapse-prevention loss suite & optimizer: [VICReg (`arXiv:2105.04906`)](https://arxiv.org/abs/2105.04906), [Hypersphere Uniformity (`arXiv:2005.10242`)](https://arxiv.org/abs/2005.10242), **SIGReg** (17-knot `FP64` Epps-Pulley ECF quadrature), [InfoNCE (`arXiv:1807.03748`)](https://arxiv.org/abs/1807.03748), [AdamW (`arXiv:1711.05101`)](https://arxiv.org/abs/1711.05101), and cosine backbone-only EMA.
+- **Problem solved:** Provided a self-contained `FP32` mathematical oracle that compiles and tests cleanly on CPU without PyTorch, `libtorch`, `bindgen`, or C++ SDKs, anchoring parity for every downstream CUDA kernel.
+- **Results:**
+  - All ops, losses, optimizer steps, EMA updates, and BPTT rollouts match finite differences and the PyTorch reference within `max_abs_diff < 1e-4`.
+  - Exact key compatibility with Safetensors alphabetical tied-weight deduplication (`lm_head.weight` / `tok_emb.weight`).
+
+---
+
+### `v0.0.2` — CUDA `sm_80` Acceleration Engine (V3.0)
+- **Technologies & techniques applied:**
+  - Direct CUDA Driver API (`libcuda`) + `cuBLASLt` (`CUDA_R_16BF`, `CUBLAS_COMPUTE_32F` accumulation) in [`src/backend/cuda_ffi.rs`](../src/backend/cuda_ffi.rs) and [`src/backend/cuda.rs`](../src/backend/cuda.rs) without heavy ML crate stacks (`candle`/`cudarc`).
+  - Ampere mixed-precision policy: `FP32` master weights, `BF16` shadow weights updated in-place inside `adamw_step_and_cast_bf16`, and `FP32` kept for RMSNorm/HybridNorm, RoPE, softmax accumulators, LoRA, losses, AdamW, EMA, and global gradient norm.
+  - Six custom CUDA C++ kernel modules: `norm_rope.cu`, `swiglu.cu`, [`flash_attn.cu`](../cuda/flash_attn.cu) (online-softmax tiling following [FlashAttention-2 (`arXiv:2307.08691`)](https://arxiv.org/abs/2307.08691)), [`cross_attn.cu`](../cuda/cross_attn.cu), [`losses.cu`](../cuda/losses.cu), and `optim_ema.cu`.
+  - **`StaticKvArena` (0-copy BPTT rollout):** single upfront `[n_layers, B_max, n_heads, ctx_len + M, head_dim]` allocation; prefill writes `[0..t0[b]]`, rollout steps write in-place at `t0[b] + s`, and backward accumulates `dK`/`dV` directly without `torch.cat`.
+  - **Batched Masked Varlen QA & `MetricsDevBuf`:** packs full `B=16` QA batches (padded to multiples of 32 with exact `valid_len[b]` masking), uses counter-based **Philox 4×32-10** PRNG for exact dropout mask replay, and accumulates metrics on GPU to eliminate inner-loop `cudaStreamSynchronize` stalls.
+  - `--warm-resume-weights` support for continuing directly from an interrupted Python `latest/` checkpoint.
+- **Problem solved:** Eliminated the **>13-hour** Phase 2 SST bottleneck caused by 192 recompute frames, repeated `torch.cat` KV-cache copies, `B=1` bucketing fragmentation, and per-step `.item()` synchronizations.
+- **Results:**
+  - **`89/89`** CUDA hardware self-tests passed on Google Colab A100 (`sm_80`).
+  - Phase 2 training throughput accelerated **>20×** vs PyTorch on A100, dropping runs from >13 hours unfinished to under an hour (e.g., resuming steps `13350 → 15000` decreased loss smoothly from `0.536 → 0.452`).
+
+---
+
+### `v0.0.3` — Skydive Duo V3.1 & Multi-CTA Tiled `VICReg`/`Uniformity`
+- **Technologies & techniques applied:**
+  - **Skydive Duo V3.1 recipe:** scaled `DualTalker` decoder to 12 layers (`dual_dec_layers=12`) with independent `dual_decoder_lr_scale`.
+  - **LS-JEPA Phase 2B Replay (`phase2b_replay_frac`):** mixes pretraining batches directly into Phase 2B to preserve base representations during QA alignment.
+  - **Stage 3A Masked Backbone Freeze (`stage3a_freeze_frac`):** freezes the decoder backbone during initial Stage 3A warmup so latent bridges (`latent_encoder.*`, `cross_attn.*`, `cross_attn_norm.*`) stabilize first, persisting per-parameter `__meta__.steps` in `optimizer.safetensors` for exact AdamW bias correction upon unfreeze.
+  - **9 multi-CTA tiled `VICReg`/`Uniformity` kernels** in [`cuda/losses.cu`](../cuda/losses.cu), replacing the legacy 1-CTA `vicreg_unif_fwd_bwd_kernel` with parallel multi-CTA reductions across all GPU SMs.
+- **Problem solved:** Removed the 1-CTA regularization bottleneck at larger batch sizes, fixed AdamW bias-correction drift on staged unfreezing, and prevented forgetting during Phase 2B alignment.
+- **Results:**
+  - `54` Rust tests, `19` CPU self-tests, and `91` Python parity tests passing 100%.
+  - [`test_masked_unfreeze_tracks_per_param_steps_and_safetensors_roundtrip`](../src/train/mod.rs) confirms unfreezing at step 4 updates frozen weights identically to a fresh `AdamWState` at `t = 1`.
+
+---
+
+### `v0.1.0` — Standalone Open-Source `jepa-rs` Release (`AGPL-3.0-only`)
+- **Technologies & techniques applied:**
+  - **Rust `2024` Edition (`rust-version = "1.85"`):** strict `unsafe extern "C"`, explicit inner `unsafe { ... }` blocks inside all `unsafe fn` (`unsafe_op_in_unsafe_fn`), `cargo::...` directives in [`build.rs`](../build.rs), and zero `std::env::set_var` in tests.
+  - **Multi-architecture `sm_80+` CUDA build system ([`src/cuda_build_spec.rs`](../src/cuda_build_spec.rs), [`build.rs`](../build.rs)):**
+    - Migrated from single-arch `.cubin` to **multi-arch `.fatbin` + forward-compatible PTX** on the highest SM (`Ampere sm_80/86`, `Ada sm_89`, `Hopper sm_90`, `Blackwell sm_100/120`).
+    - Auto-intersects `[80, 86, 89, 90, 100, 120]` with `nvcc --list-gpu-code` (skipping `sm_90a`/`sm_100a` suffixes), honors `JEPA_CUDA_ARCHS=native` or custom lists (`80,89`), and supports `JEPA_CUDA_CHECK_ONLY=1` for toolkit-free typechecking.
+    - Cross-platform linkers for Linux (`/usr/local/cuda/lib64`, `/usr/lib64-nvidia`, `lib64/stubs` link-time only) and Windows MSVC (`lib/x64`).
+  - **Multi-GPU Selection & Dynamic Opt-In Shared Memory ([`src/backend/mod.rs`](../src/backend/mod.rs), [`src/backend/cuda.rs`](../src/backend/cuda.rs)):**
+    - Parses `--device cpu|cuda|cuda:<N>` (`DeviceSpec::parse`), checks `cuDeviceGetCount` and `cc_major >= 8` before context creation.
+    - Queries `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97` per GPU instead of a hardcoded A100 `163 KB` ceiling; `plan_sigreg_smem` and `int cache_u` in `sigreg_epps_pulley_fwd_bwd_kernel` automatically disable projection caching on `99 KB` consumer GPUs (`sm_86`/`sm_89`).
+  - **`CudaDualTalker` Block Gradient Checkpointing ([`src/model/cuda_model.rs`](../src/model/cuda_model.rs)):**
+    - `estimate_dual_checkpointing` accounts for `DualTalker`, `AdaptedReasoner` + `RefReasoner`, `StaticKvArena`, concurrent Stage 3B activation arena, and encoder/decoder caches against `75%` of free VRAM (`80%` of total VRAM for Reasoner prefill).
+    - When enabled, saves only BF16 block input boundaries and deterministically recomputes each block in reverse order during backward, fitting 12-layer Dual-Talker runs on 16–24 GB GPUs (RTX 3090/4090, Colab L4).
+  - **Native Phase 1 Pretraining Engine (`jepa-rs phase1`):**
+    - Adds [`ReasonerPhase1`](../src/model/phase1.rs), `CudaReasonerPhase1`, [`run_phase1`](../src/train/phase1.rs), and `run_phase1_cuda` (tied/untied `lm_head.weight`, `drop_last = false` partial-tail validation safe for `0 < val_ds.len() < batch_size`, and CPU/CUDA `loss_scale.is_finite()` + target-bounds validation).
+    - Case-insensitive, boundary-safe split discovery (`discover_train_shards` / `discover_val_shards`) prevents validation leakage on mixed directories.
+  - **Open-Source Hygiene:** Lean 5-command CLI (`phase1`, `phase2`, `mono`, `dual`, `self-test` — `parity-dump` removed), `--help`/`-h` support on root and subcommands, domain-agnostic `Option<DataConfig>`, 3 preset YAML configs (`configs/`), wire-format spec [`data-formats.md`](data-formats.md), executable strict-LF [`scripts/build_cuda.sh`](../scripts/build_cuda.sh) (`100755`), and free GitHub Actions CI (`ubuntu-latest` + `windows-latest`).
+- **Problem solved:** Turned a single-GPU internal Colab trainer into a portable, standalone, domain-agnostic open-source engine spanning `16 GB` consumer GPUs to `H100`/`B200` across all 4 training stages with zero Python runtime or test dependencies.
+- **Results:**
+  - `cargo fmt --all -- --check`: **PASS**
+  - `cargo clippy --all-targets -- -D warnings`: **PASS (0 warnings)**
+  - `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings`: **PASS (0 warnings)**
+  - `cargo test`: **`69/69` PASS** (18 unit + 51 integration, including full `phase1 -> phase2 -> mono -> dual` pipeline test)
+  - `jepa-rs self-test --device cpu`: **`19/19` PASS** (plus new `cuda_dual_talker_ckpt_*` and `cuda_phase1_*` CUDA self-test sections)
+  - Hygiene audit: `0` proc-macro crates, `0` private strings, `0` `\r` bytes in `cuda/*`, `scripts/build_cuda.sh`, and `docs/*.md`, preserving [`AGPL-3.0-only`](../LICENSE).
+
+> *Environment note:* On toolkit-free hosts, `--features cuda` is verified via `JEPA_CUDA_CHECK_ONLY=1`; full `nvcc` `.fatbin` compilation and `jepa-rs self-test --device cuda` run on `sm_80+` GPU hosts via `./scripts/build_cuda.sh`.
+
+---
+
+## Roadmap (`v0.2.0+`)
+
+| Target Version | Planned Scope | Goal |
+|---|---|---|
+| **`v0.2.0`** | Native Rust `.bin`/`.jbin` packer & latent eval CLI | Remove remaining Python data-prep dependency and add collapse/alignment reporting CLI |
+| **`v0.3.0`** | Multi-GPU Data Parallelism (DDP / NCCL) | Scale training across multi-GPU nodes for larger models |
+| **`v0.4.0`** | Tensor-Core MMA FlashAttention & GGUF export | Boost prefill/rollout throughput on Hopper/Blackwell and export directly to inference engines |

@@ -626,7 +626,7 @@ impl Drop for CudaModule {
     }
 }
 
-/// Collection of compiled `sm_80` kernel modules used by Tasks 9 & 10.
+/// Collection of compiled multi-architecture `.fatbin` CUDA kernel modules.
 pub struct CudaKernelModules {
     pub norm_rope: CudaModule,
     pub swiglu: CudaModule,

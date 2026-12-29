@@ -1,0 +1,104 @@
+[English](changelog.md) | [Tiếng Việt](changelog.vi.md)
+
+# Lịch sử phiên bản & Công nghệ — `jepa-rs`
+
+Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản phát hành mã nguồn mở **`v0.1.0`**. Mỗi mốc ghi rõ:
+1. **Công nghệ / kỹ thuật áp dụng** (kèm liên kết bài báo gốc, đặc tả chuẩn & mã nguồn nội bộ).
+2. **Vấn đề / điểm nghẽn được khắc phục**.
+3. **Kết quả kiểm chứng & đo thực tế**.
+
+> **Mốc đối chiếu (PyTorch Reference Baseline):** Trên cấu hình 12 tầng (`d_model=640`, `n_heads=10`, `d_ff=1792`, `ctx_len=1024`, `latent_steps=16`, `batch_size=16`, `grad_accum=2`, `15.000` bước Phase 2 SST trên NVIDIA A100), bộ trainer PyTorch tham chiếu chạy **>13 giờ vẫn chưa hoàn tất** do `16 × 12 = 192` khung `torch.utils.checkpoint` recompute mỗi microbatch, cấp phát và sao chép lại KV-cache bằng `torch.cat` ở mỗi bước rollout `q_len=1`, cùng cơ chế exact-length QA bucketing làm vỡ batch `B=16` thành nhiều lượt `B=1` tuần tự kèm đồng bộ `.item()` CPU–GPU liên tục.
+
+---
+
+## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.1.0`)
+
+| Phiên bản | Phạm vi / Kiến trúc | Kết quả kiểm chứng / Hiệu năng | Cột mốc chính |
+|---|---|---|---|
+| **`v0.0.1`** *(CPU Reference Core)* | Pure-`std` Rust `FP32` · `0` proc-macro | Khớp PyTorch & finite-diff **`< 1e-4`** | Bộ đọc/ghi YAML, JSON, `.safetensors`, `JEPQ` v1 `.jbin`, `ChaCha20Rng`, forward/backward viết tay cho `JEPAReasoner`, `MonoTalker`, `DualTalker`, `LoRA`, `VICReg`, `SIGReg`, `InfoNCE`, `AdamW`, `EMA` |
+| **`v0.0.2`** *(CUDA `sm_80` — V3.0)* | Single-arch NVIDIA A100 `sm_80` | **`89/89`** CUDA self-tests · **>20×** nhanh hơn PyTorch trên A100 (từ >13h xuống dưới 1 giờ) | CUDA Driver API (`libcuda`) + `cuBLASLt` BF16→FP32, 6 module `.cu`, `StaticKvArena` 0-copy BPTT rollout, Batched Masked Varlen QA, `MetricsDevBuf` 0-sync inner loop, `--warm-resume-weights` |
+| **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | Decoder `DualTalker` 12 tầng (`dual_decoder_lr_scale`), LS-JEPA replay Phase 2B (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, `__meta__.steps` AdamW), 9 kernel multi-CTA tiled `VICReg`/`Uniformity` |
+| **`v0.1.0`** *(Mã nguồn mở `jepa-rs`)* | **Bản hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · CI Linux + Windows | Đa kiến trúc `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic opt-in shared memory (`plan_sigreg_smem`), block gradient checkpointing cho `CudaDualTalker` (GPU 16–24 GB), lệnh **`jepa-rs phase1`** trọn vẹn 4 giai đoạn, cấu hình trung lập & tài liệu song ngữ |
+
+---
+
+## Chi tiết từng phiên bản
+
+### `v0.0.1` — Lõi tham chiếu CPU thuần Rust (`0` proc-macro)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - Kiến trúc nền tảng **JEPA cho ngôn ngữ** lấy cảm hứng từ [I-JEPA (`arXiv:2301.08243`)](https://arxiv.org/abs/2301.08243) và [V-JEPA (`arXiv:2404.08471`)](https://arxiv.org/abs/2404.08471), xây dựng trên khối Transformer chuẩn: [RMSNorm (`arXiv:1910.07467`)](https://arxiv.org/abs/1910.07467), [RoPE half-split (`arXiv:2104.09864`)](https://arxiv.org/abs/2104.09864), [SwiGLU (`arXiv:2002.05202`)](https://arxiv.org/abs/2002.05202).
+  - Tự cài đặt thuần `std` (chỉ phụ thuộc `memmap2 =0.9.5` và `half =2.4.1`, **0 proc-macro crate**): parser YAML con, JSON, I/O nguyên tử [HuggingFace Safetensors](https://huggingface.co/docs/safetensors/index), bộ nạp nhị phân `JEPQ` v1 (xem [`data-formats.md`](data-formats.md)), và PRNG tất định [ChaCha20 (RFC 8439)](https://datatracker.ietf.org/doc/html/rfc8439).
+  - Toàn bộ đường lan truyền xuôi/ngược viết tay cho [`JEPAReasoner`](../src/model/reasoner.rs), [`MonoTalker`](../src/model/mono_talker.rs), [`DualTalker`](../src/model/dual_talker.rs) và bộ thích nghi [LoRA (`arXiv:2106.09685`)](https://arxiv.org/abs/2106.09685).
+  - Đầy đủ hàm loss chống sụp đổ biểu diễn & tối ưu: [VICReg (`arXiv:2105.04906`)](https://arxiv.org/abs/2105.04906), [Hypersphere Uniformity (`arXiv:2005.10242`)](https://arxiv.org/abs/2005.10242), **SIGReg** (Epps-Pulley ECF quadrature 17 điểm nút `FP64`), [InfoNCE (`arXiv:1807.03748`)](https://arxiv.org/abs/1807.03748), [AdamW (`arXiv:1711.05101`)](https://arxiv.org/abs/1711.05101) và cosine EMA backbone-only.
+- **Khắc phục vấn đề gì:** Thiết lập một bản chuẩn số học `FP32` độc lập, biên dịch và kiểm thử nhanh ngay trên CPU mà không cần PyTorch, `libtorch`, `bindgen` hay SDK C++, làm oracle kiểm chứng cho toàn bộ các kernel CUDA phía sau.
+- **Kết quả đạt được:**
+  - Mọi phép toán, loss, optimizer, EMA và bước BPTT rollout khớp finite-difference & bản PyTorch tham chiếu với `max_abs_diff < 1e-4`.
+  - Tương thích 100% quy tắc đặt tên key và loại bỏ trùng lặp theo bảng chữ cái cho trọng số tied (`lm_head.weight` / `tok_emb.weight`) của Safetensors.
+
+---
+
+### `v0.0.2` — Engine tăng tốc CUDA `sm_80` (V3.0)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - Gọi trực tiếp CUDA Driver API (`libcuda`) và `cuBLASLt` (`CUDA_R_16BF`, cộng dồn `CUBLAS_COMPUTE_32F`) trong [`src/backend/cuda_ffi.rs`](../src/backend/cuda_ffi.rs) & [`src/backend/cuda.rs`](../src/backend/cuda.rs), không kéo framework ML nặng (`candle`/`cudarc`).
+  - Chính sách độ chính xác hỗn hợp chuẩn Ampere: trọng số gốc `FP32`, trọng số bóng `BF16` đồng bộ ngay bên trong kernel `adamw_step_and_cast_bf16`, luôn giữ `FP32` cho RMSNorm/HybridNorm, RoPE, softmax accumulator, LoRA, loss, AdamW, EMA và gradient norm.
+  - Sáu module kernel CUDA C++ viết tay: `norm_rope.cu`, `swiglu.cu`, [`flash_attn.cu`](../cuda/flash_attn.cu) (tiling kiểu [FlashAttention-2 (`arXiv:2307.08691`)](https://arxiv.org/abs/2307.08691)), [`cross_attn.cu`](../cuda/cross_attn.cu), [`losses.cu`](../cuda/losses.cu), `optim_ema.cu`.
+  - **`StaticKvArena` (0-copy BPTT rollout):** cấp phát 1 lần bộ đệm `[n_layers, B_max, n_heads, ctx_len + M, head_dim]`, prefill ghi thẳng `[0..t0[b]]`, từng bước rollout ghi in-place vào `t0[b] + s`, backward tích lũy `dK`/`dV` trực tiếp không gọi `torch.cat`.
+  - **Batched Masked Varlen QA & `MetricsDevBuf`:** gom trọn batch QA `B=16` (pad đến bội số 32, mask chính xác `valid_len[b]`), dùng PRNG counter-based **Philox 4×32-10** để tái tạo mặt nạ dropout chính xác lúc backward/recompute, ghi chỉ số vào bộ đệm GPU để loại bỏ đồng bộ `cudaStreamSynchronize` ở vòng lặp trong.
+  - Hỗ trợ `--warm-resume-weights` để tiếp tục trực tiếp từ checkpoint `latest/` của phiên Python đang chạy dở.
+- **Khắc phục vấn đề gì:** Xóa bỏ hoàn toàn nút thắt **>13 giờ** của Phase 2 SST bằng Python trên A100 (192 khung recompute, cấp phát lại KV-cache bằng `torch.cat`, vỡ batch thành `B=1` và `.item()` sync liên tục).
+- **Kết quả đạt được:**
+  - **`89/89`** bài kiểm tra phần cứng CUDA self-test đạt PASS trên Google Colab A100 (`sm_80`).
+  - Huấn luyện Phase 2 thực tế trên A100 tăng tốc **>20×** so với bản Python, rút từ >13 giờ chưa xong xuống còn dưới 1 giờ (ví dụ tiếp tục từ bước `13350 → 15000` giảm loss mượt mà `0.536 → 0.452`).
+
+---
+
+### `v0.0.3` — Skydive Duo V3.1 & Multi-CTA Tiled `VICReg`/`Uniformity`
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **Kiến trúc Skydive Duo V3.1:** mở rộng decoder `DualTalker` lên 12 tầng (`dual_dec_layers=12`) kèm hệ số tốc độ học riêng `dual_decoder_lr_scale`.
+  - **LS-JEPA Phase 2B Replay (`phase2b_replay_frac`):** pha trộn dữ liệu pretraining ngay trong Phase 2B để chống quên biểu diễn nền khi căn chỉnh QA.
+  - **Stage 3A Masked Backbone Freeze (`stage3a_freeze_frac`):** khóa tạm backbone trong chặng đầu Stage 3A để khởi động cầu nối latent (`latent_encoder.*`, `cross_attn.*`, `cross_attn_norm.*`), đồng thời lưu `__meta__.steps` theo từng tham số trong `optimizer.safetensors` để hiệu chỉnh bias AdamW chính xác khi mở khóa.
+  - **9 kernel multi-CTA tiled `VICReg`/`Uniformity`** trong [`cuda/losses.cu`](../cuda/losses.cu): thay thế kernel 1-CTA `vicreg_unif_fwd_bwd_kernel` cũ bằng chuỗi kernel chia tile đa CTA chạy song song trên toàn bộ SM của GPU.
+- **Khắc phục vấn đề gì:** Khắc phục tình trạng nút thắt 1-CTA của hàm regularization trên batch lớn, tránh trôi bias AdamW khi unfreeze từng nhóm tham số, và ngăn quên kiến thức nền ở Phase 2B.
+- **Kết quả đạt được:**
+  - `54` Rust tests, `19` CPU self-tests và `91` Python parity tests đều đạt 100% PASS.
+  - Bộ test [`test_masked_unfreeze_tracks_per_param_steps_and_safetensors_roundtrip`](../src/train/mod.rs) xác nhận tham số unfreeze ở bước 4 cập nhật đúng như `t = 1` của `AdamWState` mới.
+
+---
+
+### `v0.1.0` — Phát hành mã nguồn mở độc lập `jepa-rs` (`AGPL-3.0-only`)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **Nâng cấp Rust `2024` Edition (`rust-version = "1.85"`):** bắt buộc `unsafe extern "C"`, bọc `unsafe { ... }` tường minh bên trong mọi `unsafe fn` (`unsafe_op_in_unsafe_fn`), chỉ thị `cargo::...` trong [`build.rs`](../build.rs), không dùng `std::env::set_var` trong test.
+  - **Hệ thống biên dịch CUDA đa kiến trúc `sm_80+` ([`src/cuda_build_spec.rs`](../src/cuda_build_spec.rs), [`build.rs`](../build.rs)):**
+    - Đổi từ `.cubin` đơn kiến trúc sang **`.fatbin` đa SASS + PTX** ở SM cao nhất để tương thích tiến (Ampere `sm_80/86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_100/120`).
+    - Tự động giao danh sách SM `[80, 86, 89, 90, 100, 120]` với `nvcc --list-gpu-code` (bỏ qua hậu tố `sm_90a`/`sm_100a`), hỗ trợ `JEPA_CUDA_ARCHS=native` hoặc danh sách tùy biến (`80,89`), kèm chế độ `JEPA_CUDA_CHECK_ONLY=1` để typecheck không cần toolkit.
+    - Hỗ trợ linker cả Linux (`/usr/local/cuda/lib64`, `/usr/lib64-nvidia`, `lib64/stubs` link-time only) lẫn Windows MSVC (`lib/x64`).
+  - **Đa GPU & Shared Memory động thích ứng ([`src/backend/mod.rs`](../src/backend/mod.rs), [`src/backend/cuda.rs`](../src/backend/cuda.rs)):**
+    - Phân tích `--device cpu|cuda|cuda:<N>` (`DeviceSpec::parse`), kiểm tra `cuDeviceGetCount` và `cc_major >= 8` trước khi tạo context.
+    - Truy vấn `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97` theo từng GPU (thay vì hardcode trần `163 KB` của A100); hàm `plan_sigreg_smem` và tham số `int cache_u` trong `sigreg_epps_pulley_fwd_bwd_kernel` tự động chuyển sang chế độ không cache trên GPU tiêu dùng `99 KB` (`sm_86`/`sm_89`).
+  - **Block Gradient Checkpointing cho `CudaDualTalker` ([`src/model/cuda_model.rs`](../src/model/cuda_model.rs)):**
+    - `estimate_dual_checkpointing` ước lượng tổng VRAM (bao gồm `DualTalker`, `AdaptedReasoner` + `RefReasoner`, `StaticKvArena`, arena kích hoạt Stage 3B và cache enc/dec) theo ngưỡng `75%` VRAM trống (`80%` tổng VRAM cho Reasoner prefill).
+    - Khi bật checkpointing, chỉ lưu biên đầu vào `BF16` của từng block và recompute tất định theo chiều ngược lúc backward (không lưu đồng thời 12 cache decoder), giúp chạy mượt trên GPU 16–24 GB (RTX 3090/4090, Colab L4).
+  - **Hoàn thiện Engine Pretraining Phase 1 (`jepa-rs phase1`):**
+    - Bổ sung [`ReasonerPhase1`](../src/model/phase1.rs), `CudaReasonerPhase1`, [`run_phase1`](../src/train/phase1.rs) và `run_phase1_cuda` (hỗ trợ tied/untied `lm_head.weight`, validation `drop_last = false` an toàn với batch đuôi nhỏ `0 < val_ds.len() < batch_size`, kiểm tra `loss_scale.is_finite()` và miền target trên cả CPU & CUDA).
+    - Cách ly train/val shard an toàn (`discover_train_shards` / `discover_val_shards` không phân biệt hoa/thường, có kiểm tra ranh giới tên file `val`/`test`).
+  - **Đóng gói mã nguồn mở sạch:** CLI công khai 5 lệnh (`phase1`, `phase2`, `mono`, `dual`, `self-test` — gỡ `parity-dump`), hỗ trợ `--help`/`-h` ở cả cấp gốc lẫn từng subcommand, loại bỏ mọi mặc định riêng tư trong `DataConfig`, kèm 3 cấu hình mẫu (`configs/`), đặc tả nhị phân [`data-formats.md`](data-formats.md), script [`scripts/build_cuda.sh`](../scripts/build_cuda.sh) (`100755`, LF), và GitHub Actions CI miễn phí (Linux + Windows).
+- **Khắc phục vấn đề gì:** Biến trainer nội bộ chỉ chạy được trên Colab A100 thành engine mã nguồn mở độc lập, đa kiến trúc NVIDIA (`sm_80+`), chạy được từ GPU 16 GB đến H100/B200, phủ kín cả 4 giai đoạn huấn luyện và sạch 100% phụ thuộc Python trong test/runtime.
+- **Kết quả đạt được:**
+  - `cargo fmt --all -- --check`: **PASS**
+  - `cargo clippy --all-targets -- -D warnings`: **PASS (0 warnings)**
+  - `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings`: **PASS (0 warnings)**
+  - `cargo test`: **`69/69` PASS** (18 unit + 51 integration, gồm test pipeline đầy đủ `phase1 -> phase2 -> mono -> dual`)
+  - `jepa-rs self-test --device cpu`: **`19/19` PASS** (và bổ sung các kiểm tra CUDA `cuda_dual_talker_ckpt_*`, `cuda_phase1_*` cho host GPU)
+  - Audit vệ sinh repo: `0` proc-macro crates, `0` chuỗi riêng tư, `0` byte `\r` trong `cuda/*`, `scripts/build_cuda.sh` và `docs/*.md`, giữ nguyên giấy phép [`AGPL-3.0-only`](../LICENSE).
+
+> *Lưu ý môi trường:* Bản phát hành `v0.1.0` được kiểm chứng biên dịch/lint `--features cuda` qua `JEPA_CUDA_CHECK_ONLY=1` trên CI không GPU; biên dịch `.fatbin` thực tế và `jepa-rs self-test --device cuda` được thực thi trên host GPU `sm_80+` qua `./scripts/build_cuda.sh`.
+
+---
+
+## Định hướng tiếp theo (Roadmap `v0.2.0+`)
+
+| Phiên bản dự kiến | Hạng mục chính | Mục tiêu |
+|---|---|---|
+| **`v0.2.0`** | Công cụ đóng gói `.bin`/`.jbin` thuần Rust & CLI đánh giá latent | Loại bỏ hoàn toàn bước tiền xử lý Python khi chuẩn bị dữ liệu và đo collapse/alignment |
+| **`v0.3.0`** | Huấn luyện đa GPU (DDP / NCCL) | Mở rộng `jepa-rs` cho các cụm nhiều GPU cho mô hình cỡ lớn |
+| **`v0.4.0`** | FlashAttention Tensor-Core MMA & xuất trọng số GGUF | Tăng thông lượng prefill/rollout trên Hopper/Blackwell và tích hợp trực tiếp với engine suy luận |

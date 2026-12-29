@@ -1,4 +1,4 @@
-[English](README.md) | [Tiếng Việt](README.vi.md)
+[English](README.md) | [Tiếng Việt](README.vi.md) · [Version & Technology History](docs/changelog.md) · [Data Formats](docs/data-formats.md)
 
 # `jepa-rs`
 

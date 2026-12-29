@@ -1196,7 +1196,7 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
 }
 
 // ---------------------------------------------------------------------------
-// Phase 1 CUDA validation helper
+// Top-level GPU-resident Phase 2 runner
 // ---------------------------------------------------------------------------
 
 pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<PathBuf> {
