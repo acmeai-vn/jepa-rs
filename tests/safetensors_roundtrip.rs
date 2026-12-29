@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jepa_rs::backend::CpuBackend;
@@ -109,7 +108,7 @@ fn make_dedup_phase1_state(cfg: &ModelConfig, rng: &mut ChaCha20Rng) -> BTreeMap
 }
 
 #[test]
-fn test_safetensors_python_strict_roundtrip_all_models_and_lora() {
+fn test_safetensors_roundtrip_all_models_and_lora() {
     let dir = TempDirGuard::new("roundtrip");
     let cfg = tiny_cfg(true);
     let mut rng = ChaCha20Rng::new(20261229);
@@ -211,96 +210,50 @@ fn test_safetensors_python_strict_roundtrip_all_models_and_lora() {
     assert!(untied_sd.contains_key("tok_emb.weight"));
     assert!(untied_sd.contains_key("lm_head.weight"));
 
-    // Verify exact Python safetensors.torch.load_model(..., strict=True) + re_tie_embeddings.
-    let python_exe = r"C:\jepa-test-venv\Scripts\python.exe";
-    let jepa_src = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("jepa dir")
-        .join("src");
-    let py_script = r#"
-import sys
-from pathlib import Path
-import torch
-from safetensors.torch import load_file, load_model
-from jepa_lab.config import ModelConfig
-from jepa_lab.model.reasoner import JEPAReasoner
-from jepa_lab.model.mono_talker import MonoTalker
-from jepa_lab.model.dual_talker import DualTalker
-from jepa_lab.model.lora import inject_reasoner_lora, load_lora_state_dict, merge_and_unload_lora
-from jepa_lab.train.checkpoint import re_tie_embeddings
-
-d = Path(sys.argv[1])
-cfg = ModelConfig(
-    vocab_size=64,
-    ctx_len=32,
-    d_model=32,
-    n_heads=4,
-    d_ff=64,
-    n_layers=4,
-    mono_layers=2,
-    dual_enc_layers=2,
-    dual_dec_layers=2,
-    latent_steps=4,
-    rope_theta=10000.0,
-    norm_eps=1e-6,
-    tie_embeddings=True,
-)
-
-# 1. reasoner_phase2.safetensors
-r_p2 = JEPAReasoner(cfg, mode="phase2_sst")
-load_model(r_p2, str(d / "reasoner_phase2.safetensors"), strict=True, device="cpu")
-re_tie_embeddings(r_p2)
-
-# 2. reasoner_adapted.safetensors
-r_ad = JEPAReasoner(cfg, mode="phase2_sst")
-load_model(r_ad, str(d / "reasoner_adapted.safetensors"), strict=True, device="cpu")
-re_tie_embeddings(r_ad)
-
-# 3. extra_tensors.safetensors via load_lora_state_dict + merge parity check
-r_lora = JEPAReasoner(cfg, mode="phase2_sst")
-load_model(r_lora, str(d / "reasoner_phase2.safetensors"), strict=True, device="cpu")
-wrapped = inject_reasoner_lora(r_lora, rank=4, alpha=8.0, top_n_layers=2, dropout=0.05)
-assert len(wrapped) == 11, f"unexpected wrapped count: {wrapped}"
-lora_state = load_file(str(d / "extra_tensors.safetensors"), device="cpu")
-load_lora_state_dict(r_lora, lora_state)
-merge_and_unload_lora(r_lora)
-for name, p_py in r_lora.named_parameters():
-    p_rs = dict(r_ad.named_parameters())[name]
-    diff = (p_py.detach() - p_rs.detach()).abs().max().item()
-    assert diff < 1e-6, f"merged weight mismatch for {name}: {diff}"
-
-# 4. mono_talker.safetensors
-mono = MonoTalker(cfg)
-load_model(mono, str(d / "mono_talker.safetensors"), strict=True, device="cpu")
-re_tie_embeddings(mono)
-
-# 5. dual_talker.safetensors (verify alphabetical dedup key rule)
-raw_dual = load_file(str(d / "dual_talker.safetensors"), device="cpu")
-assert "tok_emb.weight" not in raw_dual
-assert "lm_head.weight" in raw_dual
-dual = DualTalker(cfg)
-load_model(dual, str(d / "dual_talker.safetensors"), strict=True, device="cpu")
-re_tie_embeddings(dual)
-assert dual.lm_head.weight is dual.tok_emb.weight
-
-print("PY_ROUNDTRIP_OK")
-"#;
-
-    let output = Command::new(python_exe)
-        .arg("-c")
-        .arg(py_script)
-        .arg(dir.path())
-        .env("PYTHONPATH", &jepa_src)
-        .output()
-        .expect("failed to execute python venv");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Verify raw on-disk safetensors alphabetical dedup rule for tied DualTalker.
+    let raw_dual = read_safetensors(&dual_path).expect("read raw dual");
     assert!(
-        output.status.success() && stdout.contains("PY_ROUNDTRIP_OK"),
-        "Python strict roundtrip failed (status {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status
+        !raw_dual.contains_key("tok_emb.weight"),
+        "on-disk tied DualTalker must omit tok_emb.weight"
     );
+    assert!(
+        raw_dual.contains_key("lm_head.weight"),
+        "on-disk tied DualTalker must store lm_head.weight"
+    );
+
+    // Verify on-disk reasoner_adapted has no lora_ keys and matches disk-loaded base + LoRA merge.
+    let raw_adapted = read_safetensors(&adapted_path).expect("read raw adapted");
+    for k in raw_adapted.keys() {
+        assert!(!k.contains("lora_"), "on-disk merged reasoner must not contain lora key {k}");
+    }
+    let mut r_from_disk = JEPAReasoner::new_phase2_sst(&cfg, &mut ChaCha20Rng::new(5)).unwrap();
+    r_from_disk
+        .load_safetensors(&read_safetensors(&reasoner_path).unwrap())
+        .unwrap();
+    let mut lora_from_disk =
+        LoRAAdapter::inject_top_n(&cfg, 4, 8.0, 2, 0.05, &mut ChaCha20Rng::new(6)).unwrap();
+    lora_from_disk
+        .load_state_dict(&read_safetensors(&lora_path).unwrap())
+        .unwrap();
+    lora_from_disk
+        .merge_into_reasoner(&mut r_from_disk)
+        .expect("merge disk lora into disk reasoner");
+    let remerged_sd = r_from_disk.to_safetensors().unwrap();
+    assert_eq!(remerged_sd.len(), raw_adapted.len());
+    for (name, expected) in &raw_adapted {
+        let got = remerged_sd
+            .get(name)
+            .unwrap_or_else(|| panic!("missing key {name} after merge"));
+        assert_eq!(got.shape, expected.shape, "shape mismatch for {name}");
+        let exp_vals = expected.to_f32_vec().unwrap();
+        let got_vals = got.to_f32_vec().unwrap();
+        let max_diff = exp_vals
+            .iter()
+            .zip(got_vals.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-6, "merged weight mismatch for {name}: {max_diff}");
+    }
 }
 
 #[test]

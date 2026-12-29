@@ -112,3 +112,57 @@ fn test_discover_shards_fallbacks_and_empty_errors() {
     assert!(parse_config_str(empty_key).is_err());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_discover_shards_case_insensitive_and_boundary_safety() {
+    let base = std::env::temp_dir().join(format!("jepa_rs_shards_case_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let upper = base.join("upper");
+    let eval_only = base.join("eval_only");
+    let boundary = base.join("boundary");
+    fs::create_dir_all(&upper).unwrap();
+    fs::create_dir_all(&eval_only).unwrap();
+    fs::create_dir_all(&boundary).unwrap();
+
+    for name in ["TRAIN_000.BIN", "VAL_000.BIN", "TEST_000.BIN"] {
+        fs::write(upper.join(name), [0u8; 16]).unwrap();
+    }
+    let upper_train: Vec<String> = discover_train_shards(&upper)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(upper_train, vec!["TRAIN_000.BIN"]);
+    let upper_val: Vec<String> = discover_val_shards(&upper, None)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(upper_val, vec!["VAL_000.BIN"]);
+
+    for name in ["val_000.bin", "VAL_001.BIN", "test_000.bin", "val.bin"] {
+        fs::write(eval_only.join(name), [0u8; 16]).unwrap();
+    }
+    assert!(
+        discover_train_shards(&eval_only).is_err(),
+        "eval-only directory must be rejected for training"
+    );
+
+    for name in ["values_000.bin", "val_000.bin", "test-000.bin", "val.bin"] {
+        fs::write(boundary.join(name), [0u8; 16]).unwrap();
+    }
+    let boundary_train: Vec<String> = discover_train_shards(&boundary)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(boundary_train, vec!["values_000.bin"]);
+    let boundary_val: Vec<String> = discover_val_shards(&boundary, None)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(boundary_val, vec!["val.bin", "val_000.bin"]);
+
+    let _ = fs::remove_dir_all(&base);
+}

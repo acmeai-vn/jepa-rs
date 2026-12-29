@@ -182,37 +182,57 @@ pub fn discover_bin_shards(dir: &Path) -> Result<Vec<PathBuf>> {
         .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
         .map(|entry| entry.path())
-        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("bin"))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bin"))
+        })
         .collect();
     paths.sort();
     Ok(paths)
 }
 
-fn filter_by_prefix(paths: &[PathBuf], prefix: &str) -> Vec<PathBuf> {
+fn has_split_prefix(path: &Path, prefix: &str) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let bytes = stem.as_bytes();
+    let pbytes = prefix.as_bytes();
+    if bytes.len() < pbytes.len() || !bytes[..pbytes.len()].eq_ignore_ascii_case(pbytes) {
+        return false;
+    }
+    match bytes.get(pbytes.len()) {
+        None => true,
+        Some(&b) => matches!(b, b'_' | b'-' | b'.') || b.is_ascii_digit(),
+    }
+}
+
+fn filter_by_split_prefix(paths: &[PathBuf], prefix: &str) -> Vec<PathBuf> {
     paths
         .iter()
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(prefix))
-        })
+        .filter(|p| has_split_prefix(p, prefix))
         .cloned()
         .collect()
 }
 
 pub fn discover_train_shards(dir: &Path) -> Result<Vec<PathBuf>> {
     let all = discover_bin_shards(dir)?;
-    let train_only = filter_by_prefix(&all, "train");
+    let train_only = filter_by_split_prefix(&all, "train");
     if !train_only.is_empty() {
         return Ok(train_only);
     }
-    if all.is_empty() {
+    let non_eval: Vec<PathBuf> = all
+        .into_iter()
+        .filter(|p| !has_split_prefix(p, "val") && !has_split_prefix(p, "test"))
+        .collect();
+    if non_eval.is_empty() {
         return Err(AppError::InvalidInput(format!(
             "no .bin training shards found in '{}'",
             dir.display()
         )));
     }
-    Ok(all)
+    Ok(non_eval)
 }
 
 pub fn discover_val_shards(
@@ -221,7 +241,7 @@ pub fn discover_val_shards(
 ) -> Result<Vec<PathBuf>> {
     if let Some(vdir) = val_shards_override {
         let all = discover_bin_shards(vdir)?;
-        let val_only = filter_by_prefix(&all, "val");
+        let val_only = filter_by_split_prefix(&all, "val");
         if !val_only.is_empty() {
             return Ok(val_only);
         }
@@ -234,5 +254,5 @@ pub fn discover_val_shards(
         return Ok(all);
     }
     let all = discover_bin_shards(shards_dir)?;
-    Ok(filter_by_prefix(&all, "val"))
+    Ok(filter_by_split_prefix(&all, "val"))
 }
