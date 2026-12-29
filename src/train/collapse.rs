@@ -1,4 +1,6 @@
+use crate::backend::Tensor;
 use crate::error::{AppError, Result};
+use crate::losses::sst::cosine_sst_fwd_bwd;
 
 const MAX_COS_SAMPLES: usize = 512;
 const MAX_SVD_SAMPLES: usize = 4096;
@@ -8,6 +10,15 @@ const RANK_WARN_RATIO: f32 = 0.10;
 const SV_EPS: f64 = 1e-12;
 const JACOBI_TOL: f64 = 1e-12;
 const MAX_JACOBI_SWEEPS: usize = 64;
+
+pub const DRIFT_HORIZONS: [usize; 4] = [1, 4, 8, 16];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolloutDriftMetrics {
+    pub k_max: usize,
+    pub loss_by_k: Vec<(usize, f32)>,
+    pub rel_drift_pct: Vec<(usize, f32)>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollapseMetrics {
@@ -226,4 +237,123 @@ pub fn compute_collapse_metrics(
         d_model,
         collapsed_warning,
     })
+}
+
+/// Compute multi-horizon rollout drift metrics directly from `p_rollout` and EMA `z_target`.
+///
+/// Each `(k, l_k)` in `loss_by_k` is the mean scaled cosine SST loss strictly at rollout step
+/// `s = k - 1` (`p_rollout[b, k - 1]` vs `z_target[b, t0[b] + k]`), NOT a cumulative mean.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_rollout_drift_from_tensors(
+    p_rollout: &[f32],
+    z_target: &[f32],
+    batch_size: usize,
+    t_max: usize,
+    max_steps: usize,
+    dim: usize,
+    t0s: &[usize],
+    ks: &[usize],
+    cosine_k: f32,
+) -> Result<Option<RolloutDriftMetrics>> {
+    if t0s.len() != batch_size {
+        return Err(AppError::ShapeMismatch {
+            name: "compute_rollout_drift_from_tensors.t0s".to_string(),
+            expected: vec![batch_size],
+            got: vec![t0s.len()],
+        });
+    }
+    if ks.len() != batch_size {
+        return Err(AppError::ShapeMismatch {
+            name: "compute_rollout_drift_from_tensors.ks".to_string(),
+            expected: vec![batch_size],
+            got: vec![ks.len()],
+        });
+    }
+    let expected_p = batch_size
+        .checked_mul(max_steps)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| {
+            AppError::InvalidInput("compute_rollout_drift_from_tensors p_rollout overflow".into())
+        })?;
+    if p_rollout.len() != expected_p {
+        return Err(AppError::ShapeMismatch {
+            name: "compute_rollout_drift_from_tensors.p_rollout".to_string(),
+            expected: vec![batch_size, max_steps, dim],
+            got: vec![p_rollout.len()],
+        });
+    }
+    let expected_z = batch_size
+        .checked_mul(t_max)
+        .and_then(|v| v.checked_mul(dim))
+        .ok_or_else(|| {
+            AppError::InvalidInput("compute_rollout_drift_from_tensors z_target overflow".into())
+        })?;
+    if z_target.len() != expected_z {
+        return Err(AppError::ShapeMismatch {
+            name: "compute_rollout_drift_from_tensors.z_target".to_string(),
+            expected: vec![batch_size, t_max, dim],
+            got: vec![z_target.len()],
+        });
+    }
+
+    if batch_size == 0 || t_max == 0 || max_steps == 0 || dim == 0 {
+        return Ok(None);
+    }
+
+    let k_max = max_steps.min(ks.iter().copied().max().unwrap_or(0));
+    if k_max == 0 {
+        return Ok(None);
+    }
+
+    let mut loss_by_k = Vec::new();
+    for &k in &DRIFT_HORIZONS {
+        if k > k_max {
+            break;
+        }
+        let s = k - 1;
+        let mut pred_rows = Vec::new();
+        let mut tgt_rows = Vec::new();
+        let mut n_valid = 0usize;
+        for bi in 0..batch_size {
+            if s < ks[bi] {
+                if let Some(tgt_pos) = t0s[bi].checked_add(k) {
+                    if tgt_pos < t_max {
+                        let p_off = (bi * max_steps + s) * dim;
+                        let z_off = (bi * t_max + tgt_pos) * dim;
+                        pred_rows.extend_from_slice(&p_rollout[p_off..p_off + dim]);
+                        tgt_rows.extend_from_slice(&z_target[z_off..z_off + dim]);
+                        n_valid += 1;
+                    }
+                }
+            }
+        }
+        if n_valid == 0 {
+            continue;
+        }
+        let pred_t = Tensor::from_vec(vec![n_valid, dim], pred_rows)?;
+        let tgt_t = Tensor::from_vec(vec![n_valid, dim], tgt_rows)?;
+        let (loss, _mean_cos, _d_pred) = cosine_sst_fwd_bwd(&pred_t, &tgt_t, None, cosine_k);
+        loss_by_k.push((k, loss));
+    }
+
+    if loss_by_k.is_empty() {
+        return Ok(None);
+    }
+
+    let l1_opt = loss_by_k.iter().find(|&&(k, _)| k == 1).map(|&(_, l)| l);
+    let mut rel_drift_pct = Vec::new();
+    if let Some(l1) = l1_opt {
+        let denom = l1.max(1e-8);
+        for &(k, lk) in &loss_by_k {
+            if k > 1 {
+                rel_drift_pct.push((k, (lk - l1) / denom * 100.0));
+            }
+        }
+    }
+
+    Ok(Some(RolloutDriftMetrics {
+        k_max,
+        loss_by_k,
+        rel_drift_pct,
+    }))
 }

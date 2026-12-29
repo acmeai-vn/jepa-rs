@@ -25,7 +25,10 @@ use crate::optim::schedule::{
     cosine_ema_momentum, cosine_lr_multiplier, warm_resume_lr_multiplier,
 };
 use crate::rng::ChaCha20Rng;
-use crate::train::collapse::compute_collapse_metrics;
+use crate::train::collapse::{
+    CollapseMetrics, RolloutDriftMetrics, compute_collapse_metrics,
+    compute_rollout_drift_from_tensors,
+};
 use crate::train::{
     CheckpointTimer, ShardCursor, build_param_group_meta, insert_f64, insert_str, insert_usize,
     parse_state_f64, parse_state_usize, should_log_step, validate_ema_key_sets,
@@ -60,6 +63,7 @@ struct StepMetrics {
     sst_loss: f64,
     prefix_loss: f64,
     rollout_loss: f64,
+    endpoint_loss: f64,
     cos_sim: f64,
     vicreg_loss: f64,
     sigreg_loss: f64,
@@ -168,6 +172,7 @@ pub struct SstStepMetrics {
     pub sst: f64,
     pub prefix: f64,
     pub rollout: f64,
+    pub endpoint: f64,
     pub cos_sim: f64,
     pub vicreg: f64,
     pub sigreg: f64,
@@ -183,7 +188,7 @@ pub struct AlignStepMetrics {
     pub sigreg: f64,
 }
 
-/// Run parallel SST returning `(total, sst, prefix, rollout, cos_sim, vicreg, sigreg)`.
+/// Run parallel SST returning `SstStepMetrics`.
 #[allow(clippy::too_many_arguments)]
 fn backward_parallel_sst_full<B: Backend>(
     cfg: &ExperimentConfig,
@@ -196,14 +201,11 @@ fn backward_parallel_sst_full<B: Backend>(
     valid_lens: &[usize],
     loss_scale: f32,
     rng: &mut ChaCha20Rng,
-) -> Result<(f64, f64, f64, f64, f64, f64, f64)> {
-    let m = parallel_sst_step_with_dirs(
+) -> Result<SstStepMetrics> {
+    parallel_sst_step_with_dirs(
         cfg, online, target, backend, padded_ids, batch_size, t_max, valid_lens, loss_scale, rng,
         None, None,
-    )?;
-    Ok((
-        m.total, m.sst, m.prefix, m.rollout, m.cos_sim, m.vicreg, m.sigreg,
-    ))
+    )
 }
 
 /// Shared parallel SST step allowing optional fixed SIGReg directions and output capture (parity tests).
@@ -394,6 +396,7 @@ pub fn parallel_sst_step_with_dirs<B: Backend>(
         sst: sst_loss as f64,
         prefix: sst_loss as f64,
         rollout: 0.0,
+        endpoint: 0.0,
         cos_sim: cos_sim as f64,
         vicreg: vicreg_loss as f64,
         sigreg: sigreg_loss as f64,
@@ -401,7 +404,6 @@ pub fn parallel_sst_step_with_dirs<B: Backend>(
 }
 
 /// Run batched varlen BPTT rollout SST (`rollout_k > 0`) with pooled SIGReg/VICReg.
-/// Returns `(total, sst, prefix, rollout, cos_sim, vicreg, sigreg)`.
 #[allow(clippy::too_many_arguments)]
 fn backward_rollout_sst<B: Backend>(
     cfg: &ExperimentConfig,
@@ -416,14 +418,11 @@ fn backward_rollout_sst<B: Backend>(
     rollout_ks: &[usize],
     loss_scale: f32,
     rng: &mut ChaCha20Rng,
-) -> Result<(f64, f64, f64, f64, f64, f64, f64)> {
-    let m = rollout_sst_step_with_dirs(
+) -> Result<SstStepMetrics> {
+    rollout_sst_step_with_dirs(
         cfg, online, target, backend, padded_ids, batch_size, t_max, valid_lens, t0s, rollout_ks,
         loss_scale, rng, None, None,
-    )?;
-    Ok((
-        m.total, m.sst, m.prefix, m.rollout, m.cos_sim, m.vicreg, m.sigreg,
-    ))
+    )
 }
 
 /// Shared batched varlen BPTT rollout SST step allowing fixed SIGReg directions and output capture.
@@ -447,6 +446,7 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
     let d_model = cfg.model.d_model;
     let r_w = cfg.train.rollout_loss_weight as f32;
     let p_w = 1.0 - r_w;
+    let w_end = cfg.train.endpoint_loss_weight as f32;
 
     let (z_target, _) = target.forward_encode_latents_with_cache(
         backend,
@@ -503,13 +503,28 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
         Some(&prefix_mask),
         k_cos,
     );
-    let (rollout_loss, cos_rollout, d_p_roll_sst) = cosine_sst_fwd_bwd(
-        &Tensor::from_vec(vec![roll_rows, d_model], out.p_rollout.clone())?,
-        &Tensor::from_vec(vec![roll_rows, d_model], tgt_rollout)?,
-        Some(&rollout_mask),
-        k_cos,
-    );
-    let sst_loss = p_w * prefix_loss + r_w * rollout_loss;
+    let pred_roll_t = Tensor::from_vec(vec![roll_rows, d_model], out.p_rollout.clone())?;
+    let tgt_roll_t = Tensor::from_vec(vec![roll_rows, d_model], tgt_rollout)?;
+    let (rollout_loss, cos_rollout, d_p_roll_sst) =
+        cosine_sst_fwd_bwd(&pred_roll_t, &tgt_roll_t, Some(&rollout_mask), k_cos);
+    let (endpoint_loss, d_p_end_sst, roll_term_loss) = if w_end > 0.0 {
+        let mut endpoint_mask = vec![false; roll_rows];
+        for (bi, &rk) in rollout_ks.iter().enumerate() {
+            if rk >= 1 {
+                endpoint_mask[bi * max_steps + (rk - 1)] = true;
+            }
+        }
+        let (ep_loss, _cos_ep, d_p_ep) =
+            cosine_sst_fwd_bwd(&pred_roll_t, &tgt_roll_t, Some(&endpoint_mask), k_cos);
+        (
+            ep_loss,
+            Some(d_p_ep),
+            (1.0 - w_end) * rollout_loss + w_end * ep_loss,
+        )
+    } else {
+        (0.0, None, rollout_loss)
+    };
+    let sst_loss = p_w * prefix_loss + r_w * roll_term_loss;
     let total_valid = (prefix_valid_count + rollout_valid_count).max(1) as f64;
     let cos_sim = ((cos_prefix as f64) * (prefix_valid_count as f64)
         + (cos_rollout as f64) * (rollout_valid_count as f64))
@@ -520,7 +535,16 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
     let mut d_p_prefix = vec![0.0f32; pref_rows * d_model];
     let mut d_p_rollout = vec![0.0f32; roll_rows * d_model];
     add_scaled(&mut d_p_prefix, &d_p_pref_sst.data, p_w * loss_scale);
-    add_scaled(&mut d_p_rollout, &d_p_roll_sst.data, r_w * loss_scale);
+    if let Some(d_p_ep) = d_p_end_sst {
+        add_scaled(
+            &mut d_p_rollout,
+            &d_p_roll_sst.data,
+            r_w * (1.0 - w_end) * loss_scale,
+        );
+        add_scaled(&mut d_p_rollout, &d_p_ep.data, r_w * w_end * loss_scale);
+    } else {
+        add_scaled(&mut d_p_rollout, &d_p_roll_sst.data, r_w * loss_scale);
+    }
 
     // Pool valid non-pad tokens across prefix + rollout for SIGReg/VICReg/Uniformity.
     let comb_rows = pref_rows + roll_rows;
@@ -677,6 +701,7 @@ pub fn rollout_sst_step_with_dirs<B: Backend>(
         sst: sst_loss as f64,
         prefix: prefix_loss as f64,
         rollout: rollout_loss as f64,
+        endpoint: endpoint_loss as f64,
         cos_sim,
         vicreg: vicreg_loss as f64,
         sigreg: sigreg_loss as f64,
@@ -917,14 +942,17 @@ pub(crate) fn pad_u16_rows(rows: &[&QaSstRecord]) -> (Vec<u32>, usize, Vec<usize
     (padded, t_max, valid_lens)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_collapse_probe<B: Backend>(
     online: &JEPAReasoner,
+    target: &JEPAReasoner,
     backend: &B,
     ids: &[u32],
     batch_size: usize,
     t_max: usize,
     valid_lens: &[usize],
-) -> Result<Option<crate::train::collapse::CollapseMetrics>> {
+    cosine_k: f32,
+) -> Result<Option<(CollapseMetrics, Option<RolloutDriftMetrics>)>> {
     let probe_rows: Vec<usize> = (0..batch_size)
         .filter(|&bi| valid_lens[bi] >= 2)
         .take(4)
@@ -964,9 +992,63 @@ pub(crate) fn run_collapse_probe<B: Backend>(
     if n_samples == 0 {
         return Ok(None);
     }
-    Ok(Some(compute_collapse_metrics(
-        &latents, n_samples, d_model,
-    )?))
+    let collapse = compute_collapse_metrics(&latents, n_samples, d_model)?;
+
+    // Multi-horizon drift probe over probe rows with valid_len >= 3.
+    let drift_rows: Vec<usize> = probe_rows
+        .iter()
+        .copied()
+        .filter(|&bi| valid_lens[bi] >= 3)
+        .collect();
+    let drift = if drift_rows.is_empty() || m_steps == 0 {
+        None
+    } else {
+        let min_vl = drift_rows.iter().map(|&bi| valid_lens[bi]).min().unwrap();
+        let k_max = 16usize.min(m_steps).min(min_vl.saturating_sub(2));
+        if k_max == 0 {
+            None
+        } else {
+            let db = drift_rows.len();
+            let mut d_ids = vec![0u32; db * t_max];
+            let mut d_vlens = Vec::with_capacity(db);
+            let mut d_t0s = Vec::with_capacity(db);
+            let d_ks = vec![k_max; db];
+            for (out_i, &src_i) in drift_rows.iter().enumerate() {
+                let vl = valid_lens[src_i];
+                let t0 = (vl - k_max - 1).max(1);
+                d_ids[out_i * t_max..out_i * t_max + vl]
+                    .copy_from_slice(&ids[src_i * t_max..src_i * t_max + vl]);
+                d_vlens.push(vl);
+                d_t0s.push(t0);
+            }
+            let (z_target, _) = target.forward_encode_latents_with_cache(
+                backend,
+                &d_ids,
+                db,
+                t_max,
+                Some(&d_vlens),
+                None,
+                false,
+                None,
+            )?;
+            let (d_out, _) = online.prefill_and_rollout_fwd_cached(
+                backend, &d_ids, db, t_max, &d_vlens, &d_t0s, &d_ks, false, None, false, None,
+            )?;
+            compute_rollout_drift_from_tensors(
+                &d_out.p_rollout,
+                &z_target,
+                db,
+                t_max,
+                d_out.max_steps,
+                d_model,
+                &d_t0s,
+                &d_ks,
+                cosine_k,
+            )?
+        }
+    };
+
+    Ok(Some((collapse, drift)))
 }
 
 pub fn run_phase2<B: Backend>(
@@ -1192,59 +1274,59 @@ pub fn run_phase2<B: Backend>(
                 let valid_lens = vec![seq_len; batch_size];
                 last_probe = Some((input_ids.clone(), batch_size, seq_len, valid_lens.clone()));
 
-                let (loss_val, sst_l, pref_l, roll_l, cos_l, vic_l, sig_l) =
-                    if step <= parallel_steps || seq_len < 4 {
-                        backward_parallel_sst_full(
-                            cfg,
-                            &mut online,
-                            &target,
-                            backend,
-                            &input_ids,
-                            batch_size,
-                            seq_len,
-                            &valid_lens,
-                            grad_scale,
-                            &mut rng,
-                        )?
+                let m = if step <= parallel_steps || seq_len < 4 {
+                    backward_parallel_sst_full(
+                        cfg,
+                        &mut online,
+                        &target,
+                        backend,
+                        &input_ids,
+                        batch_size,
+                        seq_len,
+                        &valid_lens,
+                        grad_scale,
+                        &mut rng,
+                    )?
+                } else {
+                    let bptt_idx = step - parallel_steps - 1;
+                    let bptt_total = p2a_steps.saturating_sub(parallel_steps).max(1);
+                    let sched = &cfg.train.rollout_k_schedule;
+                    let sched_idx = ((bptt_idx * sched.len()) / bptt_total).min(sched.len() - 1);
+                    let rollout_steps = sched[sched_idx].min(seq_len - 2);
+                    let max_t0 = seq_len - 1 - rollout_steps;
+                    let min_t0 = 1usize.max(max_t0.min(seq_len / 4));
+                    let t0 = if max_t0 > min_t0 {
+                        min_t0 + rng.gen_range(max_t0 - min_t0 + 1)
                     } else {
-                        let bptt_idx = step - parallel_steps - 1;
-                        let bptt_total = p2a_steps.saturating_sub(parallel_steps).max(1);
-                        let sched = &cfg.train.rollout_k_schedule;
-                        let sched_idx =
-                            ((bptt_idx * sched.len()) / bptt_total).min(sched.len() - 1);
-                        let rollout_steps = sched[sched_idx].min(seq_len - 2);
-                        let max_t0 = seq_len - 1 - rollout_steps;
-                        let min_t0 = 1usize.max(max_t0.min(seq_len / 4));
-                        let t0 = if max_t0 > min_t0 {
-                            min_t0 + rng.gen_range(max_t0 - min_t0 + 1)
-                        } else {
-                            max_t0
-                        };
-                        let t0s = vec![t0; batch_size];
-                        let rks = vec![rollout_steps; batch_size];
-                        backward_rollout_sst(
-                            cfg,
-                            &mut online,
-                            &target,
-                            backend,
-                            &input_ids,
-                            batch_size,
-                            seq_len,
-                            &valid_lens,
-                            &t0s,
-                            &rks,
-                            grad_scale,
-                            &mut rng,
-                        )?
+                        max_t0
                     };
-                accum_loss += loss_val * (grad_scale as f64);
+                    let t0s = vec![t0; batch_size];
+                    let rks = vec![rollout_steps; batch_size];
+                    backward_rollout_sst(
+                        cfg,
+                        &mut online,
+                        &target,
+                        backend,
+                        &input_ids,
+                        batch_size,
+                        seq_len,
+                        &valid_lens,
+                        &t0s,
+                        &rks,
+                        grad_scale,
+                        &mut rng,
+                    )?
+                };
+                let mf = grad_scale as f64;
+                accum_loss += m.total * mf;
                 sm.has_sst = true;
-                sm.sst_loss += sst_l * (grad_scale as f64);
-                sm.prefix_loss += pref_l * (grad_scale as f64);
-                sm.rollout_loss += roll_l * (grad_scale as f64);
-                sm.cos_sim += cos_l * (grad_scale as f64);
-                sm.vicreg_loss += vic_l * (grad_scale as f64);
-                sm.sigreg_loss += sig_l * (grad_scale as f64);
+                sm.sst_loss += m.sst * mf;
+                sm.prefix_loss += m.prefix * mf;
+                sm.rollout_loss += m.rollout * mf;
+                sm.endpoint_loss += m.endpoint * mf;
+                sm.cos_sim += m.cos_sim * mf;
+                sm.vicreg_loss += m.vicreg * mf;
+                sm.sigreg_loss += m.sigreg * mf;
             } else {
                 if sst_w > 0.0 && !qa_sst.is_empty() {
                     let b = cfg.train.batch_size;
@@ -1271,28 +1353,28 @@ pub fn run_phase2<B: Backend>(
                         let (padded, t_max, vlens) = pad_u16_rows(&parallel_rows);
                         last_probe =
                             Some((padded.clone(), parallel_rows.len(), t_max, vlens.clone()));
-                        let (loss_val, sst_l, pref_l, roll_l, cos_l, vic_l, sig_l) =
-                            backward_parallel_sst_full(
-                                cfg,
-                                &mut online,
-                                &target,
-                                backend,
-                                &padded,
-                                parallel_rows.len(),
-                                t_max,
-                                &vlens,
-                                sub_w * grad_scale,
-                                &mut rng,
-                            )?;
+                        let m = backward_parallel_sst_full(
+                            cfg,
+                            &mut online,
+                            &target,
+                            backend,
+                            &padded,
+                            parallel_rows.len(),
+                            t_max,
+                            &vlens,
+                            sub_w * grad_scale,
+                            &mut rng,
+                        )?;
                         let mf = (sub_w * grad_scale) as f64;
-                        accum_loss += loss_val * mf;
+                        accum_loss += m.total * mf;
                         sm.has_sst = true;
-                        sm.sst_loss += sst_l * mf;
-                        sm.prefix_loss += pref_l * mf;
-                        sm.rollout_loss += roll_l * mf;
-                        sm.cos_sim += cos_l * mf;
-                        sm.vicreg_loss += vic_l * mf;
-                        sm.sigreg_loss += sig_l * mf;
+                        sm.sst_loss += m.sst * mf;
+                        sm.prefix_loss += m.prefix * mf;
+                        sm.rollout_loss += m.rollout * mf;
+                        sm.endpoint_loss += m.endpoint * mf;
+                        sm.cos_sim += m.cos_sim * mf;
+                        sm.vicreg_loss += m.vicreg * mf;
+                        sm.sigreg_loss += m.sigreg * mf;
                     }
 
                     if !rollout_rows.is_empty() {
@@ -1304,30 +1386,30 @@ pub fn run_phase2<B: Backend>(
                         let rks: Vec<usize> = rollout_rows.iter().map(|&(_, _, rk)| rk).collect();
                         let (padded, t_max, vlens) = pad_u16_rows(&recs);
                         last_probe = Some((padded.clone(), recs.len(), t_max, vlens.clone()));
-                        let (loss_val, sst_l, pref_l, roll_l, cos_l, vic_l, sig_l) =
-                            backward_rollout_sst(
-                                cfg,
-                                &mut online,
-                                &target,
-                                backend,
-                                &padded,
-                                recs.len(),
-                                t_max,
-                                &vlens,
-                                &t0s,
-                                &rks,
-                                sub_w * grad_scale,
-                                &mut rng,
-                            )?;
+                        let m = backward_rollout_sst(
+                            cfg,
+                            &mut online,
+                            &target,
+                            backend,
+                            &padded,
+                            recs.len(),
+                            t_max,
+                            &vlens,
+                            &t0s,
+                            &rks,
+                            sub_w * grad_scale,
+                            &mut rng,
+                        )?;
                         let mf = (sub_w * grad_scale) as f64;
-                        accum_loss += loss_val * mf;
+                        accum_loss += m.total * mf;
                         sm.has_sst = true;
-                        sm.sst_loss += sst_l * mf;
-                        sm.prefix_loss += pref_l * mf;
-                        sm.rollout_loss += roll_l * mf;
-                        sm.cos_sim += cos_l * mf;
-                        sm.vicreg_loss += vic_l * mf;
-                        sm.sigreg_loss += sig_l * mf;
+                        sm.sst_loss += m.sst * mf;
+                        sm.prefix_loss += m.prefix * mf;
+                        sm.rollout_loss += m.rollout * mf;
+                        sm.endpoint_loss += m.endpoint * mf;
+                        sm.cos_sim += m.cos_sim * mf;
+                        sm.vicreg_loss += m.vicreg * mf;
+                        sm.sigreg_loss += m.sigreg * mf;
                     }
                 }
 
@@ -1354,30 +1436,30 @@ pub fn run_phase2<B: Backend>(
                         let t0s = vec![t0; b];
                         let rks = vec![rollout_steps; b];
                         last_probe = Some((input_ids.clone(), b, seq_len, valid_lens.clone()));
-                        let (loss_val, sst_l, pref_l, roll_l, cos_l, vic_l, sig_l) =
-                            backward_rollout_sst(
-                                cfg,
-                                &mut online,
-                                &target,
-                                backend,
-                                &input_ids,
-                                b,
-                                seq_len,
-                                &valid_lens,
-                                &t0s,
-                                &rks,
-                                replay_w * grad_scale,
-                                &mut rng,
-                            )?;
+                        let m = backward_rollout_sst(
+                            cfg,
+                            &mut online,
+                            &target,
+                            backend,
+                            &input_ids,
+                            b,
+                            seq_len,
+                            &valid_lens,
+                            &t0s,
+                            &rks,
+                            replay_w * grad_scale,
+                            &mut rng,
+                        )?;
                         let mf = (replay_w * grad_scale) as f64;
-                        accum_loss += loss_val * mf;
+                        accum_loss += m.total * mf;
                         sm.has_sst = true;
-                        sm.sst_loss += sst_l * mf;
-                        sm.prefix_loss += pref_l * mf;
-                        sm.rollout_loss += roll_l * mf;
-                        sm.cos_sim += cos_l * mf;
-                        sm.vicreg_loss += vic_l * mf;
-                        sm.sigreg_loss += sig_l * mf;
+                        sm.sst_loss += m.sst * mf;
+                        sm.prefix_loss += m.prefix * mf;
+                        sm.rollout_loss += m.rollout * mf;
+                        sm.endpoint_loss += m.endpoint * mf;
+                        sm.cos_sim += m.cos_sim * mf;
+                        sm.vicreg_loss += m.vicreg * mf;
+                        sm.sigreg_loss += m.sigreg * mf;
                     }
                 }
 
@@ -1458,6 +1540,9 @@ pub fn run_phase2<B: Backend>(
                 insert_f64(&mut state_map, "sst_loss", sm.sst_loss);
                 insert_f64(&mut state_map, "prefix_loss", sm.prefix_loss);
                 insert_f64(&mut state_map, "rollout_loss", sm.rollout_loss);
+                if cfg.train.endpoint_loss_weight > 0.0 {
+                    insert_f64(&mut state_map, "endpoint_loss", sm.endpoint_loss);
+                }
                 insert_f64(&mut state_map, "cos_sim", sm.cos_sim);
             }
             if sm.has_align {
@@ -1469,8 +1554,16 @@ pub fn run_phase2<B: Backend>(
             insert_f64(&mut state_map, "sigreg_loss", sm.sigreg_loss);
 
             if let Some((ref p_ids, pb, pt_max, ref p_vlens)) = last_probe {
-                if let Some(cm) = run_collapse_probe(&online, backend, p_ids, pb, pt_max, p_vlens)?
-                {
+                if let Some((cm, drift_opt)) = run_collapse_probe(
+                    &online,
+                    &target,
+                    backend,
+                    p_ids,
+                    pb,
+                    pt_max,
+                    p_vlens,
+                    cfg.train.cosine_k as f32,
+                )? {
                     insert_f64(&mut state_map, "std_per_dim", cm.std_per_dim as f64);
                     insert_f64(
                         &mut state_map,
@@ -1482,6 +1575,17 @@ pub fn run_phase2<B: Backend>(
                         "collapsed_warning".to_string(),
                         JsonValue::Bool(cm.collapsed_warning),
                     );
+                    if let Some(dm) = drift_opt {
+                        for &(k, loss) in &dm.loss_by_k {
+                            insert_f64(&mut state_map, &format!("drift_loss_k{k}"), loss as f64);
+                        }
+                        for &(k, pct) in &dm.rel_drift_pct {
+                            insert_f64(&mut state_map, &format!("rel_drift_k{k}_pct"), pct as f64);
+                        }
+                        if let Some(&(_, last_pct)) = dm.rel_drift_pct.last() {
+                            insert_f64(&mut state_map, "rel_drift_pct", last_pct as f64);
+                        }
+                    }
                 }
             }
 

@@ -3690,7 +3690,17 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             ));
 
             // 12. GPU collapse probe and Dual val-loss parity vs CPU (`< 2e-2`).
-            let probe_cpu = run_collapse_probe(&r_cpu, &cpu, &rp_pad, 2, 4, &rp_lens)?;
+            let probe_cpu = run_collapse_probe(
+                &r_cpu,
+                &r_cpu,
+                &cpu,
+                &rp_pad,
+                2,
+                4,
+                &rp_lens,
+                e2e_cfg.train.cosine_k as f32,
+            )?
+            .map(|(cm, _)| cm);
             let probe_gpu =
                 run_collapse_probe_cuda(&mut r_gpu, &mut e2e_gpu, &rp_pad, 2, 4, &rp_lens)?;
             let (probe_diff, probe_fin) = match (probe_cpu, probe_gpu) {
