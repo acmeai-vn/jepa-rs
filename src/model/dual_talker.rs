@@ -672,6 +672,8 @@ pub struct DualTalker {
     pub norm_f_weight: Param,
     /// `None` when `cfg.tie_embeddings == true` (shared directly with `tok_emb`).
     pub lm_head: Option<Param>,
+    /// `None` when `cfg.step_max_k == 0`.
+    pub step_slot_emb: Option<Param>,
     enc_rope_max_len: usize,
     enc_rope_cos: Vec<f32>,
     enc_rope_sin: Vec<f32>,
@@ -736,6 +738,16 @@ impl DualTalker {
         let dec_rope_max_len = cfg.ctx_len;
         let (dec_rope_cos, dec_rope_sin) =
             build_rope_tables(dec_rope_max_len, head_dim, cfg.rope_theta as f32);
+        let step_slot_emb = if cfg.step_max_k > 0 {
+            Some(Param::normal(
+                "step_slot_emb.weight",
+                vec![cfg.step_max_k, cfg.d_model],
+                std,
+                rng,
+            )?)
+        } else {
+            None
+        };
 
         Ok(Self {
             cfg: cfg.clone(),
@@ -745,6 +757,7 @@ impl DualTalker {
             decoder_blocks,
             norm_f_weight,
             lm_head,
+            step_slot_emb,
             enc_rope_max_len,
             enc_rope_cos,
             enc_rope_sin,
@@ -756,7 +769,7 @@ impl DualTalker {
 
     fn all_params(&self) -> Vec<&Param> {
         let mut out = Vec::with_capacity(
-            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 2,
+            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 3,
         );
         out.push(&self.tok_emb);
         for blk in &self.enc_blocks {
@@ -770,12 +783,15 @@ impl DualTalker {
         if let Some(ref lh) = self.lm_head {
             out.push(lh);
         }
+        if let Some(ref se) = self.step_slot_emb {
+            out.push(se);
+        }
         out
     }
 
     fn all_params_mut(&mut self) -> Vec<&mut Param> {
         let mut out = Vec::with_capacity(
-            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 2,
+            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 3,
         );
         out.push(&mut self.tok_emb);
         for blk in &mut self.enc_blocks {
@@ -788,6 +804,9 @@ impl DualTalker {
         out.push(&mut self.norm_f_weight);
         if let Some(ref mut lh) = self.lm_head {
             out.push(lh);
+        }
+        if let Some(ref mut se) = self.step_slot_emb {
+            out.push(se);
         }
         out
     }

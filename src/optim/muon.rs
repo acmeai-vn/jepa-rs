@@ -28,8 +28,14 @@ pub enum ParamOptimKind {
 
 pub fn classify_param_optimizer(name: &str, shape: &[usize]) -> ParamOptimKind {
     let is_2d_matrix = shape.len() == 2 && shape[0] >= 2 && shape[1] >= 2;
-    let is_excluded =
-        name == "tok_emb.weight" || name == "lm_head.weight" || name.contains("lora_");
+    let is_v4_adamw = name == "step_boundary_emb.weight"
+        || name == "step_slot_emb.weight"
+        || name.starts_with("halting_head.")
+        || (name.starts_with("inv_dynamics.") && name != "inv_dynamics.fc1.weight");
+    let is_excluded = name == "tok_emb.weight"
+        || name == "lm_head.weight"
+        || name.contains("lora_")
+        || is_v4_adamw;
     if is_2d_matrix && !is_excluded {
         ParamOptimKind::AsmMuon
     } else {
@@ -38,9 +44,16 @@ pub fn classify_param_optimizer(name: &str, shape: &[usize]) -> ParamOptimKind {
 }
 
 pub fn classify_param_af_muon(name: &str, shape: &[usize]) -> ParamOptimKind {
-    let is_vocab = name == "tok_emb.weight" || name == "lm_head.weight";
+    let is_vocab = name == "tok_emb.weight"
+        || name == "lm_head.weight"
+        || name == "step_boundary_emb.weight"
+        || name == "step_slot_emb.weight";
+    let is_v4_rms1d = name.starts_with("halting_head.")
+        || (name.starts_with("inv_dynamics.") && name != "inv_dynamics.fc1.weight");
     if is_vocab && shape.len() == 2 && shape[0] >= 1 && shape[1] >= 1 {
         ParamOptimKind::AfVocabLmo
+    } else if is_v4_rms1d {
+        ParamOptimKind::AfRms1d
     } else if shape.len() == 2 && shape[0] >= 2 && shape[1] >= 2 && !name.contains("lora_") {
         ParamOptimKind::AsmMuon
     } else {

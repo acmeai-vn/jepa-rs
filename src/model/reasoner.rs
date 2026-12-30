@@ -5,6 +5,7 @@ use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
 use crate::io::safetensors::TensorData;
 use crate::model::lora::LoRAAdapter;
+use crate::model::step_heads::{StepHeads, is_v4_step_head_param};
 use crate::model::{
     BlockPrefillCache, LoRALinearCache, Param, TransformerBlock, add_inplace, check_exact_keys,
     compute_rms, get_rope_tables, linear_lora_bwd, linear_lora_fwd, silu_bwd, silu_fwd,
@@ -94,6 +95,7 @@ pub struct RolloutCache {
     pub max_steps: usize,
     pub cache_cap: usize,
     pub return_mid: bool,
+    pub used_step_boundary_emb: bool,
     pub mid_idx: usize,
     pub t0s: Vec<usize>,
     pub rollout_ks: Vec<usize>,
@@ -187,6 +189,7 @@ pub struct JEPAReasoner {
     pub predictor_norm: Param,
     pub predictor_fc1: Param,
     pub predictor_fc2: Param,
+    pub step_heads: Option<StepHeads>,
     rope_max_len: usize,
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
@@ -194,6 +197,19 @@ pub struct JEPAReasoner {
 
 impl JEPAReasoner {
     pub fn new_phase2_sst(cfg: &ModelConfig, rng: &mut ChaCha20Rng) -> Result<Self> {
+        Self::new_phase2_sst_inner(cfg, rng, true)
+    }
+
+    /// Build a `phase2_sst` target/EMA reasoner (identical backbone/predictor, always `step_heads: None`).
+    pub fn new_phase2_target(cfg: &ModelConfig, rng: &mut ChaCha20Rng) -> Result<Self> {
+        Self::new_phase2_sst_inner(cfg, rng, false)
+    }
+
+    fn new_phase2_sst_inner(
+        cfg: &ModelConfig,
+        rng: &mut ChaCha20Rng,
+        with_step_heads: bool,
+    ) -> Result<Self> {
         cfg.validate()?;
         let std = 0.02f32;
         let resid_std = std / (2.0f64 * cfg.n_layers as f64).sqrt() as f32;
@@ -248,6 +264,11 @@ impl JEPAReasoner {
 
         let rope_max_len = cfg.ctx_len.max(cfg.latent_steps);
         let (rope_cos, rope_sin) = build_rope_tables(rope_max_len, head_dim, cfg.rope_theta as f32);
+        let step_heads = if with_step_heads {
+            StepHeads::new(cfg, rng)?
+        } else {
+            None
+        };
 
         Ok(Self {
             cfg: cfg.clone(),
@@ -260,6 +281,7 @@ impl JEPAReasoner {
             predictor_norm,
             predictor_fc1,
             predictor_fc2,
+            step_heads,
             rope_max_len,
             rope_cos,
             rope_sin,
@@ -271,7 +293,8 @@ impl JEPAReasoner {
     }
 
     fn all_params(&self) -> Vec<&Param> {
-        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7);
+        let extra = self.step_heads.as_ref().map_or(0, |h| h.params().len());
+        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7 + extra);
         out.push(&self.tok_emb);
         for blk in &self.blocks {
             out.extend_from_slice(&blk.params());
@@ -283,11 +306,15 @@ impl JEPAReasoner {
         out.push(&self.predictor_norm);
         out.push(&self.predictor_fc1);
         out.push(&self.predictor_fc2);
+        if let Some(ref sh) = self.step_heads {
+            out.extend(sh.params());
+        }
         out
     }
 
     fn all_params_mut(&mut self) -> Vec<&mut Param> {
-        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7);
+        let extra = self.step_heads.as_ref().map_or(0, |h| h.params().len());
+        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7 + extra);
         out.push(&mut self.tok_emb);
         for blk in &mut self.blocks {
             out.extend(blk.params_mut());
@@ -299,6 +326,9 @@ impl JEPAReasoner {
         out.push(&mut self.predictor_norm);
         out.push(&mut self.predictor_fc1);
         out.push(&mut self.predictor_fc2);
+        if let Some(ref mut sh) = self.step_heads {
+            out.extend(sh.params_mut());
+        }
         out
     }
 
@@ -380,6 +410,64 @@ impl JEPAReasoner {
             p.load_from_tensor(td)?;
         }
         Ok(())
+    }
+
+    /// Warm-resume from a checkpoint that may omit student-only V4 step-head keys.
+    ///
+    /// Requires all core keys strictly, rejects unexpected extra keys, and leaves any
+    /// missing V4 head keys freshly initialized (returning their names).
+    pub fn load_safetensors_warm_resume(
+        &mut self,
+        state: &BTreeMap<String, TensorData>,
+    ) -> Result<Vec<String>> {
+        let expected: Vec<String> = self
+            .all_params()
+            .into_iter()
+            .map(|p| p.name.clone())
+            .collect();
+        let expected_set: BTreeSet<&str> = expected.iter().map(String::as_str).collect();
+
+        let unexpected: Vec<&str> = state
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !expected_set.contains(k))
+            .collect();
+        let mut missing_core = Vec::new();
+        let mut missing_v4 = Vec::new();
+        for &k in &expected_set {
+            if !state.contains_key(k) {
+                if is_v4_step_head_param(k) {
+                    missing_v4.push(k.to_string());
+                } else {
+                    missing_core.push(k);
+                }
+            }
+        }
+        if !missing_core.is_empty() || !unexpected.is_empty() {
+            return Err(AppError::Format(format!(
+                "JEPAReasoner::load_safetensors_warm_resume state_dict mismatch: missing_core={missing_core:?}, unexpected={unexpected:?}"
+            )));
+        }
+
+        for p in self.all_params_mut() {
+            if let Some(td) = state.get(&p.name) {
+                p.load_from_tensor(td)?;
+            }
+        }
+        Ok(missing_v4)
+    }
+
+    /// Load all non-V4 keys into a target reasoner, ignoring any student-only V4 head keys in `state`.
+    pub fn load_safetensors_ignore_v4_heads(
+        &mut self,
+        state: &BTreeMap<String, TensorData>,
+    ) -> Result<()> {
+        let filtered: BTreeMap<String, TensorData> = state
+            .iter()
+            .filter(|(k, _)| !is_v4_step_head_param(k))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.load_safetensors(&filtered)
     }
 
     /// Warm-start a `phase2_sst` reasoner from a Phase-1 state dict (handles deduplicated `lm_head.weight`).
@@ -1061,7 +1149,40 @@ impl JEPAReasoner {
         return_mid: bool,
         lora: Option<&LoRAAdapter>,
         training: bool,
+        rng: Option<&mut ChaCha20Rng>,
+    ) -> Result<(RolloutOutput, RolloutCache)> {
+        self.prefill_and_rollout_fwd_cached_step(
+            backend,
+            prefix_ids,
+            batch_size,
+            t_max,
+            valid_lens,
+            t0s,
+            rollout_ks,
+            return_mid,
+            lora,
+            training,
+            rng,
+            false,
+        )
+    }
+
+    /// Batched varlen prefill + static-KV-cache rollout with optional `step_boundary_emb` injection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_and_rollout_fwd_cached_step<B: Backend>(
+        &self,
+        backend: &B,
+        prefix_ids: &[u32],
+        batch_size: usize,
+        t_max: usize,
+        valid_lens: &[usize],
+        t0s: &[usize],
+        rollout_ks: &[usize],
+        return_mid: bool,
+        lora: Option<&LoRAAdapter>,
+        training: bool,
         mut rng: Option<&mut ChaCha20Rng>,
+        use_step_boundary_emb: bool,
     ) -> Result<(RolloutOutput, RolloutCache)> {
         let d_model = self.cfg.d_model;
         let h = self.cfg.n_heads;
@@ -1104,6 +1225,20 @@ impl JEPAReasoner {
             }
             max_steps = max_steps.max(rollout_ks[bi]);
             cache_cap = cache_cap.max(t0s[bi] + rollout_ks[bi]);
+        }
+        if use_step_boundary_emb {
+            let sh = self.step_heads.as_ref().ok_or_else(|| {
+                AppError::InvalidInput(
+                    "use_step_boundary_emb=true requires step_heads (model.step_max_k > 0)"
+                        .to_string(),
+                )
+            })?;
+            let cap = sh.step_boundary_emb.shape[0];
+            if max_steps > cap {
+                return Err(AppError::InvalidInput(format!(
+                    "rollout max_steps ({max_steps}) exceeds step_boundary_emb capacity ({cap})"
+                )));
+            }
         }
 
         let mut rope_scratch = None;
@@ -1210,9 +1345,23 @@ impl JEPAReasoner {
                 }
             }
 
+            let z_in = if use_step_boundary_emb {
+                let sh = self.step_heads.as_ref().expect("step_heads validated above");
+                let emb_row = &sh.step_boundary_emb.data[s * d_model..(s + 1) * d_model];
+                let mut tmp = z_cur.clone();
+                for bi in 0..batch_size {
+                    if active[bi] {
+                        add_inplace(&mut tmp[bi * d_model..(bi + 1) * d_model], emb_row);
+                    }
+                }
+                tmp
+            } else {
+                z_cur.clone()
+            };
+
             let (mut h_step, in_proj_cache) = self.latent_in_proj_fwd(
                 backend,
-                &z_cur,
+                &z_in,
                 batch_size,
                 lora,
                 training,
@@ -1491,6 +1640,7 @@ impl JEPAReasoner {
                 max_steps,
                 cache_cap,
                 return_mid,
+                used_step_boundary_emb: use_step_boundary_emb,
                 mid_idx,
                 t0s: t0s.to_vec(),
                 rollout_ks: rollout_ks.to_vec(),
@@ -1962,6 +2112,16 @@ impl JEPAReasoner {
             for bi in 0..b {
                 if !sc.active[bi] {
                     d_z_cur_next[bi * d_model..(bi + 1) * d_model].fill(0.0);
+                }
+            }
+            if cache.used_step_boundary_emb && accum_base {
+                if let Some(ref mut sh) = self.step_heads {
+                    let emb_grad = &mut sh.step_boundary_emb.grad[s * d_model..(s + 1) * d_model];
+                    for bi in 0..b {
+                        if sc.active[bi] {
+                            add_inplace(emb_grad, &d_z_cur_next[bi * d_model..(bi + 1) * d_model]);
+                        }
+                    }
                 }
             }
         }

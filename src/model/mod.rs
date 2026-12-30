@@ -5,12 +5,14 @@ pub mod lora;
 pub mod mono_talker;
 pub mod phase1;
 pub mod reasoner;
+pub mod step_heads;
 
 pub use dual_talker::DualTalker;
 pub use lora::{LoRAAdapter, LoRALinear};
 pub use mono_talker::MonoTalker;
 pub use phase1::ReasonerPhase1;
 pub use reasoner::{JEPAReasoner, RolloutCache, RolloutOutput};
+pub use step_heads::{HaltingCache, InvDynCache, InvDynLabels, StepHeads, is_v4_step_head_param};
 
 use std::collections::{BTreeMap, BTreeSet};
 

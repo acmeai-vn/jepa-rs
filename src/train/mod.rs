@@ -17,6 +17,7 @@ use crate::io::json::JsonValue;
 use crate::io::memmap::MemmapShardDataset;
 #[cfg(test)]
 use crate::io::safetensors::{DType, TensorData};
+use crate::model::step_heads::is_v4_step_head_param;
 use crate::optim::adamw::ParamGroupMeta;
 #[cfg(any(test, feature = "cuda"))]
 use crate::optim::adamw::{AdamWState, adamw_step, clip_grad_norm};
@@ -170,13 +171,34 @@ pub fn build_param_group_meta_with_base(
         .iter()
         .map(|&(name, shape)| {
             let is_matrix = shape.len() >= 2;
-            if emb_lr_scale != 1.0 && name == "tok_emb.weight" {
+            if name == "step_boundary_emb.weight" {
+                ParamGroupMeta {
+                    lr_scale: if predictor_lr_scale != 1.0 {
+                        predictor_lr_scale as f32
+                    } else {
+                        base_lr_scale as f32
+                    },
+                    weight_decay: 0.0,
+                }
+            } else if name == "step_slot_emb.weight" {
+                ParamGroupMeta {
+                    lr_scale: if cross_lr_scale != 1.0 {
+                        cross_lr_scale as f32
+                    } else {
+                        base_lr_scale as f32
+                    },
+                    weight_decay: 0.0,
+                }
+            } else if emb_lr_scale != 1.0 && name == "tok_emb.weight" {
                 ParamGroupMeta {
                     lr_scale: emb_lr_scale as f32,
                     weight_decay: 0.0,
                 }
             } else if predictor_lr_scale != 1.0
-                && (name.starts_with("predictor.") || name.starts_with("latent_in_proj."))
+                && (name.starts_with("predictor.")
+                    || name.starts_with("latent_in_proj.")
+                    || name.starts_with("halting_head.")
+                    || name.starts_with("inv_dynamics."))
             {
                 ParamGroupMeta {
                     lr_scale: predictor_lr_scale as f32,
@@ -197,20 +219,27 @@ pub fn build_param_group_meta_with_base(
         .collect()
 }
 
-pub(crate) fn is_latent_bridge_param(name: &str) -> bool {
+pub fn is_latent_bridge_param(name: &str) -> bool {
     name.starts_with("latent_encoder.")
         || name.contains(".cross_attn.")
         || name.contains(".cross_attn_norm.")
+        || name == "step_slot_emb.weight"
 }
 
-pub(crate) fn validate_ema_key_sets(
+pub fn validate_ema_key_sets(
     online_named: &[(&str, &[f32])],
     target_named: &[(&str, &[f32])],
 ) -> Result<()> {
-    let online_map: BTreeMap<&str, usize> =
-        online_named.iter().map(|&(k, v)| (k, v.len())).collect();
-    let target_map: BTreeMap<&str, usize> =
-        target_named.iter().map(|&(k, v)| (k, v.len())).collect();
+    let online_map: BTreeMap<&str, usize> = online_named
+        .iter()
+        .filter(|&&(k, _)| !is_v4_step_head_param(k))
+        .map(|&(k, v)| (k, v.len()))
+        .collect();
+    let target_map: BTreeMap<&str, usize> = target_named
+        .iter()
+        .filter(|&&(k, _)| !is_v4_step_head_param(k))
+        .map(|&(k, v)| (k, v.len()))
+        .collect();
     let online_keys: BTreeSet<&str> = online_map.keys().copied().collect();
     let target_keys: BTreeSet<&str> = target_map.keys().copied().collect();
     if online_keys != target_keys {
