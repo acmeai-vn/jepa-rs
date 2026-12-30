@@ -2387,3 +2387,566 @@ extern "C" __global__ void polarreg_radial_mse_grad_scatter_kernel(
         accumulate_metric(metrics, metric_loss_slot, loss_f);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 10. Strict-FP32 v0.4.0 step-head kernels (StepJEPA / inverse dynamics)
+// ---------------------------------------------------------------------------
+
+// 10a. Add FP32 step_boundary_emb[step_idx, :] to active rows of jepa_f16_t z_in [B, D].
+// Launch: grid=(ceil(B*D/256), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void step_emb_add_bf16_kernel(
+    jepa_f16_t* __restrict__ z_in,
+    const float* __restrict__ emb,
+    const int32_t* __restrict__ active,
+    int B,
+    int D,
+    int step_idx
+) {
+    if (B <= 0 || D <= 0 || step_idx < 0) {
+        return;
+    }
+    const size_t u_D = static_cast<size_t>(D);
+    const size_t total = static_cast<size_t>(B) * u_D;
+    const size_t emb_off = static_cast<size_t>(step_idx) * u_D;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    for (size_t idx = tid; idx < total; idx += stride) {
+        const size_t b = idx / u_D;
+        const size_t d = idx - b * u_D;
+        if (active == nullptr || active[b] != 0) {
+            const float v = jepa_bf16_to_f32(z_in[idx]) + emb[emb_off + d];
+            z_in[idx] = jepa_f32_to_bf16(v);
+        }
+    }
+}
+
+// 10b. Accumulate sum_{b active} d_z_mod[b, d] into FP32 d_emb[step_idx, d].
+// Launch: grid=(ceil(D/256), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void step_emb_grad_reduce_f32_kernel(
+    const jepa_f16_t* __restrict__ d_z_mod,
+    const int32_t* __restrict__ active,
+    float* __restrict__ d_emb,
+    int B,
+    int D,
+    int step_idx
+) {
+    if (B <= 0 || D <= 0 || step_idx < 0) {
+        return;
+    }
+    const size_t u_D = static_cast<size_t>(D);
+    const size_t emb_off = static_cast<size_t>(step_idx) * u_D;
+    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+    for (int d = tid; d < D; d += stride) {
+        float acc = 0.0f;
+        const size_t u_d = static_cast<size_t>(d);
+        for (int b = 0; b < B; ++b) {
+            if (active == nullptr || active[b] != 0) {
+                acc += jepa_bf16_to_f32(d_z_mod[static_cast<size_t>(b) * u_D + u_d]);
+            }
+        }
+        d_emb[emb_off + u_d] += acc;
+    }
+}
+
+// 10c. Build FP32 inverse-dynamics feature [z_q, p0, p0 - z_q] with shape [B, 3*D].
+// Reads z_q = p_prefix[b, t0[b]-1, :] and p0 = p_rollout[b, 0, :].
+// Launch: grid=(ceil(B*D/256), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void inv_dyn_concat_f32_kernel(
+    const jepa_f16_t* __restrict__ p_prefix,
+    const int32_t* __restrict__ t0s,
+    const jepa_f16_t* __restrict__ p_rollout,
+    float* __restrict__ feat,
+    int B,
+    int t_max,
+    int max_steps,
+    int D
+) {
+    if (B <= 0 || t_max <= 0 || max_steps <= 0 || D <= 0) {
+        return;
+    }
+    const size_t u_D = static_cast<size_t>(D);
+    const size_t u_tmax = static_cast<size_t>(t_max);
+    const size_t u_msteps = static_cast<size_t>(max_steps);
+    const size_t total = static_cast<size_t>(B) * u_D;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    for (size_t idx = tid; idx < total; idx += stride) {
+        const size_t bi = idx / u_D;
+        const size_t j = idx - bi * u_D;
+        const int t_last = t0s[bi] - 1;
+        if (t_last < 0 || t_last >= t_max) {
+            continue;
+        }
+        const float zq = jepa_bf16_to_f32(
+            p_prefix[(bi * u_tmax + static_cast<size_t>(t_last)) * u_D + j]
+        );
+        const float p0 = jepa_bf16_to_f32(p_rollout[(bi * u_msteps) * u_D + j]);
+        const size_t f_off = bi * (3u * u_D);
+        feat[f_off + j] = zq;
+        feat[f_off + u_D + j] = p0;
+        feat[f_off + 2u * u_D + j] = p0 - zq;
+    }
+}
+
+// 10d. Split FP32 d_feat = [d0, d1, d2] into d_p_prefix[b, t0[b]-1, :] += d0 - d2
+// and d_p_rollout[b, 0, :] += d1 + d2 (distinct indices -> zero atomics).
+// Launch: grid=(ceil(B*D/256), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void inv_dyn_split_grad_f32_kernel(
+    const float* __restrict__ d_feat,
+    const int32_t* __restrict__ t0s,
+    float* __restrict__ d_p_prefix,
+    float* __restrict__ d_p_rollout,
+    int B,
+    int t_max,
+    int max_steps,
+    int D
+) {
+    if (B <= 0 || t_max <= 0 || max_steps <= 0 || D <= 0) {
+        return;
+    }
+    const size_t u_D = static_cast<size_t>(D);
+    const size_t u_tmax = static_cast<size_t>(t_max);
+    const size_t u_msteps = static_cast<size_t>(max_steps);
+    const size_t total = static_cast<size_t>(B) * u_D;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    for (size_t idx = tid; idx < total; idx += stride) {
+        const size_t bi = idx / u_D;
+        const size_t j = idx - bi * u_D;
+        const int t_last = t0s[bi] - 1;
+        if (t_last < 0 || t_last >= t_max) {
+            continue;
+        }
+        const size_t f_off = bi * (3u * u_D);
+        const float d0 = d_feat[f_off + j];
+        const float d1 = d_feat[f_off + u_D + j];
+        const float d2 = d_feat[f_off + 2u * u_D + j];
+        d_p_prefix[(bi * u_tmax + static_cast<size_t>(t_last)) * u_D + j] += (d0 - d2);
+        d_p_rollout[(bi * u_msteps) * u_D + j] += (d1 + d2);
+    }
+}
+
+// 10e. Strict FP32 SiLU forward and backward.
+// Launch: grid=(ceil(N/256), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void silu_f32_fwd_kernel(
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int N
+) {
+    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+    for (int i = tid; i < N; i += stride) {
+        y[i] = jepa_silu_f32(x[i]);
+    }
+}
+
+extern "C" __global__ void silu_f32_bwd_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ dy,
+    float* __restrict__ dx,
+    int N
+) {
+    const int tid = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                    static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+    for (int i = tid; i < N; i += stride) {
+        const float xi = x[i];
+        const float s = jepa_sigmoid_f32(xi);
+        dx[i] = dy[i] * (s * (1.0f + xi * (1.0f - s)));
+    }
+}
+
+// 10f. Strict FP32 RMSNorm forward and backward (FP64 row reduction for CPU parity).
+// Launch: grid=(rows, 1, 1), block=(256, 1, 1), smem=0 (static).
+extern "C" __global__ void rmsnorm_f32_fwd_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    float* __restrict__ inv_rms,
+    int rows,
+    int D,
+    float eps
+) {
+    if (rows <= 0 || D <= 0) {
+        return;
+    }
+    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const size_t u_D = static_cast<size_t>(D);
+    const double eps_d = static_cast<double>(eps);
+    const double inv_D = 1.0 / static_cast<double>(D);
+
+    for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
+        const size_t off = static_cast<size_t>(r) * u_D;
+        double local_sq = 0.0;
+        for (int j = tid; j < D; j += bdim) {
+            const double v = static_cast<double>(x[off + static_cast<size_t>(j)]);
+            local_sq += v * v;
+        }
+        const double sum_sq = block_sum_f64(local_sq, s_red);
+        const double inv = 1.0 / sqrt(sum_sq * inv_D + eps_d);
+        if (tid == 0) {
+            inv_rms[r] = static_cast<float>(inv);
+        }
+        for (int j = tid; j < D; j += bdim) {
+            const size_t idx = off + static_cast<size_t>(j);
+            out[idx] = static_cast<float>(
+                static_cast<double>(x[idx]) * inv * static_cast<double>(w[j])
+            );
+        }
+    }
+}
+
+// Accumulates (+=) into `dw` via atomicAdd; overwrites (=) `dx`.
+extern "C" __global__ void rmsnorm_f32_bwd_kernel(
+    const float* __restrict__ dout,
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    const float* __restrict__ inv_rms,
+    float* __restrict__ dx,
+    float* __restrict__ dw,
+    int rows,
+    int D
+) {
+    if (rows <= 0 || D <= 0) {
+        return;
+    }
+    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const size_t u_D = static_cast<size_t>(D);
+    const double inv_D = 1.0 / static_cast<double>(D);
+
+    for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
+        const size_t off = static_cast<size_t>(r) * u_D;
+        const double inv = static_cast<double>(inv_rms[r]);
+        double local_gxhat = 0.0;
+        for (int j = tid; j < D; j += bdim) {
+            const size_t idx = off + static_cast<size_t>(j);
+            const double x_hat = static_cast<double>(x[idx]) * inv;
+            const double dy = static_cast<double>(dout[idx]);
+            local_gxhat += dy * static_cast<double>(w[j]) * x_hat;
+        }
+        const double mean_gxhat = block_sum_f64(local_gxhat, s_red) * inv_D;
+        for (int j = tid; j < D; j += bdim) {
+            const size_t idx = off + static_cast<size_t>(j);
+            const double x_hat = static_cast<double>(x[idx]) * inv;
+            const double dy = static_cast<double>(dout[idx]);
+            dx[idx] = static_cast<float>(
+                inv * (dy * static_cast<double>(w[j]) - x_hat * mean_gxhat)
+            );
+            if (dw != nullptr) {
+                atomicAdd(&dw[j], static_cast<float>(dy * x_hat));
+            }
+        }
+    }
+}
+
+// 10g. Strict FP32 linear forward and backward (no bias).
+// out[r, o] = sum_k x[r, k] * w[o, k]  (x: [rows, in_f], w: [out_f, in_f]).
+// Launch: grid=(min(ceil(rows*out_f/256), 65535), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void linear_f32_fwd_kernel(
+    const float* __restrict__ x,
+    const float* __restrict__ w,
+    float* __restrict__ out,
+    int rows,
+    int out_f,
+    int in_f
+) {
+    if (rows <= 0 || out_f <= 0 || in_f <= 0) {
+        return;
+    }
+    const size_t u_out = static_cast<size_t>(out_f);
+    const size_t u_in = static_cast<size_t>(in_f);
+    const size_t total = static_cast<size_t>(rows) * u_out;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    for (size_t idx = tid; idx < total; idx += stride) {
+        const size_t r = idx / u_out;
+        const size_t o = idx - r * u_out;
+        const float* x_row = x + r * u_in;
+        const float* w_row = w + o * u_in;
+        float acc = 0.0f;
+        for (int k = 0; k < in_f; ++k) {
+            acc = fmaf(x_row[k], w_row[k], acc);
+        }
+        out[idx] = acc;
+    }
+}
+
+// Overwrites (=) dx[r, k] = sum_o dout[r, o] * w[o, k].
+// Launch: grid=(min(ceil(rows*in_f/256), 65535), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void linear_f32_bwd_dx_kernel(
+    const float* __restrict__ dout,
+    const float* __restrict__ w,
+    float* __restrict__ dx,
+    int rows,
+    int out_f,
+    int in_f
+) {
+    if (rows <= 0 || out_f <= 0 || in_f <= 0) {
+        return;
+    }
+    const size_t u_out = static_cast<size_t>(out_f);
+    const size_t u_in = static_cast<size_t>(in_f);
+    const size_t total = static_cast<size_t>(rows) * u_in;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    for (size_t idx = tid; idx < total; idx += stride) {
+        const size_t r = idx / u_in;
+        const size_t k = idx - r * u_in;
+        const float* d_row = dout + r * u_out;
+        float acc = 0.0f;
+        for (int o = 0; o < out_f; ++o) {
+            acc = fmaf(d_row[o], w[static_cast<size_t>(o) * u_in + k], acc);
+        }
+        dx[idx] = acc;
+    }
+}
+
+// Accumulates (+=) dw[o, k] += sum_r dout[r, o] * x[r, k] (distinct (o,k) -> zero atomics).
+// Launch: grid=(min(ceil(out_f*in_f/256), 65535), 1, 1), block=(256, 1, 1), smem=0.
+extern "C" __global__ void linear_f32_bwd_dw_kernel(
+    const float* __restrict__ dout,
+    const float* __restrict__ x,
+    float* __restrict__ dw,
+    int rows,
+    int out_f,
+    int in_f
+) {
+    if (rows <= 0 || out_f <= 0 || in_f <= 0) {
+        return;
+    }
+    const size_t u_out = static_cast<size_t>(out_f);
+    const size_t u_in = static_cast<size_t>(in_f);
+    const size_t total = u_out * u_in;
+    const size_t tid = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+    const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+    for (size_t idx = tid; idx < total; idx += stride) {
+        const size_t o = idx / u_in;
+        const size_t k = idx - o * u_in;
+        float acc = 0.0f;
+        for (int r = 0; r < rows; ++r) {
+            const size_t ur = static_cast<size_t>(r);
+            acc = fmaf(dout[ur * u_out + o], x[ur * u_in + k], acc);
+        }
+        dw[idx] += acc;
+    }
+}
+
+// 10h. Fused linear dot + bias + stable masked BCEWithLogits for HaltingHead.
+// Writes optional `out_logits[r]`, accumulates (+=) `d_p_step` (active rows only),
+// `d_w`, `d_b`, and optional unscaled `metrics[metric_loss_slot]` (`lambda_halt * mean_bce`).
+// Gradients are scaled by `lambda_halt * grad_scale / active_count`.
+// When `active_count <= 0`, skips loss/grad division cleanly (zero 0/0 NaN).
+// Launch: grid=(min(rows, 1024), 1, 1), block=(256, 1, 1), smem=0 (static).
+extern "C" __global__ void halting_bce_fwd_bwd_kernel(
+    const float* __restrict__ p_step,
+    const float* __restrict__ w,
+    const float* __restrict__ b,
+    const float* __restrict__ targets,
+    const uint8_t* __restrict__ mask,
+    int rows,
+    int D,
+    int active_count,
+    float lambda_halt,
+    float grad_scale,
+    float* __restrict__ out_logits,
+    float* __restrict__ d_p_step,
+    float* __restrict__ d_w,
+    float* __restrict__ d_b,
+    float* __restrict__ metrics,
+    int metric_loss_slot
+) {
+    if (rows <= 0 || D <= 0) {
+        return;
+    }
+    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const size_t u_D = static_cast<size_t>(D);
+    const double bias = static_cast<double>(b[0]);
+    const bool has_active = (active_count > 0);
+    const double unscaled_scale = has_active
+        ? (static_cast<double>(lambda_halt) / static_cast<double>(active_count))
+        : 0.0;
+    const double grad_s = unscaled_scale * static_cast<double>(grad_scale);
+
+    double block_loss_sum = 0.0;
+    double block_db = 0.0;
+
+    for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
+        const size_t off = static_cast<size_t>(r) * u_D;
+        double local_dot = 0.0;
+        for (int j = tid; j < D; j += bdim) {
+            local_dot += static_cast<double>(p_step[off + static_cast<size_t>(j)]) *
+                         static_cast<double>(w[j]);
+        }
+        const double x = block_sum_f64(local_dot, s_red) + bias;
+        if (tid == 0 && out_logits != nullptr) {
+            out_logits[r] = static_cast<float>(x);
+        }
+
+        if (!has_active || (mask != nullptr && mask[r] == 0u)) {
+            continue;
+        }
+
+        const double y = static_cast<double>(targets[r]);
+        if (tid == 0) {
+            const double row_loss = fmax(x, 0.0) - x * y + log1p(exp(-fabs(x)));
+            block_loss_sum += row_loss * unscaled_scale;
+        }
+        if (grad_s != 0.0) {
+            const double sig = (x >= 0.0)
+                ? (1.0 / (1.0 + exp(-x)))
+                : (exp(x) / (1.0 + exp(x)));
+            const double dl = (sig - y) * grad_s;
+            if (tid == 0) {
+                block_db += dl;
+            }
+            for (int j = tid; j < D; j += bdim) {
+                const size_t idx = off + static_cast<size_t>(j);
+                if (d_p_step != nullptr) {
+                    d_p_step[idx] += static_cast<float>(dl * static_cast<double>(w[j]));
+                }
+                if (d_w != nullptr) {
+                    atomicAdd(
+                        &d_w[j],
+                        static_cast<float>(dl * static_cast<double>(p_step[idx]))
+                    );
+                }
+            }
+        }
+    }
+
+    if (tid == 0) {
+        if (block_loss_sum != 0.0) {
+            accumulate_metric(metrics, metric_loss_slot, static_cast<float>(block_loss_sum));
+        }
+        if (block_db != 0.0 && d_b != nullptr) {
+            atomicAdd(d_b, static_cast<float>(block_db));
+        }
+    }
+}
+
+// 10i. Fused bias add + masked softmax CE for small inverse-dynamics heads (C <= 1024).
+// Uses static 4 KB __shared__ float s_logits[1024] (zero dynamic smem), ignore_label = 0xFFFF.
+// Zero atomics on `d_logits`; accumulates (+=) `d_bias` via atomicAdd and unscaled loss
+// (`lambda_inv * mean_ce`) into `metrics[metric_loss_slot]`.
+// When `valid_count <= 0`, emits exact 0.0 loss and 0.0 finite `d_logits` (zero 0/0 NaN).
+// Launch: grid=(min(rows, 1024), 1, 1), block=(256, 1, 1), smem=0 (static).
+extern "C" __global__ void small_ce_bias_fwd_bwd_kernel(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    const uint16_t* __restrict__ labels,
+    int rows,
+    int C,
+    int valid_count,
+    float lambda_inv,
+    float grad_scale,
+    float* __restrict__ out_logits,
+    float* __restrict__ d_logits,
+    float* __restrict__ d_bias,
+    float* __restrict__ metrics,
+    int metric_loss_slot
+) {
+    if (rows <= 0 || C < 2 || C > 1024) {
+        return;
+    }
+    __shared__ float s_logits[1024];
+    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const size_t u_C = static_cast<size_t>(C);
+    const bool has_valid = (valid_count > 0);
+    const double unscaled_scale = has_valid
+        ? (static_cast<double>(lambda_inv) / static_cast<double>(valid_count))
+        : 0.0;
+    const double grad_s = unscaled_scale * static_cast<double>(grad_scale);
+
+    double block_loss_sum = 0.0;
+
+    for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
+        const size_t off = static_cast<size_t>(r) * u_C;
+        const uint16_t lbl = labels[r];
+        for (int c = tid; c < C; c += bdim) {
+            const float z = logits[off + static_cast<size_t>(c)] + bias[c];
+            s_logits[c] = z;
+            if (out_logits != nullptr) {
+                out_logits[off + static_cast<size_t>(c)] = z;
+            }
+        }
+        __syncthreads();
+
+        if (!has_valid || lbl == 0xFFFFu || static_cast<int>(lbl) >= C) {
+            if (d_logits != nullptr) {
+                for (int c = tid; c < C; c += bdim) {
+                    d_logits[off + static_cast<size_t>(c)] = 0.0f;
+                }
+            }
+            __syncthreads();
+            continue;
+        }
+
+        double local_max = -static_cast<double>(INFINITY);
+        for (int c = tid; c < C; c += bdim) {
+            const double z = static_cast<double>(s_logits[c]);
+            if (z > local_max) {
+                local_max = z;
+            }
+        }
+        const double row_max = block_max_f64(local_max, s_red);
+
+        double local_sum_exp = 0.0;
+        for (int c = tid; c < C; c += bdim) {
+            local_sum_exp += exp(static_cast<double>(s_logits[c]) - row_max);
+        }
+        const double sum_exp = block_sum_f64(local_sum_exp, s_red);
+        const double lse = row_max + log(sum_exp);
+        const int target = static_cast<int>(lbl);
+
+        if (tid == 0) {
+            block_loss_sum += (lse - static_cast<double>(s_logits[target])) * unscaled_scale;
+        }
+
+        for (int c = tid; c < C; c += bdim) {
+            const double prob = exp(static_cast<double>(s_logits[c]) - lse);
+            const double g = (c == target) ? (prob - 1.0) : prob;
+            const float dl = static_cast<float>(g * grad_s);
+            if (d_logits != nullptr) {
+                d_logits[off + static_cast<size_t>(c)] = dl;
+            }
+            if (grad_s != 0.0 && d_bias != nullptr && dl != 0.0f) {
+                atomicAdd(&d_bias[c], dl);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0 && block_loss_sum != 0.0) {
+        accumulate_metric(metrics, metric_loss_slot, static_cast<float>(block_loss_sum));
+    }
+}
+
+// 10j. Zero-sync scalar increment for device MetricsDevBuf (e.g. StepQaCount).
+// Launch: grid=(1, 1, 1), block=(1, 1, 1), smem=0.
+extern "C" __global__ void metrics_add_scalar_kernel(
+    float* __restrict__ metrics,
+    int slot,
+    float val
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        accumulate_metric(metrics, slot, val);
+    }
+}

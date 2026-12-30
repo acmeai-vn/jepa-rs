@@ -21,7 +21,7 @@ use crate::io::checkpoint::{
 };
 use crate::io::json::JsonValue;
 use crate::io::memmap::{MemmapShardDataset, discover_train_shards, discover_val_shards};
-use crate::io::qa_pack::{QaAlignRecord, QaDualRecord, QaSstRecord};
+use crate::io::qa_pack::{QaAlignRecord, QaDualRecord, QaSstRecord, StepQaRecord};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::losses::polarreg::{
@@ -29,9 +29,12 @@ use crate::losses::polarreg::{
 };
 use crate::model::cuda_model::{
     CudaDualTalker, CudaHybridOptimizer, CudaLoRAAdapter, CudaMonoTalker, CudaParam, CudaReasoner,
-    CudaReasonerPhase1, ema_update_backbone_cuda,
+    CudaReasonerPhase1, download_bf16_to_f32, ema_update_backbone_cuda,
 };
-use crate::model::{DualTalker, JEPAReasoner, LoRAAdapter, MonoTalker, ReasonerPhase1};
+use crate::model::{
+    DualTalker, InvDynLabels, JEPAReasoner, LoRAAdapter, MonoTalker, NamedTraceStages,
+    ReasonerPhase1,
+};
 use crate::optim::adamw::ParamGroupMeta;
 use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
 use crate::optim::schedule::{
@@ -50,8 +53,8 @@ use crate::train::mono::{MIN_LR_RATIO as MONO_MIN_LR_RATIO, MonoArgs, load_filte
 use crate::train::phase1::{MIN_LR_RATIO as P1_MIN_LR_RATIO, Phase1Args};
 use crate::train::phase2::{
     INFONCE_TEMP, INFONCE_WEIGHT, MIN_LR_RATIO as P2_MIN_LR_RATIO, Phase2Args, SIGREG_NUM_KNOTS,
-    SIGREG_T_MAX, load_filtered_qa_align, load_filtered_qa_sst, pad_u16_rows, resolve_phase2_steps,
-    sample_sigreg_dirs,
+    SIGREG_T_MAX, load_filtered_qa_align, load_filtered_qa_sst, load_filtered_step_qa,
+    pad_u16_rows, resolve_phase2_steps, sample_sigreg_dirs, validate_phase2_step_qa_args,
 };
 use crate::train::{
     CheckpointTimer, ShardCursor, build_param_group_meta, build_param_group_meta_with_base,
@@ -1360,6 +1363,501 @@ pub(crate) fn phase2_answer_align_cuda(
     )
 }
 
+/// GPU-resident Step-QA forward/backward step (zero inner-loop D2H sync when `trace == false`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn phase2_step_qa_cuda(
+    cfg: &ExperimentConfig,
+    online: &mut CudaReasoner,
+    target: &mut CudaReasoner,
+    gpu: &mut CudaBackend,
+    chosen: &[&StepQaRecord],
+    loss_scale: f32,
+    rng: &mut ChaCha20Rng,
+    fixed_dirs: Option<(&[f32], usize, f32)>,
+    prefill_ckpt: bool,
+    with_metrics: bool,
+) -> Result<()> {
+    let _ = phase2_step_qa_cuda_traced(
+        cfg,
+        online,
+        target,
+        gpu,
+        chosen,
+        loss_scale,
+        rng,
+        fixed_dirs,
+        prefill_ckpt,
+        with_metrics,
+        false,
+    )?;
+    Ok(())
+}
+
+/// GPU-resident Step-QA forward/backward step with optional stage trace extraction for parity tests.
+///
+/// Accumulates **unscaled** per-micro-step `StepJepaLoss`, `InvLoss`, `HaltLoss` and `+1.0`
+/// `StepQaCount` into `gpu.metrics` when `with_metrics == true`; gradients and `RegLoss` are
+/// scaled by `loss_scale`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn phase2_step_qa_cuda_traced(
+    cfg: &ExperimentConfig,
+    online: &mut CudaReasoner,
+    target: &mut CudaReasoner,
+    gpu: &mut CudaBackend,
+    chosen: &[&StepQaRecord],
+    loss_scale: f32,
+    rng: &mut ChaCha20Rng,
+    fixed_dirs: Option<(&[f32], usize, f32)>,
+    prefill_ckpt: bool,
+    with_metrics: bool,
+    trace: bool,
+) -> Result<Option<NamedTraceStages>> {
+    let b = chosen.len();
+    if b == 0 {
+        return Ok(trace.then(Vec::new));
+    }
+    if trace {
+        gpu.metrics.zero_async()?;
+    }
+
+    let d_model = cfg.model.d_model;
+    let q_max = chosen.iter().map(|r| r.q_ids.len()).max().unwrap_or(0);
+    let rollout_ks: Vec<usize> = chosen.iter().map(|r| r.step_spans.len()).collect();
+    let max_steps = rollout_ks.iter().copied().max().unwrap_or(0);
+    let roll_rows = b * max_steps;
+    let roll_n = roll_rows * d_model;
+
+    // 1. Target step latents (no-grad EMA target): flatten active (bi, s) spans, encode, pool m=1.
+    let mut step_coords: Vec<(usize, usize)> = Vec::new();
+    let mut step_lens: Vec<usize> = Vec::new();
+    let mut s_max = 0usize;
+    for (bi, rec) in chosen.iter().enumerate() {
+        for (s, &(_off, len)) in rec.step_spans.iter().enumerate() {
+            let l = len as usize;
+            step_coords.push((bi, s));
+            step_lens.push(l);
+            s_max = s_max.max(l);
+        }
+    }
+    let n_active = step_coords.len();
+    let mut step_padded = vec![0u32; n_active * s_max];
+    for (row_i, &(bi, s)) in step_coords.iter().enumerate() {
+        let (off, len) = chosen[bi].step_spans[s];
+        let start = off as usize;
+        let end = start + (len as usize);
+        let tok_slice = &chosen[bi].step_tok_ids[start..end];
+        let dst_off = row_i * s_max;
+        for (ti, &tok) in tok_slice.iter().enumerate() {
+            step_padded[dst_off + ti] = tok as u32;
+        }
+    }
+    let (z_step_enc_bf16, _) = target.forward_encode_latents_with_cache(
+        gpu,
+        &step_padded,
+        n_active,
+        s_max,
+        Some(&step_lens),
+        false,
+    )?;
+    let z_step_enc_f32 = bf16_to_new_f32(gpu, &z_step_enc_bf16)?;
+    let step_lens_dev = upload_i32(gpu, &step_lens.iter().map(|&v| v as i32).collect::<Vec<_>>())?;
+    let z_step_pooled = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), n_active * d_model)?;
+    // SAFETY: Variable-length adaptive avg pool (m=1) + L2 norm (`eps = 1e-6`).
+    unsafe {
+        gpu.launch_adaptive_avg_pool1d_varlen_fwd(
+            z_step_enc_f32.ptr(),
+            step_lens_dev.ptr(),
+            n_active,
+            s_max,
+            1,
+            d_model,
+            POOL_EPS,
+            z_step_pooled.ptr(),
+        )?;
+    }
+
+    let tgt_rollout = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?;
+    let mut rollout_mask_u8 = vec![0u8; roll_rows];
+    for (row_i, &(bi, s)) in step_coords.iter().enumerate() {
+        let src_off = (row_i * d_model * 4) as u64;
+        let dst_off = ((bi * max_steps + s) * d_model * 4) as u64;
+        // SAFETY: Copy `d_model` FP32 values into slot `(bi, s)` of `tgt_rollout`.
+        unsafe {
+            gpu.stream.memcpy_d2d_async(
+                tgt_rollout.ptr() + dst_off,
+                z_step_pooled.ptr() + src_off,
+                d_model * 4,
+            )?;
+        }
+        rollout_mask_u8[bi * max_steps + s] = 1;
+    }
+    let rollout_mask_dev = upload_u8(gpu, &rollout_mask_u8)?;
+
+    // 2. Student question prefill & rollout with step_boundary_emb.
+    let mut q_padded = vec![0u32; b * q_max];
+    let mut t0s = Vec::with_capacity(b);
+    for (bi, rec) in chosen.iter().enumerate() {
+        t0s.push(rec.q_ids.len());
+        let dst_off = bi * q_max;
+        for (ti, &tok) in rec.q_ids.iter().enumerate() {
+            q_padded[dst_off + ti] = tok as u32;
+        }
+    }
+    let (out, cache) = online.prefill_and_rollout_fwd_cached_step(
+        gpu,
+        &q_padded,
+        b,
+        q_max,
+        &t0s,
+        &t0s,
+        &rollout_ks,
+        false,
+        None,
+        true,
+        0,
+        0,
+        prefill_ckpt,
+        true,
+    )?;
+    let p_rollout_f32 = bf16_to_new_f32(gpu, &out.p_rollout)?;
+    let d_p_rollout = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), roll_n)?;
+
+    // 3. L_step-jepa: record UNSCALED loss into MetricSlot::StepJepaLoss, apply loss_scale to grads.
+    let k_cos = cfg.train.cosine_k as f32;
+    let w_end = cfg.train.endpoint_loss_weight as f32;
+    let d_p_sst = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), roll_n)?;
+    let k_roll = if w_end > 0.0 {
+        k_cos * (1.0 - w_end)
+    } else {
+        k_cos
+    };
+    // SAFETY: Buffers hold `[roll_rows, d_model]` FP32 and `[roll_rows]` u8 mask.
+    unsafe {
+        gpu.launch_cosine_sst_fwd_bwd(
+            p_rollout_f32.ptr(),
+            tgt_rollout.ptr(),
+            Some(rollout_mask_dev.ptr()),
+            roll_rows,
+            d_model,
+            k_roll,
+            COSINE_EPS,
+            d_p_sst.ptr(),
+            None,
+            None,
+            with_metrics.then_some(&gpu.metrics),
+            Some(MetricSlot::StepJepaLoss),
+        )?;
+        gpu.launch_add_scaled_f32(d_p_rollout.ptr(), d_p_sst.ptr(), loss_scale, roll_n)?;
+    }
+    if w_end > 0.0 {
+        let mut endpoint_mask_u8 = vec![0u8; roll_rows];
+        for (bi, &rk) in rollout_ks.iter().enumerate() {
+            if rk >= 1 {
+                endpoint_mask_u8[bi * max_steps + (rk - 1)] = 1;
+            }
+        }
+        let endpoint_mask_dev = upload_u8(gpu, &endpoint_mask_u8)?;
+        let d_p_ep = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), roll_n)?;
+        // SAFETY: Endpoint cosine SST loss + gradient scaled by `loss_scale`.
+        unsafe {
+            gpu.launch_cosine_sst_fwd_bwd(
+                p_rollout_f32.ptr(),
+                tgt_rollout.ptr(),
+                Some(endpoint_mask_dev.ptr()),
+                roll_rows,
+                d_model,
+                k_cos * w_end,
+                COSINE_EPS,
+                d_p_ep.ptr(),
+                None,
+                None,
+                with_metrics.then_some(&gpu.metrics),
+                Some(MetricSlot::StepJepaLoss),
+            )?;
+            gpu.launch_add_scaled_f32(d_p_rollout.ptr(), d_p_ep.ptr(), loss_scale, roll_n)?;
+        }
+    }
+
+    if cfg.train.use_vicreg_reg {
+        // SAFETY: Accumulates (`+=`) VICReg/Uniformity grads into `d_p_rollout`.
+        unsafe {
+            gpu.launch_vicreg_unif_fwd_bwd(
+                p_rollout_f32.ptr(),
+                Some(rollout_mask_dev.ptr()),
+                roll_rows,
+                d_model,
+                (cfg.train.lambda_var as f32) * loss_scale,
+                (cfg.train.lambda_cov as f32) * loss_scale,
+                (cfg.train.lambda_unif as f32) * loss_scale,
+                d_p_rollout.ptr(),
+                None,
+                with_metrics.then_some(&gpu.metrics),
+                Some(MetricSlot::RegLoss),
+            )?;
+        }
+    }
+
+    let mut d_rollout_l2_norm: Option<DeviceBuf<f32>> = None;
+    if let Some(reg_mode) = cfg.train.active_reg_mode() {
+        let lam = cfg.train.lambda_sigreg as f32;
+        let ns = cfg.train.sigreg_num_slices;
+        let s = lam * loss_scale;
+        match reg_mode {
+            RegMode::Sigreg => {
+                let sampled;
+                let (dirs, num_knots, t_max_s) = match fixed_dirs {
+                    Some((d, nk, tm)) => (d, nk, tm),
+                    None => {
+                        sampled = sample_sigreg_dirs(d_model, ns, rng);
+                        (sampled.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX)
+                    }
+                };
+                let dirs_dev = upload_f32(gpu, dirs)?;
+                // SAFETY: Accumulates (`+=`) SIGReg grads into `d_p_rollout`.
+                unsafe {
+                    gpu.launch_sigreg_epps_pulley_fwd_bwd(
+                        p_rollout_f32.ptr(),
+                        Some(rollout_mask_dev.ptr()),
+                        dirs_dev.ptr(),
+                        roll_rows,
+                        d_model,
+                        ns,
+                        num_knots,
+                        t_max_s,
+                        s,
+                        d_p_rollout.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                }
+            }
+            RegMode::WeakSigreg => {
+                let sampled;
+                let dirs = match fixed_dirs {
+                    Some((d, _, _)) => d,
+                    None => {
+                        sampled = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled.as_slice()
+                    }
+                };
+                let dirs_dev = upload_f32(gpu, dirs)?;
+                // SAFETY: Accumulates (`+=`) Weak-SIGReg grads into `d_p_rollout`.
+                unsafe {
+                    gpu.launch_weak_sigreg_fwd_bwd(
+                        p_rollout_f32.ptr(),
+                        Some(rollout_mask_dev.ptr()),
+                        dirs_dev.ptr(),
+                        roll_rows,
+                        d_model,
+                        ns,
+                        s,
+                        d_p_rollout.ptr(),
+                        None,
+                        with_metrics.then_some(&gpu.metrics),
+                        Some(MetricSlot::RegLoss),
+                    )?;
+                }
+            }
+            RegMode::PolarReg => {
+                let sub_orig = polarreg_subsample_from_mask(Some(&rollout_mask_u8), roll_rows);
+                let m = sub_orig.len();
+                if m >= 2 {
+                    let sub_dev = upload_i32(gpu, &sub_orig)?;
+                    let q_rad = chi_norm_quantiles(m, d_model);
+                    let q_rad_dev = upload_f32(gpu, &q_rad)?;
+                    let roll_l2 = cache.pack_rollout_l2_norm_f32(gpu)?;
+                    let d_roll_l2 =
+                        DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), roll_rows)?;
+                    if d_model >= 2 {
+                        let q_dir = sphere_dot_quantiles(m * (m - 1) / 2, d_model);
+                        let q_dir_dev = upload_f32(gpu, &q_dir)?;
+                        // SAFETY: Buffers match `[roll_rows, d_model]`, `sub_orig [m]`, `q_dir`.
+                        unsafe {
+                            gpu.launch_polarreg_dir_fwd_bwd(
+                                p_rollout_f32.ptr(),
+                                sub_dev.ptr(),
+                                q_dir_dev.ptr(),
+                                m,
+                                d_model,
+                                s,
+                                d_p_rollout.ptr(),
+                                None,
+                                with_metrics.then_some(&gpu.metrics),
+                                Some(MetricSlot::RegLoss),
+                            )?;
+                        }
+                    }
+                    // SAFETY: `roll_l2` and `d_roll_l2` hold `roll_rows` FP32 elements.
+                    unsafe {
+                        gpu.launch_polarreg_radial_fwd_bwd(
+                            roll_l2.ptr(),
+                            sub_dev.ptr(),
+                            q_rad_dev.ptr(),
+                            m,
+                            s,
+                            d_roll_l2.ptr(),
+                            None,
+                            with_metrics.then_some(&gpu.metrics),
+                            Some(MetricSlot::RegLoss),
+                        )?;
+                    }
+                    d_rollout_l2_norm = Some(d_roll_l2);
+                }
+            }
+        }
+    }
+
+    // 4. HaltingHead (masked BCE; unscaled loss into MetricSlot::HaltLoss).
+    let mut halt_logits_trace: Option<Vec<f32>> = None;
+    if cfg.train.lambda_halt > 0.0 {
+        let mut halt_targets = vec![0.0f32; roll_rows];
+        let mut halt_mask = vec![0u8; roll_rows];
+        for (bi, &rk) in rollout_ks.iter().enumerate() {
+            for s in 0..rk {
+                let idx = bi * max_steps + s;
+                halt_mask[idx] = 1;
+                if s + 1 == rk {
+                    halt_targets[idx] = 1.0;
+                }
+            }
+        }
+        let targets_dev = upload_f32(gpu, &halt_targets)?;
+        let mask_dev = upload_u8(gpu, &halt_mask)?;
+        let sh = online.step_heads.as_mut().ok_or_else(|| {
+            AppError::Config(
+                "lambda_halt > 0 requires step_heads (model.step_max_k > 0)".to_string(),
+            )
+        })?;
+        halt_logits_trace = sh.halting_fwd_bwd(
+            gpu,
+            &p_rollout_f32,
+            &targets_dev,
+            Some(&mask_dev),
+            roll_rows,
+            n_active,
+            cfg.train.lambda_halt as f32,
+            loss_scale,
+            &d_p_rollout,
+            with_metrics,
+            trace,
+        )?;
+    }
+
+    // 5. InverseDynamicsHead (masked CE; unscaled loss into MetricSlot::InvLoss).
+    let mut d_p_prefix: Option<DeviceBuf<f32>> = None;
+    let mut inv_trace = None;
+    if cfg.train.lambda_inv > 0.0 && cfg.model.has_inv_dynamics() {
+        let mut dom_labels = Vec::with_capacity(b);
+        let mut con_labels = Vec::with_capacity(b);
+        let mut act_labels = Vec::with_capacity(b);
+        for rec in chosen {
+            dom_labels.push(rec.domain_id);
+            con_labels.push(rec.constraint_id);
+            act_labels.push(rec.action_id);
+        }
+        let dp = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), b * q_max * d_model)?;
+        let sh = online.step_heads.as_mut().ok_or_else(|| {
+            AppError::Config(
+                "lambda_inv > 0 requires step_heads (model.step_max_k > 0)".to_string(),
+            )
+        })?;
+        inv_trace = sh.inv_dyn_fwd_bwd(
+            gpu,
+            &out.p_prefix,
+            cache.t0s_dev(),
+            &out.p_rollout,
+            InvDynLabels {
+                domain: &dom_labels,
+                constraint: &con_labels,
+                action: &act_labels,
+            },
+            b,
+            q_max,
+            max_steps,
+            cfg.train.lambda_inv as f32,
+            loss_scale,
+            cfg.model.norm_eps as f32,
+            &dp,
+            &d_p_rollout,
+            with_metrics,
+            trace,
+        )?;
+        d_p_prefix = Some(dp);
+    }
+
+    if with_metrics {
+        // SAFETY: `MetricSlot::StepQaCount` is in bounds of `gpu.metrics`.
+        unsafe {
+            gpu.launch_metrics_add_scalar(&gpu.metrics, MetricSlot::StepQaCount, 1.0)?;
+        }
+    }
+
+    // 6. Backward through prefill + rollout + step_boundary_emb.
+    online.prefill_and_rollout_bwd_with_radial(
+        gpu,
+        &cache,
+        None,
+        d_p_prefix.as_ref(),
+        None,
+        Some(&d_p_rollout),
+        None,
+        None,
+        None,
+        d_rollout_l2_norm.as_ref(),
+    )?;
+
+    if trace {
+        let mut stages: NamedTraceStages = Vec::new();
+        let (embed, blocks) = cache.extract_prefix_trace()?;
+        stages.push(("embed".to_string(), embed));
+        for (i, (pa, pm)) in blocks.into_iter().enumerate() {
+            stages.push((format!("blocks.{i}.post_attn"), pa));
+            stages.push((format!("blocks.{i}.post_mlp"), pm));
+        }
+        stages.push(("norm_f".to_string(), download_bf16_to_f32(&out.z_enc_prefix)?));
+        stages.push(("predictor".to_string(), download_bf16_to_f32(&out.p_prefix)?));
+        let p_roll_host = download_bf16_to_f32(&out.p_rollout)?;
+        for s in 0..out.max_steps {
+            let mut step_vec = Vec::with_capacity(b * d_model);
+            for bi in 0..b {
+                let off = (bi * out.max_steps + s) * d_model;
+                step_vec.extend_from_slice(&p_roll_host[off..off + d_model]);
+            }
+            stages.push((format!("rollout_step_{s}"), step_vec));
+        }
+        if let Some(hl) = halt_logits_trace {
+            stages.push(("halting_logits".to_string(), hl));
+        }
+        if let Some(ic) = inv_trace {
+            stages.push(("inv_dynamics.norm".to_string(), ic.norm_h));
+            if let Some(lg) = ic.domain_logits {
+                stages.push(("inv_dynamics.domain_logits".to_string(), lg));
+            }
+            if let Some(lg) = ic.constraint_logits {
+                stages.push(("inv_dynamics.constraint_logits".to_string(), lg));
+            }
+            if let Some(lg) = ic.action_logits {
+                stages.push(("inv_dynamics.action_logits".to_string(), lg));
+            }
+        }
+        let m_host = gpu.metrics.read_host()?;
+        let reg_unscaled = if loss_scale != 0.0 {
+            m_host[MetricSlot::RegLoss as usize] / loss_scale
+        } else {
+            0.0
+        };
+        let total = m_host[MetricSlot::StepJepaLoss as usize]
+            + m_host[MetricSlot::InvLoss as usize]
+            + m_host[MetricSlot::HaltLoss as usize]
+            + reg_unscaled;
+        stages.push(("loss".to_string(), vec![total]));
+        Ok(Some(stages))
+    } else {
+        Ok(None)
+    }
+}
+
 /// GPU collapse-metrics and multi-horizon drift probe matching `phase2::run_collapse_probe`.
 ///
 /// Runs the 4-sample rollout strictly on GPU in eval mode (`training = false`, `lora = None`,
@@ -1898,12 +2396,14 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
 
 pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<PathBuf> {
     cfg.validate()?;
+    validate_phase2_step_qa_args(cfg, args.step_qa_path.as_deref())?;
     let ordinal = parse_cuda_ordinal(&args.device, "run_phase2_cuda")?;
     let ckpt_mode = GradCheckpointMode::parse(&args.grad_checkpointing)?;
     std::fs::create_dir_all(&args.ckpt_dir)?;
 
     let qa_sst = load_filtered_qa_sst(args.qa_sst_path.as_deref(), cfg.model.ctx_len)?;
     let qa_align = load_filtered_qa_align(args.qa_align_path.as_deref(), cfg.model.ctx_len)?;
+    let step_qa = load_filtered_step_qa(args.step_qa_path.as_deref(), &cfg.model)?;
     let has_qa = !qa_sst.is_empty() || !qa_align.is_empty();
     let (p2a_steps, p2b_steps) = resolve_phase2_steps(
         cfg,
@@ -1923,7 +2423,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
 
     let mut init_rng = ChaCha20Rng::new(cfg.train.seed);
     let mut online_cpu = JEPAReasoner::new_phase2_sst(&cfg.model, &mut init_rng)?;
-    let mut target_cpu = JEPAReasoner::new_phase2_sst(&cfg.model, &mut init_rng)?;
+    let mut target_cpu = JEPAReasoner::new_phase2_target(&cfg.model, &mut init_rng)?;
     let phase1_state = load_model_safetensors(&args.phase1_ckpt)?;
     online_cpu.load_phase1_state_dict(&phase1_state)?;
     target_cpu.load_phase1_state_dict(&phase1_state)?;
@@ -1984,9 +2484,9 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         online_cpu.load_safetensors(&ckpt.model)?;
         if let Some(ref extra) = ckpt.extra {
-            target_cpu.load_safetensors(extra)?;
+            target_cpu.load_safetensors_ignore_v4_heads(extra)?;
         } else {
-            target_cpu.load_safetensors(&ckpt.model)?;
+            target_cpu.load_safetensors_ignore_v4_heads(&ckpt.model)?;
         }
         if let Some(ref opt_t) = ckpt.optimizer {
             loaded_opt = Some(HybridOptimizerState::load_from_safetensors(
@@ -2003,11 +2503,17 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         best_loss = parse_state_f64(&ckpt.state, "best_val_loss", f64::INFINITY);
     } else if let Some(ref warm_dir) = args.warm_resume_weights {
         let warm = load_warm_resume_weights(warm_dir)?;
-        online_cpu.load_safetensors(&warm.model)?;
+        let missing_v4 = online_cpu.load_safetensors_warm_resume(&warm.model)?;
+        if !missing_v4.is_empty() {
+            eprintln!(
+                "[phase2] warm-resume: initialized {} missing V4 head tensor(s) from scratch",
+                missing_v4.len()
+            );
+        }
         if let Some(ref extra) = warm.extra {
-            target_cpu.load_safetensors(extra)?;
+            target_cpu.load_safetensors_ignore_v4_heads(extra)?;
         } else {
-            target_cpu.load_safetensors(&warm.model)?;
+            target_cpu.load_safetensors_ignore_v4_heads(&warm.model)?;
         }
         start_step = warm.step;
         best_loss = warm.best_val_loss;
@@ -2066,12 +2572,17 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
     };
 
     gpu.metrics.zero_async()?;
+    let use_step_qa = !step_qa.is_empty() && cfg.train.step_qa_frac > 0.0;
     let mut scaler = DynamicGradScaler::for_precision(gpu.half_precision());
     let mut pref_acc = 0.0f64;
     let mut roll_acc = 0.0f64;
     let mut reg_acc = 0.0f64;
     let mut align_acc = 0.0f64;
     let mut infonce_acc = 0.0f64;
+    let mut step_jepa_acc = 0.0f64;
+    let mut inv_acc = 0.0f64;
+    let mut halt_acc = 0.0f64;
+    let mut step_qa_cnt_acc = 0.0f64;
     let mut steps_since_flush = 0usize;
     let mut last_probe: Option<(Vec<u32>, usize, usize, Vec<usize>)> = None;
 
@@ -2100,6 +2611,26 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         let scaled_gs = grad_scale * cur_scale;
 
         for _ in 0..grad_accum {
+            if use_step_qa && (rng.next_f32() as f64) < cfg.train.step_qa_frac {
+                let b = cfg.train.batch_size;
+                let chosen: Vec<&StepQaRecord> = (0..b)
+                    .map(|_| &step_qa[rng.gen_range(step_qa.len())])
+                    .collect();
+                phase2_step_qa_cuda(
+                    cfg,
+                    &mut online,
+                    &mut target,
+                    &mut gpu,
+                    &chosen,
+                    scaled_gs,
+                    &mut rng,
+                    None,
+                    prefill_ckpt,
+                    true,
+                )?;
+                continue;
+            }
+
             let replay_w = if is_phase2b && cfg.train.phase2b_replay_frac > 0.0 {
                 cfg.train.phase2b_replay_frac as f32
             } else {
@@ -2360,6 +2891,11 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                 reg_acc += (m_host[MetricSlot::RegLoss as usize] as f64) * inv_s;
                 align_acc += (m_host[MetricSlot::AlignLoss as usize] as f64) * inv_s;
                 infonce_acc += (m_host[MetricSlot::InfoNceLoss as usize] as f64) * inv_s;
+                // Step-QA slots are accumulated unscaled (independent of grad_scale / cur_scale).
+                step_jepa_acc += m_host[MetricSlot::StepJepaLoss as usize] as f64;
+                inv_acc += m_host[MetricSlot::InvLoss as usize] as f64;
+                halt_acc += m_host[MetricSlot::HaltLoss as usize] as f64;
+                step_qa_cnt_acc += m_host[MetricSlot::StepQaCount as usize] as f64;
                 steps_since_flush += 1;
             }
             scaler.update(stepped);
@@ -2371,46 +2907,76 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         let log_now = should_log_step(step, total_steps, args.log_every);
         if save_now || log_now {
             let denom = steps_since_flush.max(1) as f64;
-            let (pref_l, roll_l, reg_l, align_l, infonce_l) = if scaler.is_enabled() {
-                let vals = (
-                    pref_acc / denom,
-                    roll_acc / denom,
-                    reg_acc / denom,
-                    align_acc / denom,
-                    infonce_acc / denom,
-                );
-                pref_acc = 0.0;
-                roll_acc = 0.0;
-                reg_acc = 0.0;
-                align_acc = 0.0;
-                infonce_acc = 0.0;
-                vals
-            } else {
-                // ONLY D2H metric readback point: log or checkpoint interval.
-                let m_host = gpu.metrics.read_host()?;
-                gpu.metrics.zero_async()?;
-                (
-                    (m_host[MetricSlot::PrefixLoss as usize] as f64) / denom,
-                    (m_host[MetricSlot::RolloutLoss as usize] as f64) / denom,
-                    (m_host[MetricSlot::RegLoss as usize] as f64) / denom,
-                    (m_host[MetricSlot::AlignLoss as usize] as f64) / denom,
-                    (m_host[MetricSlot::InfoNceLoss as usize] as f64) / denom,
-                )
-            };
+            let (pref_l, roll_l, reg_l, align_l, infonce_l, sj_sum, inv_sum, halt_sum, sqa_cnt) =
+                if scaler.is_enabled() {
+                    let vals = (
+                        pref_acc / denom,
+                        roll_acc / denom,
+                        reg_acc / denom,
+                        align_acc / denom,
+                        infonce_acc / denom,
+                        step_jepa_acc,
+                        inv_acc,
+                        halt_acc,
+                        step_qa_cnt_acc,
+                    );
+                    pref_acc = 0.0;
+                    roll_acc = 0.0;
+                    reg_acc = 0.0;
+                    align_acc = 0.0;
+                    infonce_acc = 0.0;
+                    step_jepa_acc = 0.0;
+                    inv_acc = 0.0;
+                    halt_acc = 0.0;
+                    step_qa_cnt_acc = 0.0;
+                    vals
+                } else {
+                    // ONLY D2H metric readback point: log or checkpoint interval.
+                    let m_host = gpu.metrics.read_host()?;
+                    gpu.metrics.zero_async()?;
+                    (
+                        (m_host[MetricSlot::PrefixLoss as usize] as f64) / denom,
+                        (m_host[MetricSlot::RolloutLoss as usize] as f64) / denom,
+                        (m_host[MetricSlot::RegLoss as usize] as f64) / denom,
+                        (m_host[MetricSlot::AlignLoss as usize] as f64) / denom,
+                        (m_host[MetricSlot::InfoNceLoss as usize] as f64) / denom,
+                        m_host[MetricSlot::StepJepaLoss as usize] as f64,
+                        m_host[MetricSlot::InvLoss as usize] as f64,
+                        m_host[MetricSlot::HaltLoss as usize] as f64,
+                        m_host[MetricSlot::StepQaCount as usize] as f64,
+                    )
+                };
             let had_valid_steps = steps_since_flush > 0;
             steps_since_flush = 0;
-            let avg_loss = pref_l + roll_l + reg_l + align_l + infonce_l;
+            let (step_jepa_l, inv_l, halt_l) = if sqa_cnt > 0.0 {
+                (sj_sum / sqa_cnt, inv_sum / sqa_cnt, halt_sum / sqa_cnt)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let step_qa_contrib = if cfg.train.step_qa_frac > 0.0 {
+                (sj_sum + inv_sum + halt_sum) * (grad_scale as f64) / denom
+            } else {
+                0.0
+            };
+            let avg_loss = pref_l + roll_l + reg_l + align_l + infonce_l + step_qa_contrib;
 
             if log_now {
+                let sqa_suffix = if cfg.train.step_qa_frac > 0.0 {
+                    format!(
+                        " step_jepa={step_jepa_l:.5} inv={inv_l:.5} halt={halt_l:.5}"
+                    )
+                } else {
+                    String::new()
+                };
                 if scaler.is_enabled() {
                     println!(
-                        "[phase2/{phase_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e} fp16_scale={:.0} skip={}",
+                        "[phase2/{phase_tag}] step {step}/{total_steps} loss={avg_loss:.5}{sqa_suffix} lr={cur_lr:.6e} fp16_scale={:.0} skip={}",
                         scaler.scale(),
                         scaler.skipped_steps()
                     );
                 } else {
                     println!(
-                        "[phase2/{phase_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}"
+                        "[phase2/{phase_tag}] step {step}/{total_steps} loss={avg_loss:.5}{sqa_suffix} lr={cur_lr:.6e}"
                     );
                 }
             }
@@ -2436,6 +3002,11 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                 if align_l > 0.0 || infonce_l > 0.0 {
                     insert_f64(&mut state_map, "chunk_loss", align_l);
                     insert_f64(&mut state_map, "infonce_loss", infonce_l);
+                }
+                if cfg.train.step_qa_frac > 0.0 {
+                    insert_f64(&mut state_map, "step_jepa_loss", step_jepa_l);
+                    insert_f64(&mut state_map, "inv_loss", inv_l);
+                    insert_f64(&mut state_map, "halt_loss", halt_l);
                 }
                 insert_f64(&mut state_map, "lr", cur_lr);
                 insert_f64(&mut state_map, "lr_mult", lr_mult as f64);

@@ -11,6 +11,7 @@
 //! - Zero D2H syncs inside forward, backward, clip, AdamW, or EMA calls.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::backend::CE_TOKEN_CHUNK;
@@ -18,9 +19,11 @@ use crate::backend::build_rope_tables;
 use crate::backend::cuda::{CudaBackend, CudaStream, DeviceBuf, HalfPrecision, MetricSlot};
 use crate::config::{ModelConfig, OptimizerKind};
 use crate::error::{AppError, Result};
+use crate::io::qa_pack::STEP_QA_IGNORE_LABEL;
 use crate::losses::cross_entropy::IGNORE_INDEX;
 use crate::model::dual_talker::CrossDecoderBlock;
 use crate::model::lora::{LoRAAdapter, LoRALinear};
+use crate::model::step_heads::{InvDynLabels, StepHeads, is_v4_step_head_param};
 use crate::model::{DualTalker, JEPAReasoner, MonoTalker, Param, ReasonerPhase1, TransformerBlock};
 use crate::optim::adamw::{AdamWState, ParamGroupMeta};
 use crate::optim::muon::{
@@ -1172,32 +1175,46 @@ impl CudaHybridOptimizer {
     }
 }
 
-/// Updates shared backbone parameters of `target` from `online` on GPU,
-/// skipping `"latent_in_proj."` and `"predictor."` (zero D2H sync).
+/// Updates shared backbone parameters of `target` from `online` on GPU, matching by
+/// parameter name and skipping `"latent_in_proj."`, `"predictor."`, and v0.4.0
+/// student-only step heads (`is_v4_step_head_param`). Zero D2H sync.
 pub fn ema_update_backbone_cuda(
     gpu: &CudaBackend,
     online: &CudaReasoner,
     target: &mut CudaReasoner,
     momentum: f32,
 ) -> Result<()> {
+    let skip_ema = |name: &str| {
+        name.starts_with("latent_in_proj.")
+            || name.starts_with("predictor.")
+            || is_v4_step_head_param(name)
+    };
     let on_params = online.params();
-    let mut tgt_params = target.params_mut();
-    if on_params.len() != tgt_params.len() {
-        return Err(AppError::Format(
-            "ema_update_backbone_cuda: online and target parameter counts differ".to_string(),
-        ));
+    let mut on_map: HashMap<&str, &CudaParam> = HashMap::with_capacity(on_params.len());
+    for op in &on_params {
+        if !skip_ema(&op.name) {
+            on_map.insert(op.name.as_str(), *op);
+        }
     }
-    for (op, tp) in on_params.into_iter().zip(tgt_params.iter_mut()) {
-        if tp.name.starts_with("latent_in_proj.") || tp.name.starts_with("predictor.") {
+    let mut tgt_params = target.params_mut();
+    let mut matched = 0usize;
+    for tp in tgt_params.iter_mut() {
+        if skip_ema(&tp.name) {
             continue;
         }
-        if op.name != tp.name || op.numel != tp.numel {
+        let Some(&op) = on_map.get(tp.name.as_str()) else {
+            return Err(AppError::Format(format!(
+                "ema_update_backbone_cuda: target param '{}' missing from online reasoner",
+                tp.name
+            )));
+        };
+        if op.numel != tp.numel {
             return Err(AppError::Format(format!(
                 "ema_update_backbone_cuda: mismatch '{}' ({}) vs '{}' ({})",
                 op.name, op.numel, tp.name, tp.numel
             )));
         }
-        // SAFETY: `op` and `tp` hold `op.numel` FP32 elements; optional BF16 shadow matches.
+        // SAFETY: `op` and `tp` hold `op.numel` FP32 elements; optional half shadow matches.
         unsafe {
             gpu.launch_ema_update(
                 op.f32_master.ptr(),
@@ -1207,6 +1224,13 @@ pub fn ema_update_backbone_cuda(
                 momentum,
             )?;
         }
+        matched += 1;
+    }
+    if matched != on_map.len() {
+        return Err(AppError::Format(format!(
+            "ema_update_backbone_cuda: matched {matched} backbone params, but online has {}",
+            on_map.len()
+        )));
     }
     Ok(())
 }
@@ -2542,6 +2566,7 @@ pub struct CudaRolloutCache {
     pub cache_cap: usize,
     pub return_mid: bool,
     pub mid_idx: usize,
+    pub used_step_boundary_emb: bool,
     pub has_any_rollout: Vec<bool>,
     t0s_dev: DeviceBuf<i32>,
     has_rollout_dev: DeviceBuf<i32>,
@@ -2575,6 +2600,10 @@ impl CudaPredictCache {
 }
 
 impl CudaRolloutCache {
+    pub fn t0s_dev(&self) -> &DeviceBuf<i32> {
+        &self.t0s_dev
+    }
+
     pub fn prefix_l2_norm(&self) -> &DeviceBuf<f32> {
         &self.prefix_predictor.l2_norm
     }
@@ -2635,6 +2664,482 @@ pub(crate) fn download_bf16_to_f32(buf: &DeviceBuf<u16>) -> Result<Vec<f32>> {
     Ok(raw.into_iter().map(|b| hp.bits_to_f32(b)).collect())
 }
 
+/// Host-side trace extracted from `CudaStepHeads::inv_dyn_fwd_bwd` when `trace = true`.
+#[derive(Debug, Clone, Default)]
+pub struct CudaInvDynTrace {
+    pub norm_h: Vec<f32>,
+    pub domain_logits: Option<Vec<f32>>,
+    pub constraint_logits: Option<Vec<f32>>,
+    pub action_logits: Option<Vec<f32>>,
+}
+
+/// GPU-resident student-only `StepJEPA` / inverse-dynamics heads (strict FP32 master+grad).
+pub struct CudaStepHeads {
+    pub step_boundary_emb: CudaParam,
+    pub halting_weight: CudaParam,
+    pub halting_bias: CudaParam,
+    pub inv_fc1: Option<CudaParam>,
+    pub inv_norm: Option<CudaParam>,
+    pub domain_weight: Option<CudaParam>,
+    pub domain_bias: Option<CudaParam>,
+    pub constraint_weight: Option<CudaParam>,
+    pub constraint_bias: Option<CudaParam>,
+    pub action_weight: Option<CudaParam>,
+    pub action_bias: Option<CudaParam>,
+}
+
+impl CudaStepHeads {
+    pub fn from_cpu(gpu: &CudaBackend, cpu: &StepHeads, with_grad: bool) -> Result<Self> {
+        let opt_param = |p: &Option<Param>| -> Result<Option<CudaParam>> {
+            match p {
+                Some(inner) => Ok(Some(CudaParam::from_param(gpu, inner, false, with_grad)?)),
+                None => Ok(None),
+            }
+        };
+        Ok(Self {
+            step_boundary_emb: CudaParam::from_param(
+                gpu,
+                &cpu.step_boundary_emb,
+                false,
+                with_grad,
+            )?,
+            halting_weight: CudaParam::from_param(gpu, &cpu.halting_weight, false, with_grad)?,
+            halting_bias: CudaParam::from_param(gpu, &cpu.halting_bias, false, with_grad)?,
+            inv_fc1: opt_param(&cpu.inv_fc1)?,
+            inv_norm: opt_param(&cpu.inv_norm)?,
+            domain_weight: opt_param(&cpu.domain_weight)?,
+            domain_bias: opt_param(&cpu.domain_bias)?,
+            constraint_weight: opt_param(&cpu.constraint_weight)?,
+            constraint_bias: opt_param(&cpu.constraint_bias)?,
+            action_weight: opt_param(&cpu.action_weight)?,
+            action_bias: opt_param(&cpu.action_bias)?,
+        })
+    }
+
+    pub fn has_inv_dynamics(&self) -> bool {
+        self.inv_fc1.is_some()
+            && self.inv_norm.is_some()
+            && (self.domain_weight.is_some()
+                || self.constraint_weight.is_some()
+                || self.action_weight.is_some())
+    }
+
+    pub fn sync_to_cpu(&self, dst: &mut StepHeads) -> Result<()> {
+        self.step_boundary_emb
+            .download_to_param(&mut dst.step_boundary_emb)?;
+        self.halting_weight
+            .download_to_param(&mut dst.halting_weight)?;
+        self.halting_bias
+            .download_to_param(&mut dst.halting_bias)?;
+        let sync_opt = |src: &Option<CudaParam>, dst_p: &mut Option<Param>| -> Result<()> {
+            if let (Some(s), Some(d)) = (src, dst_p) {
+                s.download_to_param(d)?;
+            }
+            Ok(())
+        };
+        sync_opt(&self.inv_fc1, &mut dst.inv_fc1)?;
+        sync_opt(&self.inv_norm, &mut dst.inv_norm)?;
+        sync_opt(&self.domain_weight, &mut dst.domain_weight)?;
+        sync_opt(&self.domain_bias, &mut dst.domain_bias)?;
+        sync_opt(&self.constraint_weight, &mut dst.constraint_weight)?;
+        sync_opt(&self.constraint_bias, &mut dst.constraint_bias)?;
+        sync_opt(&self.action_weight, &mut dst.action_weight)?;
+        sync_opt(&self.action_bias, &mut dst.action_bias)
+    }
+
+    pub fn params(&self) -> Vec<&CudaParam> {
+        let mut out = Vec::with_capacity(11);
+        out.push(&self.step_boundary_emb);
+        out.push(&self.halting_weight);
+        out.push(&self.halting_bias);
+        if let Some(ref p) = self.inv_fc1 {
+            out.push(p);
+        }
+        if let Some(ref p) = self.inv_norm {
+            out.push(p);
+        }
+        if let Some(ref p) = self.domain_weight {
+            out.push(p);
+        }
+        if let Some(ref p) = self.domain_bias {
+            out.push(p);
+        }
+        if let Some(ref p) = self.constraint_weight {
+            out.push(p);
+        }
+        if let Some(ref p) = self.constraint_bias {
+            out.push(p);
+        }
+        if let Some(ref p) = self.action_weight {
+            out.push(p);
+        }
+        if let Some(ref p) = self.action_bias {
+            out.push(p);
+        }
+        out
+    }
+
+    pub fn params_mut(&mut self) -> Vec<&mut CudaParam> {
+        let mut out = Vec::with_capacity(11);
+        out.push(&mut self.step_boundary_emb);
+        out.push(&mut self.halting_weight);
+        out.push(&mut self.halting_bias);
+        if let Some(ref mut p) = self.inv_fc1 {
+            out.push(p);
+        }
+        if let Some(ref mut p) = self.inv_norm {
+            out.push(p);
+        }
+        if let Some(ref mut p) = self.domain_weight {
+            out.push(p);
+        }
+        if let Some(ref mut p) = self.domain_bias {
+            out.push(p);
+        }
+        if let Some(ref mut p) = self.constraint_weight {
+            out.push(p);
+        }
+        if let Some(ref mut p) = self.constraint_bias {
+            out.push(p);
+        }
+        if let Some(ref mut p) = self.action_weight {
+            out.push(p);
+        }
+        if let Some(ref mut p) = self.action_bias {
+            out.push(p);
+        }
+        out
+    }
+
+    /// Fused strict-FP32 halting head forward + masked BCE backward on GPU.
+    /// Accumulates unscaled `lambda_halt * mean_bce` into `metrics[MetricSlot::HaltLoss]` when
+    /// `with_metrics == true`; gradients are scaled by `lambda_halt * grad_scale / active_count`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn halting_fwd_bwd(
+        &mut self,
+        gpu: &CudaBackend,
+        p_step_f32: &DeviceBuf<f32>,
+        targets_dev: &DeviceBuf<f32>,
+        mask_dev: Option<&DeviceBuf<u8>>,
+        rows: usize,
+        active_count: usize,
+        lambda_halt: f32,
+        grad_scale: f32,
+        d_p_step_f32: &DeviceBuf<f32>,
+        with_metrics: bool,
+        trace: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let d = self.halting_weight.shape[1];
+        let out_logits = if trace {
+            Some(DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), rows)?)
+        } else {
+            None
+        };
+        let accum_grads = grad_scale != 0.0;
+        let d_p_opt = accum_grads.then_some(d_p_step_f32.ptr());
+        let d_w_opt = if accum_grads {
+            Some(self.halting_weight.grad_ptr()?)
+        } else {
+            None
+        };
+        let d_b_opt = if accum_grads {
+            Some(self.halting_bias.grad_ptr()?)
+        } else {
+            None
+        };
+        // SAFETY: `p_step_f32`/`d_p_step_f32` hold `[rows, d]` FP32, `targets_dev` `[rows]` FP32,
+        // optional `mask_dev` `[rows]` u8, halting weight `[d]` FP32, bias `[1]` FP32.
+        unsafe {
+            gpu.launch_halting_bce_fwd_bwd(
+                p_step_f32.ptr(),
+                self.halting_weight.f32_master.ptr(),
+                self.halting_bias.f32_master.ptr(),
+                targets_dev.ptr(),
+                mask_dev.map(DeviceBuf::ptr),
+                rows,
+                d,
+                active_count,
+                lambda_halt,
+                grad_scale,
+                out_logits.as_ref().map(DeviceBuf::ptr),
+                d_p_opt,
+                d_w_opt,
+                d_b_opt,
+                with_metrics.then_some(&gpu.metrics),
+                Some(MetricSlot::HaltLoss),
+            )?;
+        }
+        if let Some(buf) = out_logits {
+            let mut host = vec![0.0f32; rows];
+            buf.download(&mut host)?;
+            Ok(Some(host))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Strict-FP32 inverse-dynamics head forward + masked CE backward on GPU.
+    /// Reads `z_q = p_prefix[b, t0[b]-1, :]` and `p0 = p_rollout[b, 0, :]`, accumulates unscaled
+    /// `lambda_inv * mean_ce` into `metrics[MetricSlot::InvLoss]` when `with_metrics == true`,
+    /// and adds backpropagated gradients into `d_p_prefix_f32` and `d_p_rollout_f32`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inv_dyn_fwd_bwd(
+        &mut self,
+        gpu: &CudaBackend,
+        p_prefix_bf16: &DeviceBuf<u16>,
+        t0s_dev: &DeviceBuf<i32>,
+        p_rollout_bf16: &DeviceBuf<u16>,
+        labels: InvDynLabels<'_>,
+        batch_size: usize,
+        t_max: usize,
+        max_steps: usize,
+        lambda_inv: f32,
+        grad_scale: f32,
+        norm_eps: f32,
+        d_p_prefix_f32: &DeviceBuf<f32>,
+        d_p_rollout_f32: &DeviceBuf<f32>,
+        with_metrics: bool,
+        trace: bool,
+    ) -> Result<Option<CudaInvDynTrace>> {
+        if !self.has_inv_dynamics() || lambda_inv == 0.0 || batch_size == 0 {
+            return Ok(trace.then(CudaInvDynTrace::default));
+        }
+        let (d, feat_dim) = {
+            let fc1 = self
+                .inv_fc1
+                .as_ref()
+                .ok_or_else(|| AppError::Config("inv_fc1 missing".to_string()))?;
+            (fc1.shape[0], fc1.shape[1])
+        };
+        let bd = batch_size * d;
+        let bfeat = batch_size * feat_dim;
+
+        let feat = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bfeat)?;
+        let h1 = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bd)?;
+        let a1 = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bd)?;
+        let norm_h = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bd)?;
+        let inv_rms = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), batch_size)?;
+
+        // SAFETY: `p_prefix_bf16` `[B, t_max, D]`, `t0s_dev` `[B]`, `p_rollout_bf16`
+        // `[B, max_steps, D]`, `feat` `[B, 3*D]`.
+        unsafe {
+            gpu.launch_inv_dyn_concat_f32(
+                p_prefix_bf16.ptr(),
+                t0s_dev.ptr(),
+                p_rollout_bf16.ptr(),
+                feat.ptr(),
+                batch_size,
+                t_max,
+                max_steps,
+                d,
+            )?;
+            let fc1_ptr = self.inv_fc1.as_ref().expect("inv_fc1").f32_master.ptr();
+            let norm_ptr = self.inv_norm.as_ref().expect("inv_norm").f32_master.ptr();
+            gpu.launch_linear_f32_fwd(feat.ptr(), fc1_ptr, h1.ptr(), batch_size, d, feat_dim)?;
+            gpu.launch_silu_f32_fwd(h1.ptr(), a1.ptr(), bd)?;
+            gpu.launch_rmsnorm_f32_fwd(
+                a1.ptr(),
+                norm_ptr,
+                norm_h.ptr(),
+                inv_rms.ptr(),
+                batch_size,
+                d,
+                norm_eps,
+            )?;
+        }
+
+        let accum_grads = grad_scale != 0.0;
+        let d_norm_h = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&gpu.stream), bd)?;
+        let d_norm_h_tmp = if accum_grads {
+            Some(DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bd)?)
+        } else {
+            None
+        };
+        let mut total_valid = 0usize;
+
+        let run_head = |head_w: &mut CudaParam,
+                        head_b: &mut CudaParam,
+                        head_labels: &[u16]|
+         -> Result<(Option<Vec<f32>>, usize)> {
+            let classes = head_w.shape[0];
+            if head_labels.len() != batch_size {
+                return Err(AppError::InvalidInput(format!(
+                    "CudaStepHeads::inv_dyn_fwd_bwd: {} labels len {} != batch_size {batch_size}",
+                    head_w.name,
+                    head_labels.len()
+                )));
+            }
+            let valid_count = head_labels
+                .iter()
+                .filter(|&&lbl| lbl != STEP_QA_IGNORE_LABEL)
+                .count();
+            let mut labels_dev = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), batch_size)?;
+            labels_dev.upload(head_labels)?;
+            let raw_logits =
+                DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), batch_size * classes)?;
+            let d_logits =
+                DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), batch_size * classes)?;
+            let trace_logits = if trace {
+                Some(DeviceBuf::<f32>::alloc(
+                    Rc::clone(&gpu.stream),
+                    batch_size * classes,
+                )?)
+            } else {
+                None
+            };
+            let db_ptr = if accum_grads {
+                Some(head_b.grad_ptr()?)
+            } else {
+                None
+            };
+            // SAFETY: Buffers match `[batch_size, classes]` and `[batch_size, d]` FP32 layouts.
+            unsafe {
+                gpu.launch_linear_f32_fwd(
+                    norm_h.ptr(),
+                    head_w.f32_master.ptr(),
+                    raw_logits.ptr(),
+                    batch_size,
+                    classes,
+                    d,
+                )?;
+                gpu.launch_small_ce_bias_fwd_bwd(
+                    raw_logits.ptr(),
+                    head_b.f32_master.ptr(),
+                    labels_dev.ptr(),
+                    batch_size,
+                    classes,
+                    valid_count,
+                    lambda_inv,
+                    grad_scale,
+                    trace_logits.as_ref().map(DeviceBuf::ptr),
+                    Some(d_logits.ptr()),
+                    db_ptr,
+                    with_metrics.then_some(&gpu.metrics),
+                    Some(MetricSlot::InvLoss),
+                )?;
+                if accum_grads && valid_count > 0 {
+                    gpu.launch_linear_f32_bwd_dw(
+                        d_logits.ptr(),
+                        norm_h.ptr(),
+                        head_w.grad_ptr()?,
+                        batch_size,
+                        classes,
+                        d,
+                    )?;
+                    let tmp = d_norm_h_tmp.as_ref().expect("d_norm_h_tmp");
+                    gpu.launch_linear_f32_bwd_dx(
+                        d_logits.ptr(),
+                        head_w.f32_master.ptr(),
+                        tmp.ptr(),
+                        batch_size,
+                        classes,
+                        d,
+                    )?;
+                    gpu.launch_add_scaled_f32(d_norm_h.ptr(), tmp.ptr(), 1.0, bd)?;
+                }
+            }
+            let host_logits = if let Some(buf) = trace_logits {
+                let mut h = vec![0.0f32; batch_size * classes];
+                buf.download(&mut h)?;
+                Some(h)
+            } else {
+                None
+            };
+            Ok((host_logits, valid_count))
+        };
+
+        let domain_logits = if let (Some(w), Some(b)) =
+            (self.domain_weight.as_mut(), self.domain_bias.as_mut())
+        {
+            let (lg, v) = run_head(w, b, labels.domain)?;
+            total_valid += v;
+            lg
+        } else {
+            None
+        };
+        let constraint_logits = if let (Some(w), Some(b)) = (
+            self.constraint_weight.as_mut(),
+            self.constraint_bias.as_mut(),
+        ) {
+            let (lg, v) = run_head(w, b, labels.constraint)?;
+            total_valid += v;
+            lg
+        } else {
+            None
+        };
+        let action_logits = if let (Some(w), Some(b)) =
+            (self.action_weight.as_mut(), self.action_bias.as_mut())
+        {
+            let (lg, v) = run_head(w, b, labels.action)?;
+            total_valid += v;
+            lg
+        } else {
+            None
+        };
+
+        if total_valid > 0 && accum_grads {
+            let d_a1 = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bd)?;
+            let d_h1 = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bd)?;
+            let d_feat = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bfeat)?;
+            let inv_norm = self.inv_norm.as_mut().expect("inv_norm");
+            let inv_fc1 = self.inv_fc1.as_mut().expect("inv_fc1");
+            // SAFETY: Backward through RMSNorm -> SiLU -> inv_fc1 -> split into d_p_prefix/d_p_rollout.
+            unsafe {
+                gpu.launch_rmsnorm_f32_bwd(
+                    d_norm_h.ptr(),
+                    a1.ptr(),
+                    inv_norm.f32_master.ptr(),
+                    inv_rms.ptr(),
+                    d_a1.ptr(),
+                    Some(inv_norm.grad_ptr()?),
+                    batch_size,
+                    d,
+                )?;
+                gpu.launch_silu_f32_bwd(h1.ptr(), d_a1.ptr(), d_h1.ptr(), bd)?;
+                gpu.launch_linear_f32_bwd_dw(
+                    d_h1.ptr(),
+                    feat.ptr(),
+                    inv_fc1.grad_ptr()?,
+                    batch_size,
+                    d,
+                    feat_dim,
+                )?;
+                gpu.launch_linear_f32_bwd_dx(
+                    d_h1.ptr(),
+                    inv_fc1.f32_master.ptr(),
+                    d_feat.ptr(),
+                    batch_size,
+                    d,
+                    feat_dim,
+                )?;
+                gpu.launch_inv_dyn_split_grad_f32(
+                    d_feat.ptr(),
+                    t0s_dev.ptr(),
+                    d_p_prefix_f32.ptr(),
+                    d_p_rollout_f32.ptr(),
+                    batch_size,
+                    t_max,
+                    max_steps,
+                    d,
+                )?;
+            }
+        }
+
+        if trace {
+            let mut norm_h_host = vec![0.0f32; bd];
+            norm_h.download(&mut norm_h_host)?;
+            Ok(Some(CudaInvDynTrace {
+                norm_h: norm_h_host,
+                domain_logits,
+                constraint_logits,
+                action_logits,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 pub struct CudaReasoner {
     pub cfg: ModelConfig,
     pub tok_emb: CudaParam,
@@ -2646,6 +3151,7 @@ pub struct CudaReasoner {
     pub predictor_norm: CudaParam,
     pub predictor_fc1: CudaParam,
     pub predictor_fc2: CudaParam,
+    pub step_heads: Option<CudaStepHeads>,
     rope: CudaRopeTables,
     zero_norm_dw: DeviceBuf<f32>,
     ones_bf16: RefCell<DeviceBuf<u16>>,
@@ -2670,6 +3176,10 @@ impl CudaReasoner {
         let predictor_norm = CudaParam::from_param(gpu, &cpu.predictor_norm, false, with_grad)?;
         let predictor_fc1 = CudaParam::from_param(gpu, &cpu.predictor_fc1, true, with_grad)?;
         let predictor_fc2 = CudaParam::from_param(gpu, &cpu.predictor_fc2, true, with_grad)?;
+        let step_heads = match &cpu.step_heads {
+            Some(sh) => Some(CudaStepHeads::from_cpu(gpu, sh, with_grad)?),
+            None => None,
+        };
         let rope = CudaRopeTables::new(&gpu.stream, rope_len, head_dim, cpu.cfg.rope_theta as f32)?;
         let zero_norm_dw = DeviceBuf::alloc_zeroed(Rc::clone(&gpu.stream), cpu.cfg.d_model)?;
         let ones_bf16 = RefCell::new(DeviceBuf::alloc(Rc::clone(&gpu.stream), 0)?);
@@ -2684,6 +3194,7 @@ impl CudaReasoner {
             predictor_norm,
             predictor_fc1,
             predictor_fc2,
+            step_heads,
             rope,
             zero_norm_dw,
             ones_bf16,
@@ -2723,11 +3234,17 @@ impl CudaReasoner {
             .download_to_param(&mut dst.predictor_norm)?;
         self.predictor_fc1
             .download_to_param(&mut dst.predictor_fc1)?;
-        self.predictor_fc2.download_to_param(&mut dst.predictor_fc2)
+        self.predictor_fc2
+            .download_to_param(&mut dst.predictor_fc2)?;
+        if let (Some(sh), Some(dsh)) = (&self.step_heads, &mut dst.step_heads) {
+            sh.sync_to_cpu(dsh)?;
+        }
+        Ok(())
     }
 
     pub fn params(&self) -> Vec<&CudaParam> {
-        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7);
+        let extra = self.step_heads.as_ref().map_or(0, |h| h.params().len());
+        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7 + extra);
         out.push(&self.tok_emb);
         for blk in &self.blocks {
             out.extend_from_slice(&blk.params());
@@ -2739,11 +3256,15 @@ impl CudaReasoner {
         out.push(&self.predictor_norm);
         out.push(&self.predictor_fc1);
         out.push(&self.predictor_fc2);
+        if let Some(ref sh) = self.step_heads {
+            out.extend(sh.params());
+        }
         out
     }
 
     pub fn params_mut(&mut self) -> Vec<&mut CudaParam> {
-        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7);
+        let extra = self.step_heads.as_ref().map_or(0, |h| h.params().len());
+        let mut out = Vec::with_capacity(1 + self.blocks.len() * 9 + 7 + extra);
         out.push(&mut self.tok_emb);
         for blk in &mut self.blocks {
             out.extend(blk.params_mut());
@@ -2755,6 +3276,9 @@ impl CudaReasoner {
         out.push(&mut self.predictor_norm);
         out.push(&mut self.predictor_fc1);
         out.push(&mut self.predictor_fc2);
+        if let Some(ref mut sh) = self.step_heads {
+            out.extend(sh.params_mut());
+        }
         out
     }
 
@@ -3499,6 +4023,44 @@ impl CudaReasoner {
         philox_step: u64,
         prefill_ckpt: bool,
     ) -> Result<(CudaRolloutOutput, CudaRolloutCache)> {
+        self.prefill_and_rollout_fwd_cached_step(
+            gpu,
+            prefix_ids,
+            batch_size,
+            t_max,
+            valid_lens,
+            t0s,
+            rollout_ks,
+            return_mid,
+            lora,
+            training,
+            philox_seed,
+            philox_step,
+            prefill_ckpt,
+            false,
+        )
+    }
+
+    /// Batched varlen prefill + uncheckpointed static-KV-cache autoregressive rollout on GPU,
+    /// optionally injecting student-only `step_boundary_emb[s]` before `latent_in_proj`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_and_rollout_fwd_cached_step(
+        &mut self,
+        gpu: &mut CudaBackend,
+        prefix_ids: &[u32],
+        batch_size: usize,
+        t_max: usize,
+        valid_lens: &[usize],
+        t0s: &[usize],
+        rollout_ks: &[usize],
+        return_mid: bool,
+        lora: Option<&CudaLoRAAdapter>,
+        training: bool,
+        philox_seed: u64,
+        philox_step: u64,
+        prefill_ckpt: bool,
+        use_step_boundary_emb: bool,
+    ) -> Result<(CudaRolloutOutput, CudaRolloutCache)> {
         let d_model = self.cfg.d_model;
         let h = self.cfg.n_heads;
         let hd = d_model / h;
@@ -3550,6 +4112,21 @@ impl CudaReasoner {
                 )));
             }
             max_steps = max_steps.max(rollout_ks[bi]);
+        }
+
+        if use_step_boundary_emb {
+            let sh = self.step_heads.as_ref().ok_or_else(|| {
+                AppError::Config(
+                    "use_step_boundary_emb=true requires step_heads (model.step_max_k > 0)"
+                        .to_string(),
+                )
+            })?;
+            let cap = sh.step_boundary_emb.shape[0];
+            if max_steps > cap {
+                return Err(AppError::InvalidInput(format!(
+                    "rollout max_steps ({max_steps}) exceeds step_boundary_emb capacity ({cap})"
+                )));
+            }
         }
 
         self.rope.ensure_len(&gpu.stream, cache_cap)?;
@@ -3724,7 +4301,7 @@ impl CudaReasoner {
             let active_dev = step_active_devs.remove(0);
             let pos_offsets_dev = step_pos_devs.remove(0);
 
-            // SAFETY: Zero inactive rows in `z_cur`.
+            // SAFETY: Zero inactive rows in `z_cur` and optionally add `step_boundary_emb[s]`.
             unsafe {
                 gpu.launch_mask_active_rows_bf16(
                     z_cur.ptr(),
@@ -3732,6 +4309,17 @@ impl CudaReasoner {
                     batch_size,
                     d_model,
                 )?;
+                if use_step_boundary_emb {
+                    let sh = self.step_heads.as_ref().expect("step_heads validated above");
+                    gpu.launch_step_emb_add_bf16(
+                        z_cur.ptr(),
+                        sh.step_boundary_emb.f32_master.ptr(),
+                        Some(active_dev.ptr()),
+                        batch_size,
+                        d_model,
+                        s,
+                    )?;
+                }
             }
 
             let (mut h_step, in_proj_cache) = self.latent_in_proj_fwd(
@@ -4091,6 +4679,7 @@ impl CudaReasoner {
                 cache_cap,
                 return_mid,
                 mid_idx,
+                used_step_boundary_emb: use_step_boundary_emb,
                 has_any_rollout,
                 t0s_dev,
                 has_rollout_dev,
@@ -4539,6 +5128,23 @@ impl CudaReasoner {
                     b,
                     d_model,
                 )?;
+            }
+            if cache.used_step_boundary_emb && accum_base {
+                if let Some(ref mut sh) = self.step_heads {
+                    // SAFETY: `d_z_cur_next` holds `[b, d_model]` half/BF16,
+                    // `step_boundary_emb.grad` covers `(s + 1) * d_model` FP32,
+                    // `sc.active_dev` holds `b` `i32` flags.
+                    unsafe {
+                        gpu.launch_step_emb_grad_reduce_f32(
+                            d_z_cur_next.ptr(),
+                            Some(sc.active_dev.ptr()),
+                            sh.step_boundary_emb.grad_ptr()?,
+                            b,
+                            d_model,
+                            s,
+                        )?;
+                    }
+                }
             }
         }
 
@@ -6656,6 +7262,7 @@ pub struct CudaDualTalker {
     pub decoder_blocks: Vec<CudaCrossDecoderBlock>,
     pub norm_f_weight: CudaParam,
     pub lm_head: Option<CudaParam>,
+    pub step_slot_emb: Option<CudaParam>,
     enc_rope: CudaRopeTables,
     dec_rope: CudaRopeTables,
     zero_norm_dw: DeviceBuf<f32>,
@@ -6679,6 +7286,10 @@ impl CudaDualTalker {
             Some(lh) => Some(CudaParam::from_param(gpu, lh, true, true)?),
             None => None,
         };
+        let step_slot_emb = match &cpu.step_slot_emb {
+            Some(se) => Some(CudaParam::from_param(gpu, se, false, true)?),
+            None => None,
+        };
         let enc_len = cpu.cfg.ctx_len.max(cpu.cfg.latent_steps);
         let enc_rope =
             CudaRopeTables::new(&gpu.stream, enc_len, head_dim, cpu.cfg.rope_theta as f32)?;
@@ -6697,6 +7308,7 @@ impl CudaDualTalker {
             decoder_blocks,
             norm_f_weight,
             lm_head,
+            step_slot_emb,
             enc_rope,
             dec_rope,
             zero_norm_dw,
@@ -6722,12 +7334,15 @@ impl CudaDualTalker {
         if let (Some(slh), Some(dlh)) = (&self.lm_head, &mut dst.lm_head) {
             slh.download_to_param(dlh)?;
         }
+        if let (Some(sse), Some(dse)) = (&self.step_slot_emb, &mut dst.step_slot_emb) {
+            sse.download_to_param(dse)?;
+        }
         Ok(())
     }
 
     pub fn params(&self) -> Vec<&CudaParam> {
         let mut out = Vec::with_capacity(
-            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 2,
+            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 3,
         );
         out.push(&self.tok_emb);
         for blk in &self.enc_blocks {
@@ -6741,12 +7356,15 @@ impl CudaDualTalker {
         if let Some(ref lh) = self.lm_head {
             out.push(lh);
         }
+        if let Some(ref se) = self.step_slot_emb {
+            out.push(se);
+        }
         out
     }
 
     pub fn params_mut(&mut self) -> Vec<&mut CudaParam> {
         let mut out = Vec::with_capacity(
-            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 2,
+            1 + self.enc_blocks.len() * 9 + 1 + self.decoder_blocks.len() * 14 + 3,
         );
         out.push(&mut self.tok_emb);
         for blk in &mut self.enc_blocks {
@@ -6759,6 +7377,9 @@ impl CudaDualTalker {
         out.push(&mut self.norm_f_weight);
         if let Some(ref mut lh) = self.lm_head {
             out.push(lh);
+        }
+        if let Some(ref mut se) = self.step_slot_emb {
+            out.push(se);
         }
         out
     }

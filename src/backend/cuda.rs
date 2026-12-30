@@ -708,6 +708,20 @@ pub struct LossKernelHandles {
     pub polarreg_dir_l2_bwd: CUfunction,
     pub polarreg_radial_gather: CUfunction,
     pub polarreg_radial_mse_grad_scatter: CUfunction,
+    pub step_emb_add_bf16: CUfunction,
+    pub step_emb_grad_reduce_f32: CUfunction,
+    pub inv_dyn_concat_f32: CUfunction,
+    pub inv_dyn_split_grad_f32: CUfunction,
+    pub silu_f32_fwd: CUfunction,
+    pub silu_f32_bwd: CUfunction,
+    pub rmsnorm_f32_fwd: CUfunction,
+    pub rmsnorm_f32_bwd: CUfunction,
+    pub linear_f32_fwd: CUfunction,
+    pub linear_f32_bwd_dx: CUfunction,
+    pub linear_f32_bwd_dw: CUfunction,
+    pub halting_bce_fwd_bwd: CUfunction,
+    pub small_ce_bias_fwd_bwd: CUfunction,
+    pub metrics_add_scalar: CUfunction,
 }
 
 impl LossKernelHandles {
@@ -766,6 +780,26 @@ impl LossKernelHandles {
             polarreg_radial_mse_grad_scatter: modules
                 .losses
                 .get_function("polarreg_radial_mse_grad_scatter_kernel")?,
+            step_emb_add_bf16: modules.losses.get_function("step_emb_add_bf16_kernel")?,
+            step_emb_grad_reduce_f32: modules
+                .losses
+                .get_function("step_emb_grad_reduce_f32_kernel")?,
+            inv_dyn_concat_f32: modules.losses.get_function("inv_dyn_concat_f32_kernel")?,
+            inv_dyn_split_grad_f32: modules
+                .losses
+                .get_function("inv_dyn_split_grad_f32_kernel")?,
+            silu_f32_fwd: modules.losses.get_function("silu_f32_fwd_kernel")?,
+            silu_f32_bwd: modules.losses.get_function("silu_f32_bwd_kernel")?,
+            rmsnorm_f32_fwd: modules.losses.get_function("rmsnorm_f32_fwd_kernel")?,
+            rmsnorm_f32_bwd: modules.losses.get_function("rmsnorm_f32_bwd_kernel")?,
+            linear_f32_fwd: modules.losses.get_function("linear_f32_fwd_kernel")?,
+            linear_f32_bwd_dx: modules.losses.get_function("linear_f32_bwd_dx_kernel")?,
+            linear_f32_bwd_dw: modules.losses.get_function("linear_f32_bwd_dw_kernel")?,
+            halting_bce_fwd_bwd: modules.losses.get_function("halting_bce_fwd_bwd_kernel")?,
+            small_ce_bias_fwd_bwd: modules
+                .losses
+                .get_function("small_ce_bias_fwd_bwd_kernel")?,
+            metrics_add_scalar: modules.losses.get_function("metrics_add_scalar_kernel")?,
         })
     }
 }
@@ -1645,9 +1679,13 @@ pub enum MetricSlot {
     GradNormSq = 8,
     ValidTokens = 9,
     StepCount = 10,
+    StepJepaLoss = 11,
+    InvLoss = 12,
+    HaltLoss = 13,
+    StepQaCount = 14,
 }
 
-pub const NUM_METRIC_SLOTS: usize = 11;
+pub const NUM_METRIC_SLOTS: usize = 15;
 
 /// Device-resident FP32 scalar accumulator buffer flushed only on `--log-every` or checkpoint.
 pub struct MetricsDevBuf {
@@ -6019,6 +6057,655 @@ impl CudaBackend {
         }
 
         Ok(())
+    }
+
+    /// Adds FP32 `emb[step_idx, :]` to active rows of `jepa_f16_t z_in [b, d]`.
+    ///
+    /// # Safety
+    /// `z_in` must hold `b * d` half/BF16 elements; `emb` must cover `(step_idx + 1) * d` FP32
+    /// elements; optional `active` must hold `b` `i32` flags.
+    pub unsafe fn launch_step_emb_add_bf16(
+        &self,
+        mut z_in: CUdeviceptr,
+        mut emb: CUdeviceptr,
+        active: Option<CUdeviceptr>,
+        b: usize,
+        d: usize,
+        step_idx: usize,
+    ) -> Result<()> {
+        if b == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut active_ptr: CUdeviceptr = active.unwrap_or(0);
+        let mut b_i = checked_i32("step_emb_add_bf16.b", b)?;
+        let mut d_i = checked_i32("step_emb_add_bf16.d", d)?;
+        let mut s_i = checked_i32("step_emb_add_bf16.step_idx", step_idx)?;
+        let total = b
+            .checked_mul(d)
+            .ok_or_else(|| AppError::InvalidInput("step_emb_add_bf16 size overflow".to_string()))?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut z_in),
+            param_ptr(&mut emb),
+            param_ptr(&mut active_ptr),
+            param_ptr(&mut b_i),
+            param_ptr(&mut d_i),
+            param_ptr(&mut s_i),
+        ];
+        // SAFETY: Parameter order/types match `step_emb_add_bf16_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.step_emb_add_bf16,
+                (grid_1d_stride(total, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Accumulates `sum_{b active} d_z_mod[b, d]` into FP32 `d_emb[step_idx, d]`.
+    ///
+    /// # Safety
+    /// `d_z_mod` must hold `b * d` half/BF16 elements; `d_emb` must cover `(step_idx + 1) * d`
+    /// FP32 elements; optional `active` must hold `b` `i32` flags.
+    pub unsafe fn launch_step_emb_grad_reduce_f32(
+        &self,
+        mut d_z_mod: CUdeviceptr,
+        active: Option<CUdeviceptr>,
+        mut d_emb: CUdeviceptr,
+        b: usize,
+        d: usize,
+        step_idx: usize,
+    ) -> Result<()> {
+        if b == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut active_ptr: CUdeviceptr = active.unwrap_or(0);
+        let mut b_i = checked_i32("step_emb_grad_reduce_f32.b", b)?;
+        let mut d_i = checked_i32("step_emb_grad_reduce_f32.d", d)?;
+        let mut s_i = checked_i32("step_emb_grad_reduce_f32.step_idx", step_idx)?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut d_z_mod),
+            param_ptr(&mut active_ptr),
+            param_ptr(&mut d_emb),
+            param_ptr(&mut b_i),
+            param_ptr(&mut d_i),
+            param_ptr(&mut s_i),
+        ];
+        // SAFETY: Parameter order/types match `step_emb_grad_reduce_f32_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.step_emb_grad_reduce_f32,
+                (grid_1d_stride(d, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Concatenates `[z_q, p0, p0 - z_q]` in strict FP32 (`[b, 3*d]`).
+    ///
+    /// # Safety
+    /// `p_prefix` must hold `[b, t_max, d]` half/BF16, `t0s` `[b]` `i32`, `p_rollout`
+    /// `[b, max_steps, d]` half/BF16, `feat` `[b, 3*d]` FP32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_inv_dyn_concat_f32(
+        &self,
+        mut p_prefix: CUdeviceptr,
+        mut t0s: CUdeviceptr,
+        mut p_rollout: CUdeviceptr,
+        mut feat: CUdeviceptr,
+        b: usize,
+        t_max: usize,
+        max_steps: usize,
+        d: usize,
+    ) -> Result<()> {
+        if b == 0 || t_max == 0 || max_steps == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut b_i = checked_i32("inv_dyn_concat_f32.b", b)?;
+        let mut tmax_i = checked_i32("inv_dyn_concat_f32.t_max", t_max)?;
+        let mut msteps_i = checked_i32("inv_dyn_concat_f32.max_steps", max_steps)?;
+        let mut d_i = checked_i32("inv_dyn_concat_f32.d", d)?;
+        let total = b
+            .checked_mul(d)
+            .ok_or_else(|| AppError::InvalidInput("inv_dyn_concat_f32 size overflow".to_string()))?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut p_prefix),
+            param_ptr(&mut t0s),
+            param_ptr(&mut p_rollout),
+            param_ptr(&mut feat),
+            param_ptr(&mut b_i),
+            param_ptr(&mut tmax_i),
+            param_ptr(&mut msteps_i),
+            param_ptr(&mut d_i),
+        ];
+        // SAFETY: Parameter order/types match `inv_dyn_concat_f32_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.inv_dyn_concat_f32,
+                (grid_1d_stride(total, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Splits FP32 `d_feat = [d0, d1, d2]` into `d_p_prefix[b, t0[b]-1, :] += d0 - d2`
+    /// and `d_p_rollout[b, 0, :] += d1 + d2`.
+    ///
+    /// # Safety
+    /// `d_feat` must hold `[b, 3*d]` FP32, `t0s` `[b]` `i32`, `d_p_prefix` `[b, t_max, d]` FP32,
+    /// `d_p_rollout` `[b, max_steps, d]` FP32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_inv_dyn_split_grad_f32(
+        &self,
+        mut d_feat: CUdeviceptr,
+        mut t0s: CUdeviceptr,
+        mut d_p_prefix: CUdeviceptr,
+        mut d_p_rollout: CUdeviceptr,
+        b: usize,
+        t_max: usize,
+        max_steps: usize,
+        d: usize,
+    ) -> Result<()> {
+        if b == 0 || t_max == 0 || max_steps == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut b_i = checked_i32("inv_dyn_split_grad_f32.b", b)?;
+        let mut tmax_i = checked_i32("inv_dyn_split_grad_f32.t_max", t_max)?;
+        let mut msteps_i = checked_i32("inv_dyn_split_grad_f32.max_steps", max_steps)?;
+        let mut d_i = checked_i32("inv_dyn_split_grad_f32.d", d)?;
+        let total = b.checked_mul(d).ok_or_else(|| {
+            AppError::InvalidInput("inv_dyn_split_grad_f32 size overflow".to_string())
+        })?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut d_feat),
+            param_ptr(&mut t0s),
+            param_ptr(&mut d_p_prefix),
+            param_ptr(&mut d_p_rollout),
+            param_ptr(&mut b_i),
+            param_ptr(&mut tmax_i),
+            param_ptr(&mut msteps_i),
+            param_ptr(&mut d_i),
+        ];
+        // SAFETY: Parameter order/types match `inv_dyn_split_grad_f32_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.inv_dyn_split_grad_f32,
+                (grid_1d_stride(total, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Strict FP32 SiLU forward.
+    ///
+    /// # Safety
+    /// `x` and `y` must hold `n` FP32 elements.
+    pub unsafe fn launch_silu_f32_fwd(
+        &self,
+        mut x: CUdeviceptr,
+        mut y: CUdeviceptr,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_i = checked_i32("silu_f32_fwd.n", n)?;
+        let block_x = 256u32;
+        let mut params = [param_ptr(&mut x), param_ptr(&mut y), param_ptr(&mut n_i)];
+        // SAFETY: Parameter order/types match `silu_f32_fwd_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.silu_f32_fwd,
+                (grid_1d_stride(n, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Strict FP32 SiLU backward.
+    ///
+    /// # Safety
+    /// `x`, `dy`, and `dx` must hold `n` FP32 elements.
+    pub unsafe fn launch_silu_f32_bwd(
+        &self,
+        mut x: CUdeviceptr,
+        mut dy: CUdeviceptr,
+        mut dx: CUdeviceptr,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_i = checked_i32("silu_f32_bwd.n", n)?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut x),
+            param_ptr(&mut dy),
+            param_ptr(&mut dx),
+            param_ptr(&mut n_i),
+        ];
+        // SAFETY: Parameter order/types match `silu_f32_bwd_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.silu_f32_bwd,
+                (grid_1d_stride(n, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Strict FP32 RMSNorm forward with FP64 row reduction.
+    ///
+    /// # Safety
+    /// `x` and `out` must hold `[rows, d]` FP32; `w` `[d]` FP32; `inv_rms` `[rows]` FP32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rmsnorm_f32_fwd(
+        &self,
+        mut x: CUdeviceptr,
+        mut w: CUdeviceptr,
+        mut out: CUdeviceptr,
+        mut inv_rms: CUdeviceptr,
+        rows: usize,
+        d: usize,
+        mut eps: f32,
+    ) -> Result<()> {
+        if rows == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut rows_i = checked_i32("rmsnorm_f32_fwd.rows", rows)?;
+        let mut d_i = checked_i32("rmsnorm_f32_fwd.d", d)?;
+        let grid_x = rows.clamp(1, 1024) as u32;
+        let mut params = [
+            param_ptr(&mut x),
+            param_ptr(&mut w),
+            param_ptr(&mut out),
+            param_ptr(&mut inv_rms),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut d_i),
+            param_ptr(&mut eps),
+        ];
+        // SAFETY: Parameter order/types match `rmsnorm_f32_fwd_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.rmsnorm_f32_fwd,
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Strict FP32 RMSNorm backward (overwrites `dx`, accumulates `+=` into optional `dw`).
+    ///
+    /// # Safety
+    /// `dout`, `x`, and `dx` must hold `[rows, d]` FP32; `w` and optional `dw` `[d]` FP32;
+    /// `inv_rms` `[rows]` FP32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_rmsnorm_f32_bwd(
+        &self,
+        mut dout: CUdeviceptr,
+        mut x: CUdeviceptr,
+        mut w: CUdeviceptr,
+        mut inv_rms: CUdeviceptr,
+        mut dx: CUdeviceptr,
+        dw: Option<CUdeviceptr>,
+        rows: usize,
+        d: usize,
+    ) -> Result<()> {
+        if rows == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut dw_ptr: CUdeviceptr = dw.unwrap_or(0);
+        let mut rows_i = checked_i32("rmsnorm_f32_bwd.rows", rows)?;
+        let mut d_i = checked_i32("rmsnorm_f32_bwd.d", d)?;
+        let grid_x = rows.clamp(1, 1024) as u32;
+        let mut params = [
+            param_ptr(&mut dout),
+            param_ptr(&mut x),
+            param_ptr(&mut w),
+            param_ptr(&mut inv_rms),
+            param_ptr(&mut dx),
+            param_ptr(&mut dw_ptr),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut d_i),
+        ];
+        // SAFETY: Parameter order/types match `rmsnorm_f32_bwd_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.rmsnorm_f32_bwd,
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Strict FP32 linear forward: `out = x @ w^T` (`x: [rows, in_f]`, `w: [out_f, in_f]`).
+    ///
+    /// # Safety
+    /// Buffers must hold their documented FP32 dimensions.
+    pub unsafe fn launch_linear_f32_fwd(
+        &self,
+        mut x: CUdeviceptr,
+        mut w: CUdeviceptr,
+        mut out: CUdeviceptr,
+        rows: usize,
+        out_f: usize,
+        in_f: usize,
+    ) -> Result<()> {
+        if rows == 0 || out_f == 0 || in_f == 0 {
+            return Ok(());
+        }
+        let mut rows_i = checked_i32("linear_f32_fwd.rows", rows)?;
+        let mut out_i = checked_i32("linear_f32_fwd.out_f", out_f)?;
+        let mut in_i = checked_i32("linear_f32_fwd.in_f", in_f)?;
+        let total = rows
+            .checked_mul(out_f)
+            .ok_or_else(|| AppError::InvalidInput("linear_f32_fwd size overflow".to_string()))?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut x),
+            param_ptr(&mut w),
+            param_ptr(&mut out),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut out_i),
+            param_ptr(&mut in_i),
+        ];
+        // SAFETY: Parameter order/types match `linear_f32_fwd_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.linear_f32_fwd,
+                (grid_1d_stride(total, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Strict FP32 linear backward w.r.t. input: `dx = dout @ w` (overwrites `dx`).
+    ///
+    /// # Safety
+    /// Buffers must hold their documented FP32 dimensions.
+    pub unsafe fn launch_linear_f32_bwd_dx(
+        &self,
+        mut dout: CUdeviceptr,
+        mut w: CUdeviceptr,
+        mut dx: CUdeviceptr,
+        rows: usize,
+        out_f: usize,
+        in_f: usize,
+    ) -> Result<()> {
+        if rows == 0 || out_f == 0 || in_f == 0 {
+            return Ok(());
+        }
+        let mut rows_i = checked_i32("linear_f32_bwd_dx.rows", rows)?;
+        let mut out_i = checked_i32("linear_f32_bwd_dx.out_f", out_f)?;
+        let mut in_i = checked_i32("linear_f32_bwd_dx.in_f", in_f)?;
+        let total = rows.checked_mul(in_f).ok_or_else(|| {
+            AppError::InvalidInput("linear_f32_bwd_dx size overflow".to_string())
+        })?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut dout),
+            param_ptr(&mut w),
+            param_ptr(&mut dx),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut out_i),
+            param_ptr(&mut in_i),
+        ];
+        // SAFETY: Parameter order/types match `linear_f32_bwd_dx_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.linear_f32_bwd_dx,
+                (grid_1d_stride(total, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Strict FP32 linear backward w.r.t. weight: `dw += dout^T @ x`.
+    ///
+    /// # Safety
+    /// Buffers must hold their documented FP32 dimensions.
+    pub unsafe fn launch_linear_f32_bwd_dw(
+        &self,
+        mut dout: CUdeviceptr,
+        mut x: CUdeviceptr,
+        mut dw: CUdeviceptr,
+        rows: usize,
+        out_f: usize,
+        in_f: usize,
+    ) -> Result<()> {
+        if rows == 0 || out_f == 0 || in_f == 0 {
+            return Ok(());
+        }
+        let mut rows_i = checked_i32("linear_f32_bwd_dw.rows", rows)?;
+        let mut out_i = checked_i32("linear_f32_bwd_dw.out_f", out_f)?;
+        let mut in_i = checked_i32("linear_f32_bwd_dw.in_f", in_f)?;
+        let total = out_f.checked_mul(in_f).ok_or_else(|| {
+            AppError::InvalidInput("linear_f32_bwd_dw size overflow".to_string())
+        })?;
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut dout),
+            param_ptr(&mut x),
+            param_ptr(&mut dw),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut out_i),
+            param_ptr(&mut in_i),
+        ];
+        // SAFETY: Parameter order/types match `linear_f32_bwd_dw_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.linear_f32_bwd_dw,
+                (grid_1d_stride(total, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Fused linear dot + bias + stable masked BCEWithLogits for `HaltingHead`.
+    /// Writes optional `out_logits`, accumulates `+=` into `d_p_step` (active rows only),
+    /// `d_w`, `d_b`, and unscaled `lambda_halt * mean_bce` into optional `metrics[metric_loss_slot]`.
+    ///
+    /// # Safety
+    /// `p_step` and optional `d_p_step` must hold `[rows, d]` FP32; `w` and optional `d_w` `[d]`
+    /// FP32; `b` and optional `d_b` `[1]` FP32; `targets` `[rows]` FP32; optional `mask` `[rows]`
+    /// `u8`; optional `out_logits` `[rows]` FP32.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_halting_bce_fwd_bwd(
+        &self,
+        mut p_step: CUdeviceptr,
+        mut w: CUdeviceptr,
+        mut b: CUdeviceptr,
+        mut targets: CUdeviceptr,
+        mask: Option<CUdeviceptr>,
+        rows: usize,
+        d: usize,
+        active_count: usize,
+        mut lambda_halt: f32,
+        mut grad_scale: f32,
+        out_logits: Option<CUdeviceptr>,
+        d_p_step: Option<CUdeviceptr>,
+        d_w: Option<CUdeviceptr>,
+        d_b: Option<CUdeviceptr>,
+        metrics_dev: Option<&MetricsDevBuf>,
+        metric_loss_slot: Option<MetricSlot>,
+    ) -> Result<()> {
+        if rows == 0 || d == 0 {
+            return Ok(());
+        }
+        let mut mask_ptr: CUdeviceptr = mask.unwrap_or(0);
+        let mut rows_i = checked_i32("halting_bce_fwd_bwd.rows", rows)?;
+        let mut d_i = checked_i32("halting_bce_fwd_bwd.d", d)?;
+        let mut active_i = checked_i32("halting_bce_fwd_bwd.active_count", active_count)?;
+        let mut out_logits_ptr: CUdeviceptr = out_logits.unwrap_or(0);
+        let mut d_p_ptr: CUdeviceptr = d_p_step.unwrap_or(0);
+        let mut d_w_ptr: CUdeviceptr = d_w.unwrap_or(0);
+        let mut d_b_ptr: CUdeviceptr = d_b.unwrap_or(0);
+        let mut metrics_ptr: CUdeviceptr = metrics_dev.map(MetricsDevBuf::device_ptr).unwrap_or(0);
+        let mut loss_slot = metric_slot_i32(metric_loss_slot);
+        let grid_x = rows.clamp(1, 1024) as u32;
+        let mut params = [
+            param_ptr(&mut p_step),
+            param_ptr(&mut w),
+            param_ptr(&mut b),
+            param_ptr(&mut targets),
+            param_ptr(&mut mask_ptr),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut d_i),
+            param_ptr(&mut active_i),
+            param_ptr(&mut lambda_halt),
+            param_ptr(&mut grad_scale),
+            param_ptr(&mut out_logits_ptr),
+            param_ptr(&mut d_p_ptr),
+            param_ptr(&mut d_w_ptr),
+            param_ptr(&mut d_b_ptr),
+            param_ptr(&mut metrics_ptr),
+            param_ptr(&mut loss_slot),
+        ];
+        // SAFETY: Parameter order/types match `halting_bce_fwd_bwd_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.halting_bce_fwd_bwd,
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Fused bias add + masked softmax CE (`ignore = 0xFFFF`, `2 <= c <= 1024`).
+    /// Accumulates unscaled `lambda_inv * mean_ce` into optional `metrics[metric_loss_slot]`.
+    ///
+    /// # Safety
+    /// `logits`, optional `out_logits`, and optional `d_logits` must hold `[rows, c]` FP32;
+    /// `bias` and optional `d_bias` `[c]` FP32; `labels` `[rows]` `u16`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_small_ce_bias_fwd_bwd(
+        &self,
+        mut logits: CUdeviceptr,
+        mut bias: CUdeviceptr,
+        mut labels: CUdeviceptr,
+        rows: usize,
+        c: usize,
+        valid_count: usize,
+        mut lambda_inv: f32,
+        mut grad_scale: f32,
+        out_logits: Option<CUdeviceptr>,
+        d_logits: Option<CUdeviceptr>,
+        d_bias: Option<CUdeviceptr>,
+        metrics_dev: Option<&MetricsDevBuf>,
+        metric_loss_slot: Option<MetricSlot>,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        if !(2..=1024).contains(&c) {
+            return Err(AppError::InvalidInput(format!(
+                "small_ce_bias_fwd_bwd requires 2 <= classes <= 1024, got {c}"
+            )));
+        }
+        let mut rows_i = checked_i32("small_ce_bias_fwd_bwd.rows", rows)?;
+        let mut c_i = checked_i32("small_ce_bias_fwd_bwd.c", c)?;
+        let mut valid_i = checked_i32("small_ce_bias_fwd_bwd.valid_count", valid_count)?;
+        let mut out_logits_ptr: CUdeviceptr = out_logits.unwrap_or(0);
+        let mut d_logits_ptr: CUdeviceptr = d_logits.unwrap_or(0);
+        let mut d_bias_ptr: CUdeviceptr = d_bias.unwrap_or(0);
+        let mut metrics_ptr: CUdeviceptr = metrics_dev.map(MetricsDevBuf::device_ptr).unwrap_or(0);
+        let mut loss_slot = metric_slot_i32(metric_loss_slot);
+        let grid_x = rows.clamp(1, 1024) as u32;
+        let mut params = [
+            param_ptr(&mut logits),
+            param_ptr(&mut bias),
+            param_ptr(&mut labels),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut c_i),
+            param_ptr(&mut valid_i),
+            param_ptr(&mut lambda_inv),
+            param_ptr(&mut grad_scale),
+            param_ptr(&mut out_logits_ptr),
+            param_ptr(&mut d_logits_ptr),
+            param_ptr(&mut d_bias_ptr),
+            param_ptr(&mut metrics_ptr),
+            param_ptr(&mut loss_slot),
+        ];
+        // SAFETY: Parameter order/types match `small_ce_bias_fwd_bwd_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.small_ce_bias_fwd_bwd,
+                (grid_x, 1, 1),
+                (256, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Zero-sync scalar increment for a device `MetricsDevBuf` slot.
+    ///
+    /// # Safety
+    /// Caller ensures `slot` is in bounds of `metrics_dev`.
+    pub unsafe fn launch_metrics_add_scalar(
+        &self,
+        metrics_dev: &MetricsDevBuf,
+        slot: MetricSlot,
+        mut val: f32,
+    ) -> Result<()> {
+        let mut metrics_ptr = metrics_dev.device_ptr();
+        let mut slot_i = metric_slot_i32(Some(slot));
+        let mut params = [
+            param_ptr(&mut metrics_ptr),
+            param_ptr(&mut slot_i),
+            param_ptr(&mut val),
+        ];
+        // SAFETY: Parameter order/types match `metrics_add_scalar_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.loss_kernels.metrics_add_scalar,
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                &mut params,
+            )
+        }
     }
 }
 
