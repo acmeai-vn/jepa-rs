@@ -682,23 +682,18 @@ pub fn run_cuda_self_test(_device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
 pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
     use std::rc::Rc;
 
-    use half::bf16;
-
     use crate::backend::build_rope_tables;
-    use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode, MetricSlot};
+    use crate::backend::cuda::{
+        CudaBackend, DeviceBuf, GradCheckpointMode, HalfPrecision, MetricSlot,
+    };
     use crate::config::ModelConfig;
 
-    fn f32_to_bf16_bits(src: &[f32]) -> Vec<u16> {
-        src.iter().map(|&v| bf16::from_f32(v).to_bits()).collect()
-    }
-    fn bf16_bits_to_f32(src: &[u16]) -> Vec<f32> {
-        src.iter().map(|&b| bf16::from_bits(b).to_f32()).collect()
-    }
     fn upload_bf16(
         stream: &Rc<crate::backend::cuda::CudaStream>,
         src: &[f32],
     ) -> Result<DeviceBuf<u16>> {
-        let bits = f32_to_bf16_bits(src);
+        let hp: HalfPrecision = stream.context().half_precision();
+        let bits: Vec<u16> = src.iter().map(|&v| hp.f32_to_bits(v)).collect();
         let mut buf = DeviceBuf::alloc(Rc::clone(stream), bits.len())?;
         buf.upload(&bits)?;
         Ok(buf)
@@ -736,9 +731,10 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
         Ok(buf)
     }
     fn download_bf16(buf: &DeviceBuf<u16>) -> Result<Vec<f32>> {
+        let hp: HalfPrecision = buf.stream().context().half_precision();
         let mut raw = vec![0u16; buf.len()];
         buf.download(&mut raw)?;
-        Ok(bf16_bits_to_f32(&raw))
+        Ok(raw.into_iter().map(|b| hp.bits_to_f32(b)).collect())
     }
     fn download_f32(buf: &DeviceBuf<f32>) -> Result<Vec<f32>> {
         let mut raw = vec![0.0f32; buf.len()];
@@ -763,6 +759,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
     };
 
     let mut gpu = CudaBackend::new(device_ordinal, &tiny_cfg, 4, GradCheckpointMode::Off)?;
+    let hp = gpu.half_precision();
     let stream = Rc::clone(&gpu.stream);
     let cpu = CpuBackend;
     let mut rng = ChaCha20Rng::new(20_261_228);
@@ -2013,7 +2010,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             &st.v[0],
             TOL_FP32,
         ));
-        let exp_bf16: Vec<f32> = p.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let exp_bf16: Vec<f32> = p.iter().map(|&v| hp.quantize_f32(v)).collect();
         rows.push(SelfTestRow::from_slices(
             "cuda_adamw_shadow_bf16",
             "optim",
@@ -2347,7 +2344,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             )?;
             gpu.launch_add_scaled_f32(dout_f32.ptr(), da_f32.ptr(), 2.0, n)?;
         }
-        let exp_cast: Vec<f32> = a.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let exp_cast: Vec<f32> = a.iter().map(|&v| hp.quantize_f32(v)).collect();
         rows.push(SelfTestRow::from_slices(
             "cuda_glue_cast_roundtrip",
             "op",
@@ -2367,12 +2364,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             .iter()
             .zip(b.iter())
             .map(|(&x, &y)| {
-                bf16::from_f32(
-                    bf16::from_f32(bf16::from_f32(x).to_f32() + bf16::from_f32(y).to_f32())
-                        .to_f32()
-                        - 0.5 * y,
-                )
-                .to_f32()
+                hp.quantize_f32(hp.quantize_f32(hp.quantize_f32(x) + hp.quantize_f32(y)) - 0.5 * y)
             })
             .collect();
         rows.push(SelfTestRow::from_slices(
@@ -2394,7 +2386,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             gpu.launch_bshd_to_bhsd_bf16(d_bshd.ptr(), bs, t, h, hd, d_bhsd.ptr())?;
             gpu.launch_bhsd_to_bshd_bf16(d_bhsd.ptr(), bs, h, t, hd, d_back.ptr())?;
         }
-        let exp_bshd: Vec<f32> = bshd.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let exp_bshd: Vec<f32> = bshd.iter().map(|&v| hp.quantize_f32(v)).collect();
         rows.push(SelfTestRow::from_slices(
             "cuda_glue_bshd_bhsd_roundtrip",
             "op",
@@ -2443,7 +2435,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                     for di in 0..hd {
                         let src_idx = ((bi * h + hi) * cap + ti) * hd + di;
                         let dst_idx = (bi * vlen + ti) * (h * hd) + hi * hd + di;
-                        exp_sliced[dst_idx] = bf16::from_f32(kv_src[src_idx]).to_f32();
+                        exp_sliced[dst_idx] = hp.quantize_f32(kv_src[src_idx]);
                     }
                 }
             }
@@ -2490,7 +2482,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             let src_off = (bi * t + pos) * d_w;
             let z_off = bi * d_w;
             for j in 0..d_w {
-                let v = bf16::from_f32(bshd[src_off + j]).to_f32();
+                let v = hp.quantize_f32(bshd[src_off + j]);
                 exp_zcur[z_off + j] = v;
                 exp_dpref[src_off + j] = v;
             }
@@ -2607,8 +2599,8 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 d_up.ptr(),
             )?;
         }
-        let exp_zm: Vec<f32> = z_mid.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
-        let exp_pr: Vec<f32> = p_ro.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let exp_zm: Vec<f32> = z_mid.iter().map(|&v| hp.quantize_f32(v)).collect();
+        let exp_pr: Vec<f32> = p_ro.iter().map(|&v| hp.quantize_f32(v)).collect();
         let (dm_err, fm) = max_abs_diff_slice(&download_f32(&d_um)?, &exp_zm);
         let (dp_err, fp) = max_abs_diff_slice(&download_f32(&d_up)?, &exp_pr);
         rows.push(SelfTestRow::from_finite_diff(
@@ -2628,7 +2620,13 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             *slot = 1e-8f32 * ((j + 1) as f32);
         }
         let w = vec![1.0f32; d];
-        let d_out = fill_uniform(&mut rng, r * d, 0.5);
+        let (hn_eps, d_out_scale) = if hp.is_fp16() {
+            // Keep HybridNorm backward magnitude safely inside FP16 range (max 65504) on sm_75.
+            (1e-3f32, 1e-2f32)
+        } else {
+            (eps, 0.5f32)
+        };
+        let d_out = fill_uniform(&mut rng, r * d, d_out_scale);
         let dx_in = upload_bf16(&stream, &x)?;
         let dw_in = upload_f32(&stream, &w)?;
         let dd_out = upload_bf16(&stream, &d_out)?;
@@ -2645,7 +2643,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 dw_in.ptr(),
                 r,
                 d,
-                eps,
+                hn_eps,
                 dout.ptr(),
                 dro.ptr(),
                 dinv.ptr(),
@@ -2660,13 +2658,13 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 dln.ptr(),
                 r,
                 d,
-                eps,
+                hn_eps,
                 ddx.ptr(),
                 ddw.ptr(),
             )?;
         }
-        let x_q: Vec<f32> = x.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
-        let d_out_q: Vec<f32> = d_out.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+        let x_q: Vec<f32> = x.iter().map(|&v| hp.quantize_f32(v)).collect();
+        let d_out_q: Vec<f32> = d_out.iter().map(|&v| hp.quantize_f32(v)).collect();
         let mut ref_out = vec![0.0f32; r * d];
         let mut ref_ro = vec![0.0f32; r * d];
         let mut ref_inv = vec![0.0f32; r];
@@ -2678,7 +2676,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             &w,
             r,
             d,
-            eps,
+            hn_eps,
             &mut ref_out,
             &mut ref_ro,
             &mut ref_inv,
@@ -2693,7 +2691,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             &ref_ln,
             r,
             d,
-            eps,
+            hn_eps,
             &mut ref_dx,
             &mut ref_dw,
         )?;
@@ -2954,7 +2952,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
         for hi in 0..h {
             for di in 0..hd {
                 let src_idx = (hi * cap + 3) * hd + di;
-                exp_kv[hi * hd + di] = bf16::from_f32(kv_f32[src_idx]).to_f32();
+                exp_kv[hi * hd + di] = hp.quantize_f32(kv_f32[src_idx]);
             }
         }
         rows.push(SelfTestRow::from_slices(
@@ -2979,7 +2977,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             for ti in 0..len {
                 for j in 0..d_w {
                     let idx = (bi * t_max + ti) * d_w + j;
-                    exp_pref[idx] = bf16::from_f32(pref[idx]).to_f32();
+                    exp_pref[idx] = hp.quantize_f32(pref[idx]);
                 }
             }
         }
@@ -3008,8 +3006,8 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
         let mut exp_sc = vec![0.0f32; bs * d_w];
         let mut exp_dot = 0.0f64;
         for j in 0..d_w {
-            let v_q = bf16::from_f32(row_vec[j]).to_f32();
-            let s_q = bf16::from_f32(v_q * 0.75).to_f32();
+            let v_q = hp.quantize_f32(row_vec[j]);
+            let s_q = hp.quantize_f32(v_q * 0.75);
             exp_rf[j] = row_vec[j];
             exp_sc[j] = s_q;
             exp_dot += (v_q as f64) * (s_q as f64);
@@ -3067,14 +3065,14 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
         }
         let mut exp_step_dst = vec![0.0f32; bs * d_w];
         for j in 0..d_w {
-            let v_q = bf16::from_f32(row_vec[j]).to_f32();
-            exp_step_dst[j] = bf16::from_f32(v_q + v_q).to_f32();
+            let v_q = hp.quantize_f32(row_vec[j]);
+            exp_step_dst[j] = hp.quantize_f32(v_q + v_q);
         }
         let mut exp_shifted = vec![0.0f32; bs * m_steps * d_w];
         for j in 0..d_w {
-            exp_shifted[j] = bf16::from_f32(pref[d_w + j]).to_f32();
-            exp_shifted[d_w + j] = bf16::from_f32(pref[2 * d_w + j]).to_f32();
-            exp_shifted[m_steps * d_w + j] = bf16::from_f32(pref[t_max * d_w + j]).to_f32();
+            exp_shifted[j] = hp.quantize_f32(pref[d_w + j]);
+            exp_shifted[d_w + j] = hp.quantize_f32(pref[2 * d_w + j]);
+            exp_shifted[m_steps * d_w + j] = hp.quantize_f32(pref[t_max * d_w + j]);
         }
         let (re1, rf1) = max_abs_diff_slice(&download_bf16(&d_step_dst)?, &exp_step_dst);
         let (re2, rf2) = max_abs_diff_slice(&download_f32(&d_shifted)?, &exp_shifted);
@@ -4312,6 +4310,23 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
                 ));
             }
         }
+    }
+
+    // 10z. In-place FP32 scaling kernel (DynamicGradScaler unscale + clip path).
+    {
+        let src = fill_uniform(&mut rng, 137, 3.0);
+        let scale = 0.00390625f32;
+        let expected: Vec<f32> = src.iter().map(|&v| v * scale).collect();
+        let d_buf = upload_f32(&stream, &src)?;
+        // SAFETY: `d_buf` holds `src.len()` FP32 elements.
+        unsafe { gpu.launch_scale_f32_inplace(d_buf.ptr(), src.len(), scale)? };
+        rows.push(SelfTestRow::from_slices(
+            "cuda_scale_f32_inplace",
+            "optim",
+            &download_f32(&d_buf)?,
+            &expected,
+            TOL_FP32,
+        ));
     }
 
     Ok(rows)

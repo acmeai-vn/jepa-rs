@@ -18,7 +18,7 @@ fi
 if [ -n "${JEPA_CUDA_ARCHS:-}" ]; then
   echo "[build_cuda] Building jepa-rs (--features cuda) with JEPA_CUDA_ARCHS=${JEPA_CUDA_ARCHS}..."
 else
-  echo "[build_cuda] Building jepa-rs (--features cuda) with auto-detected sm_80+ targets..."
+  echo "[build_cuda] Building jepa-rs (--features cuda) with auto-detected sm_75+ (Turing FP16 / Ampere+ BF16) targets..."
 fi
 
 cargo build --release --features cuda

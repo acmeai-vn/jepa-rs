@@ -547,7 +547,10 @@ fn run_parity_phase2(
                 )?;
                 let mut cs = cand_trace.stages;
                 append_cuda_grads(&mut cs, &gpu_online.params())?;
-                (format!("cuda:{ordinal}(bf16)"), cs)
+                (
+                    format!("cuda:{ordinal}({})", gpu.half_precision().name()),
+                    cs,
+                )
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -609,23 +612,19 @@ fn run_parity_mono(
             {
                 use std::rc::Rc;
 
-                use half::bf16;
-
                 use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode};
                 use crate::model::cuda_model::CudaMonoTalker;
                 let mut gpu = CudaBackend::new(ordinal, &cfg.model, b, GradCheckpointMode::Off)?;
                 let mut gpu_model = CudaMonoTalker::from_cpu(&gpu, &model_cand_cpu)?;
                 gpu_model.zero_grad_async()?;
-                let bits: Vec<u16> = latents
-                    .iter()
-                    .map(|&v| bf16::from_f32(v).to_bits())
-                    .collect();
+                let hp = gpu.half_precision();
+                let bits: Vec<u16> = latents.iter().map(|&v| hp.f32_to_bits(v)).collect();
                 let mut lat_dev = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), bits.len())?;
                 lat_dev.upload(&bits)?;
                 let (mut cs, _) =
                     gpu_model.trace_forward_bwd(&mut gpu, &lat_dev, b, m, &targets, m, 1.0)?;
                 append_cuda_grads(&mut cs, &gpu_model.params())?;
-                (format!("cuda:{ordinal}(bf16)"), cs)
+                (format!("cuda:{ordinal}({})", hp.name()), cs)
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -693,24 +692,20 @@ fn run_parity_dual(
             {
                 use std::rc::Rc;
 
-                use half::bf16;
-
                 use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode};
                 use crate::model::cuda_model::CudaDualTalker;
                 let mut gpu = CudaBackend::new(ordinal, &cfg.model, b, GradCheckpointMode::Off)?;
                 let mut gpu_model = CudaDualTalker::from_cpu(&gpu, &model_cand_cpu)?;
                 gpu_model.zero_grad_async()?;
-                let bits: Vec<u16> = latents
-                    .iter()
-                    .map(|&v| bf16::from_f32(v).to_bits())
-                    .collect();
+                let hp = gpu.half_precision();
+                let bits: Vec<u16> = latents.iter().map(|&v| hp.f32_to_bits(v)).collect();
                 let mut lat_dev = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), bits.len())?;
                 lat_dev.upload(&bits)?;
                 let (mut cs, _) = gpu_model.trace_forward_bwd(
                     &mut gpu, &ctx_ids, b, t, &lat_dev, m, &targets, 0.0, true, 1.0,
                 )?;
                 append_cuda_grads(&mut cs, &gpu_model.params())?;
-                (format!("cuda:{ordinal}(bf16)"), cs)
+                (format!("cuda:{ordinal}({})", hp.name()), cs)
             }
             #[cfg(not(feature = "cuda"))]
             {

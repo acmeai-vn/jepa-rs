@@ -189,7 +189,7 @@ extern "C" __global__ void grad_clip_scale_kernel(
 // `param_bf16` may be nullptr when `write_bf16 == 0`.
 extern "C" __global__ void adamw_step_and_cast_bf16_kernel(
     float* __restrict__ param_f32,
-    __nv_bfloat16* __restrict__ param_bf16,
+    jepa_f16_t* __restrict__ param_bf16,
     const float* __restrict__ grad_f32,
     float* __restrict__ m_f32,
     float* __restrict__ v_f32,
@@ -247,7 +247,7 @@ extern "C" __global__ void adamw_step_and_cast_bf16_kernel(
 extern "C" __global__ void ema_update_kernel(
     const float* __restrict__ online_f32,
     float* __restrict__ target_f32,
-    __nv_bfloat16* __restrict__ target_bf16,
+    jepa_f16_t* __restrict__ target_bf16,
     uint64_t n,
     float momentum,
     int write_bf16
@@ -281,7 +281,7 @@ extern "C" __global__ void ema_update_kernel(
 extern "C" __global__ void f32_to_bf16_kernel(
     const float* __restrict__ src,
     uint64_t n,
-    __nv_bfloat16* __restrict__ dst
+    jepa_f16_t* __restrict__ dst
 ) {
     if (n == 0u) {
         return;
@@ -295,7 +295,7 @@ extern "C" __global__ void f32_to_bf16_kernel(
 }
 
 extern "C" __global__ void bf16_to_f32_kernel(
-    const __nv_bfloat16* __restrict__ src,
+    const jepa_f16_t* __restrict__ src,
     uint64_t n,
     float* __restrict__ dst
 ) {
@@ -312,10 +312,10 @@ extern "C" __global__ void bf16_to_f32_kernel(
 
 // out = a + b (aliasing `out == a` or `out == b` is allowed).
 extern "C" __global__ void add_bf16_kernel(
-    const __nv_bfloat16* a,
-    const __nv_bfloat16* b,
+    const jepa_f16_t* a,
+    const jepa_f16_t* b,
     uint64_t n,
-    __nv_bfloat16* out
+    jepa_f16_t* out
 ) {
     if (n == 0u) {
         return;
@@ -330,11 +330,11 @@ extern "C" __global__ void add_bf16_kernel(
 
 // out_bf16 = a_bf16 + scale * b_f32 (aliasing `out == a` is allowed).
 extern "C" __global__ void add_scaled_f32_to_bf16_kernel(
-    const __nv_bfloat16* a,
+    const jepa_f16_t* a,
     const float* __restrict__ b,
     float scale,
     uint64_t n,
-    __nv_bfloat16* out
+    jepa_f16_t* out
 ) {
     if (n == 0u) {
         return;
@@ -367,12 +367,12 @@ extern "C" __global__ void add_scaled_f32_kernel(
 
 // Transpose [B, T, H*hd] -> [B, H, T, hd] (BF16).
 extern "C" __global__ void bshd_to_bhsd_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src,
+    const jepa_f16_t* __restrict__ src,
     int b,
     int t,
     int h,
     int hd,
-    __nv_bfloat16* __restrict__ dst
+    jepa_f16_t* __restrict__ dst
 ) {
     if (b <= 0 || t <= 0 || h <= 0 || hd <= 0) {
         return;
@@ -402,12 +402,12 @@ extern "C" __global__ void bshd_to_bhsd_bf16_kernel(
 
 // Transpose [B, H, T, hd] -> [B, T, H*hd] (BF16).
 extern "C" __global__ void bhsd_to_bshd_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src,
+    const jepa_f16_t* __restrict__ src,
     int b,
     int h,
     int t,
     int hd,
-    __nv_bfloat16* __restrict__ dst
+    jepa_f16_t* __restrict__ dst
 ) {
     if (b <= 0 || h <= 0 || t <= 0 || hd <= 0) {
         return;
@@ -446,7 +446,7 @@ extern "C" __global__ void bhsd_f32_to_bshd_bf16_kernel(
     int valid_len,
     int hd,
     const int32_t* __restrict__ row_lens,
-    __nv_bfloat16* __restrict__ dst
+    jepa_f16_t* __restrict__ dst
 ) {
     if (b <= 0 || h <= 0 || cache_cap <= 0 || valid_len <= 0 || hd <= 0) {
         return;
@@ -461,7 +461,7 @@ extern "C" __global__ void bhsd_f32_to_bshd_bf16_kernel(
     const size_t u_vlen = static_cast<size_t>(valid_len);
     const size_t u_hd = static_cast<size_t>(hd);
     const size_t h_hd = u_h * u_hd;
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (; idx < total; idx += stride) {
         const size_t di = idx % u_hd;
@@ -548,12 +548,12 @@ extern "C" __global__ void accumulate_kv_prefix_f32_kernel(
 
 // Extracts z_cur[bi, j] = p_prefix[bi, t0s[bi] - 1, j] (BF16).
 extern "C" __global__ void gather_prefix_last_bf16_kernel(
-    const __nv_bfloat16* __restrict__ p_prefix,
+    const jepa_f16_t* __restrict__ p_prefix,
     const int32_t* __restrict__ t0s,
     int b,
     int t_max,
     int d,
-    __nv_bfloat16* __restrict__ z_cur
+    jepa_f16_t* __restrict__ z_cur
 ) {
     if (b <= 0 || t_max <= 0 || d <= 0) {
         return;
@@ -564,7 +564,7 @@ extern "C" __global__ void gather_prefix_last_bf16_kernel(
                  static_cast<size_t>(threadIdx.x);
     const size_t u_d = static_cast<size_t>(d);
     const size_t u_t = static_cast<size_t>(t_max);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (; idx < total; idx += stride) {
         const size_t bi = idx / u_d;
@@ -581,12 +581,12 @@ extern "C" __global__ void gather_prefix_last_bf16_kernel(
 
 // Routes d_p_prefix[bi, t0s[bi] - 1, j] += d_z_cur[bi, j] in FP32 -> BF16.
 extern "C" __global__ void scatter_add_prefix_last_bf16_kernel(
-    const __nv_bfloat16* __restrict__ d_z_cur,
+    const jepa_f16_t* __restrict__ d_z_cur,
     const int32_t* __restrict__ t0s,
     int b,
     int t_max,
     int d,
-    __nv_bfloat16* __restrict__ d_p_prefix
+    jepa_f16_t* __restrict__ d_p_prefix
 ) {
     if (b <= 0 || t_max <= 0 || d <= 0) {
         return;
@@ -618,7 +618,7 @@ extern "C" __global__ void scatter_add_prefix_last_bf16_kernel(
 // Zeros x[idx, 0..d] for dropped positions (and optionally records drop_mask_out[idx] = 1/0).
 // Re-invoking with the same (seed, step, offset) masks backward d_x identically.
 extern "C" __global__ void context_dropout_bf16_kernel(
-    __nv_bfloat16* __restrict__ x,
+    jepa_f16_t* __restrict__ x,
     const uint8_t* __restrict__ prompt_mask,
     const int32_t* __restrict__ targets,
     uint8_t* __restrict__ drop_mask_out,
@@ -635,7 +635,7 @@ extern "C" __global__ void context_dropout_bf16_kernel(
     }
     const int q_rows = b * t;
     const size_t u_d = static_cast<size_t>(d);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (int idx = static_cast<int>(blockIdx.x); idx < q_rows; idx += static_cast<int>(gridDim.x)) {
         const int bi = idx / t;
@@ -673,12 +673,12 @@ extern "C" __global__ void context_dropout_bf16_kernel(
 
 // Packs [z_mid, p_rollout] each [B, M, D] into [B, 2*M, D] (BF16).
 extern "C" __global__ void pack_multilayer_bf16_kernel(
-    const __nv_bfloat16* __restrict__ z_mid,
-    const __nv_bfloat16* __restrict__ p_rollout,
+    const jepa_f16_t* __restrict__ z_mid,
+    const jepa_f16_t* __restrict__ p_rollout,
     int b,
     int m_steps,
     int d,
-    __nv_bfloat16* __restrict__ out
+    jepa_f16_t* __restrict__ out
 ) {
     if (b <= 0 || m_steps <= 0 || d <= 0) {
         return;
@@ -739,7 +739,7 @@ extern "C" __global__ void gather_kv_pos_f32_to_bf16_kernel(
     int h,
     int cache_cap,
     int hd,
-    __nv_bfloat16* __restrict__ out
+    jepa_f16_t* __restrict__ out
 ) {
     if (b <= 0 || h <= 0 || cache_cap <= 0 || hd <= 0) {
         return;
@@ -751,7 +751,7 @@ extern "C" __global__ void gather_kv_pos_f32_to_bf16_kernel(
     const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
     size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                  static_cast<size_t>(threadIdx.x);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (; idx < total; idx += stride) {
         const size_t di = idx % u_hd;
@@ -771,7 +771,7 @@ extern "C" __global__ void gather_kv_pos_f32_to_bf16_kernel(
 
 // Zeros x[bi, ti, di] for ti >= clamp(lens[bi], 0, t_max) (BF16 [B, t_max, D]).
 extern "C" __global__ void mask_prefix_rows_bf16_kernel(
-    __nv_bfloat16* __restrict__ x,
+    jepa_f16_t* __restrict__ x,
     const int32_t* __restrict__ lens,
     int b,
     int t_max,
@@ -786,7 +786,7 @@ extern "C" __global__ void mask_prefix_rows_bf16_kernel(
     const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
     size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                  static_cast<size_t>(threadIdx.x);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (; idx < total; idx += stride) {
         const size_t bt = idx / u_d;
@@ -807,7 +807,7 @@ extern "C" __global__ void mask_prefix_rows_bf16_kernel(
 
 // Zeros x[bi, di] where active[bi] == 0 (BF16 [B, D]).
 extern "C" __global__ void mask_active_rows_bf16_kernel(
-    __nv_bfloat16* __restrict__ x,
+    jepa_f16_t* __restrict__ x,
     const int32_t* __restrict__ active,
     int b,
     int d
@@ -820,7 +820,7 @@ extern "C" __global__ void mask_active_rows_bf16_kernel(
     const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
     size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                  static_cast<size_t>(threadIdx.x);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (; idx < total; idx += stride) {
         const size_t bi = idx / u_d;
@@ -856,10 +856,10 @@ extern "C" __global__ void mask_active_rows_f32_kernel(
 
 // dst[i] = bf16(f32(src[i]) * (*alpha_ptr)). Aliasing `dst == src` is allowed.
 extern "C" __global__ void scale_by_f32_ptr_bf16_kernel(
-    const __nv_bfloat16* src,
+    const jepa_f16_t* src,
     const float* __restrict__ alpha_ptr,
     uint64_t n,
-    __nv_bfloat16* dst
+    jepa_f16_t* dst
 ) {
     if (n == 0u) {
         return;
@@ -876,8 +876,8 @@ extern "C" __global__ void scale_by_f32_ptr_bf16_kernel(
 // Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(double) (256 bytes).
 // Accumulates dot(a, b) in FP64 into FP32 `*out` via atomicAdd (+=).
 extern "C" __global__ void dot_bf16_accum_f32_kernel(
-    const __nv_bfloat16* __restrict__ a,
-    const __nv_bfloat16* __restrict__ b,
+    const jepa_f16_t* __restrict__ a,
+    const jepa_f16_t* __restrict__ b,
     uint64_t n,
     float* __restrict__ out
 ) {
@@ -902,13 +902,13 @@ extern "C" __global__ void dot_bf16_accum_f32_kernel(
 
 // Writes dst_rollout[bi, step_idx, di] = active[bi] ? src_step[bi, di] : 0 (BF16).
 extern "C" __global__ void scatter_rollout_step_bf16_kernel(
-    const __nv_bfloat16* __restrict__ src_step,
+    const jepa_f16_t* __restrict__ src_step,
     const int32_t* __restrict__ active,
     int b,
     int max_steps,
     int step_idx,
     int d,
-    __nv_bfloat16* __restrict__ dst_rollout
+    jepa_f16_t* __restrict__ dst_rollout
 ) {
     if (b <= 0 || max_steps <= 0 || step_idx < 0 || step_idx >= max_steps || d <= 0) {
         return;
@@ -920,7 +920,7 @@ extern "C" __global__ void scatter_rollout_step_bf16_kernel(
     const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
     size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                  static_cast<size_t>(threadIdx.x);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (; idx < total; idx += stride) {
         const size_t bi = idx / u_d;
@@ -938,7 +938,7 @@ extern "C" __global__ void gather_add_rollout_step_f32_to_bf16_kernel(
     int max_steps,
     int step_idx,
     int d,
-    __nv_bfloat16* __restrict__ dst_step
+    jepa_f16_t* __restrict__ dst_step
 ) {
     if (b <= 0 || max_steps <= 0 || step_idx < 0 || step_idx >= max_steps || d <= 0) {
         return;
@@ -950,7 +950,7 @@ extern "C" __global__ void gather_add_rollout_step_f32_to_bf16_kernel(
     const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
     size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
                  static_cast<size_t>(threadIdx.x);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (; idx < total; idx += stride) {
         const size_t bi = idx / u_d;
@@ -967,7 +967,7 @@ extern "C" __global__ void gather_add_rollout_step_f32_to_bf16_kernel(
 // Copies shifted target rows from BF16 z_target [B, t_max, D] to FP32 tgt_out [B, out_steps, D]:
 // tgt_out[bi, s, di] = f32(z_target[bi, offsets[bi] + s, di]) for s < lens[bi] (else 0.0f).
 extern "C" __global__ void build_shifted_targets_f32_kernel(
-    const __nv_bfloat16* __restrict__ z_target,
+    const jepa_f16_t* __restrict__ z_target,
     const int32_t* __restrict__ offsets,
     const int32_t* __restrict__ lens,
     int b,
@@ -1009,8 +1009,8 @@ extern "C" __global__ void build_shifted_targets_f32_kernel(
 // Adds pre-L2 radial gradient into BF16 d_sum:
 //   d_sum[r, j] = bf16(f32(d_sum[r, j]) + (r_norm > 0 ? (d_l2[r * d_l2_stride + d_l2_offset] / r_norm) * f32(sum_zh[r, j]) : 0))
 extern "C" __global__ void add_radial_grad_bf16_kernel(
-    __nv_bfloat16* __restrict__ d_sum,
-    const __nv_bfloat16* __restrict__ sum_zh,
+    jepa_f16_t* __restrict__ d_sum,
+    const jepa_f16_t* __restrict__ sum_zh,
     const float* __restrict__ l2_norm,
     const float* __restrict__ d_l2_norm,
     int rows,
@@ -1111,7 +1111,7 @@ extern "C" __global__ void muon_scale_to_bf16_kernel(
     const float* __restrict__ h_f32,
     const float* __restrict__ h_norm_sq_ptr,
     uint64_t n,
-    __nv_bfloat16* __restrict__ x0_bf16
+    jepa_f16_t* __restrict__ x0_bf16
 ) {
     if (n == 0u) {
         return;
@@ -1119,7 +1119,7 @@ extern "C" __global__ void muon_scale_to_bf16_kernel(
     const double raw_sq = static_cast<double>(*h_norm_sq_ptr);
     const bool valid = (raw_sq > 0.0) && isfinite(raw_sq);
     const double inv_norm = valid ? (1.0 / (sqrt(raw_sq) + 1e-7)) : 0.0;
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
                          static_cast<uint64_t>(threadIdx.x);
@@ -1137,7 +1137,7 @@ extern "C" __global__ void muon_scale_to_bf16_kernel(
 // Accumulates ||x_bf16||_F^2 into norm_sq_out via atomicAdd (+=).
 // Caller must zero norm_sq_out before launching.
 extern "C" __global__ void bf16_norm_sq_kernel(
-    const __nv_bfloat16* __restrict__ x_bf16,
+    const jepa_f16_t* __restrict__ x_bf16,
     uint64_t n,
     float* __restrict__ norm_sq_out
 ) {
@@ -1165,8 +1165,8 @@ extern "C" __global__ void bf16_norm_sq_kernel(
 // `w_norm_sq_ptr` is populated by reusing `global_grad_norm_sq_kernel` on `param_f32`.
 extern "C" __global__ void asm_muon_update_and_cast_bf16_kernel(
     float* __restrict__ param_f32,
-    __nv_bfloat16* __restrict__ param_bf16,
-    const __nv_bfloat16* __restrict__ y_bf16,
+    jepa_f16_t* __restrict__ param_bf16,
+    const jepa_f16_t* __restrict__ y_bf16,
     uint64_t n,
     const float* __restrict__ w_norm_sq_ptr,
     const float* __restrict__ y_norm_sq_ptr,
@@ -1201,5 +1201,19 @@ extern "C" __global__ void asm_muon_update_and_cast_bf16_kernel(
         if (do_bf16) {
             param_bf16[i] = jepa_f32_to_bf16(p_new);
         }
+    }
+}
+
+// In-place FP32 scaling for single-pass DynamicGradScaler unscale + clip.
+extern "C" __global__ void scale_f32_inplace_kernel(
+    float* __restrict__ data,
+    uint64_t n,
+    float scale
+) {
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                         static_cast<uint64_t>(threadIdx.x);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t i = tid; i < n; i += stride) {
+        data[i] *= scale;
     }
 }

@@ -19,9 +19,9 @@ namespace {
 
 template <int BLOCK_N, int MAX_HD>
 __device__ void flash_attn_prefill_fwd_tiled(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
     int bi,
     int hi,
     int t,
@@ -30,7 +30,7 @@ __device__ void flash_attn_prefill_fwd_tiled(
     int vlen,
     int is_causal,
     float scale,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ lse,
     float* smem
 ) {
@@ -47,7 +47,7 @@ __device__ void flash_attn_prefill_fwd_tiled(
     const size_t bh_base = JEPA_IDX_BHSD(bi, hi, 0, 0, h, t, hd);
     const size_t lse_bh_base = (static_cast<size_t>(bi) * static_cast<size_t>(h) +
                                 static_cast<size_t>(hi)) * static_cast<size_t>(t);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     // Uniform fast path when entire query tile is padding.
     if (q_block_start >= vlen) {
@@ -208,9 +208,9 @@ __device__ void flash_attn_prefill_fwd_tiled(
 }
 
 __device__ void flash_attn_prefill_fwd_fallback(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
     int bi,
     int hi,
     int t,
@@ -219,7 +219,7 @@ __device__ void flash_attn_prefill_fwd_fallback(
     int vlen,
     int is_causal,
     float scale,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ lse
 ) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -231,7 +231,7 @@ __device__ void flash_attn_prefill_fwd_fallback(
     const size_t bh_base = JEPA_IDX_BHSD(bi, hi, 0, 0, h, t, hd);
     const size_t lse_bh_base = (static_cast<size_t>(bi) * static_cast<size_t>(h) +
                                 static_cast<size_t>(hi)) * static_cast<size_t>(t);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (int gq = q_block_start + warp_id; gq < q_end; gq += JEPA_FA_NUM_WARPS) {
         const size_t q_off = bh_base + static_cast<size_t>(gq) * static_cast<size_t>(hd);
@@ -291,11 +291,11 @@ __device__ void flash_attn_prefill_fwd_fallback(
 
 template <int BLOCK_N, int MAX_HD>
 __device__ void flash_attn_prefill_bwd_tiled(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const __nv_bfloat16* __restrict__ out,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
+    const jepa_f16_t* __restrict__ out,
     const float* __restrict__ lse,
     int bi,
     int hi,
@@ -306,7 +306,7 @@ __device__ void flash_attn_prefill_bwd_tiled(
     int is_causal,
     int dk_dv_seq_stride,
     float scale,
-    __nv_bfloat16* __restrict__ d_q,
+    jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v,
     float* smem
@@ -327,7 +327,7 @@ __device__ void flash_attn_prefill_bwd_tiled(
     const size_t dkv_bh_base = JEPA_IDX_BHSD(bi, hi, 0, 0, h, dk_dv_seq_stride, hd);
     const size_t lse_bh_base = (static_cast<size_t>(bi) * static_cast<size_t>(h) +
                                 static_cast<size_t>(hi)) * static_cast<size_t>(t);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     if (q_block_start >= vlen) {
         const int q_end = min(q_block_start + JEPA_FA_BLOCK_M, t);
@@ -501,11 +501,11 @@ __device__ void flash_attn_prefill_bwd_tiled(
 }
 
 __device__ void flash_attn_prefill_bwd_fallback(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const __nv_bfloat16* __restrict__ out,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
+    const jepa_f16_t* __restrict__ out,
     const float* __restrict__ lse,
     int bi,
     int hi,
@@ -516,7 +516,7 @@ __device__ void flash_attn_prefill_bwd_fallback(
     int is_causal,
     int dk_dv_seq_stride,
     float scale,
-    __nv_bfloat16* __restrict__ d_q,
+    jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v
 ) {
@@ -530,7 +530,7 @@ __device__ void flash_attn_prefill_bwd_fallback(
     const size_t dkv_bh_base = JEPA_IDX_BHSD(bi, hi, 0, 0, h, dk_dv_seq_stride, hd);
     const size_t lse_bh_base = (static_cast<size_t>(bi) * static_cast<size_t>(h) +
                                 static_cast<size_t>(hi)) * static_cast<size_t>(t);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (int gq = q_block_start + warp_id; gq < q_end; gq += JEPA_FA_NUM_WARPS) {
         const size_t q_off = bh_base + static_cast<size_t>(gq) * static_cast<size_t>(hd);
@@ -613,9 +613,9 @@ __device__ void flash_attn_prefill_bwd_fallback(
 // `k_cache`, `v_cache` (BF16 [B, H, cache_cap, hd]): optional; when both non-null,
 // writes valid K/V [0..valid_len] and zeros [valid_len..t].
 extern "C" __global__ void flash_attn_prefill_fwd_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
     int b,
     int t,
     int h,
@@ -623,10 +623,10 @@ extern "C" __global__ void flash_attn_prefill_fwd_kernel(
     int is_causal,
     const int* __restrict__ valid_lens,
     int cache_cap,
-    __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache,
+    jepa_f16_t* __restrict__ k_cache,
+    jepa_f16_t* __restrict__ v_cache,
     float scale,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ lse
 ) {
     if (b <= 0 || t <= 0 || h <= 0 || hd <= 0) {
@@ -650,7 +650,7 @@ extern "C" __global__ void flash_attn_prefill_fwd_kernel(
             const int count = (q_end - q_block_start) * hd;
             const size_t src_bh = JEPA_IDX_BHSD(bi, hi, 0, 0, h, t, hd);
             const size_t dst_bh = JEPA_IDX_BHSD(bi, hi, 0, 0, h, cache_cap, hd);
-            const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+            const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
             for (int idx = static_cast<int>(threadIdx.x); idx < count; idx += static_cast<int>(blockDim.x)) {
                 const int row_local = idx / hd;
                 const int d = idx - row_local * hd;
@@ -690,11 +690,11 @@ extern "C" __global__ void flash_attn_prefill_fwd_kernel(
 // `d_k`, `d_v` (FP32 [B, H, dk_dv_seq_stride, hd]) are accumulated (+= via atomicAdd).
 // Pass dk_dv_seq_stride == t for packed tensors or cache_cap for StaticKvArena slices.
 extern "C" __global__ void flash_attn_prefill_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const __nv_bfloat16* __restrict__ out,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
+    const jepa_f16_t* __restrict__ out,
     const float* __restrict__ lse,
     int b,
     int t,
@@ -704,7 +704,7 @@ extern "C" __global__ void flash_attn_prefill_bwd_kernel(
     const int* __restrict__ valid_lens,
     int dk_dv_seq_stride,
     float scale,
-    __nv_bfloat16* __restrict__ d_q,
+    jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v
 ) {
@@ -745,11 +745,11 @@ extern "C" __global__ void flash_attn_prefill_bwd_kernel(
 //   `partial_lse [B, H, num_splits]` (FP32), merged by flash_attn_step_fwd_reduce_kernel.
 // - `active` (const int [B]): optional; active[b] == 0 skips cache write and emits 0 / -inf.
 extern "C" __global__ void flash_attn_step_fwd_kernel(
-    const __nv_bfloat16* __restrict__ q_step,
-    const __nv_bfloat16* __restrict__ k_step,
-    const __nv_bfloat16* __restrict__ v_step,
-    __nv_bfloat16* __restrict__ k_cache,
-    __nv_bfloat16* __restrict__ v_cache,
+    const jepa_f16_t* __restrict__ q_step,
+    const jepa_f16_t* __restrict__ k_step,
+    const jepa_f16_t* __restrict__ v_step,
+    jepa_f16_t* __restrict__ k_cache,
+    jepa_f16_t* __restrict__ v_cache,
     const int* __restrict__ pos_offsets,
     const int* __restrict__ active,
     int b,
@@ -758,7 +758,7 @@ extern "C" __global__ void flash_attn_step_fwd_kernel(
     int hd,
     int num_splits,
     float scale,
-    __nv_bfloat16* __restrict__ out_step,
+    jepa_f16_t* __restrict__ out_step,
     float* __restrict__ lse_step,
     float* __restrict__ partial_out,
     float* __restrict__ partial_lse
@@ -783,7 +783,7 @@ extern "C" __global__ void flash_attn_step_fwd_kernel(
 
     const size_t bh = static_cast<size_t>(bi) * static_cast<size_t>(h) + static_cast<size_t>(hi);
     const size_t q_off = bh * static_cast<size_t>(hd);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     if (!is_active || !valid_pos) {
         if (num_splits == 1) {
@@ -992,7 +992,7 @@ extern "C" __global__ void flash_attn_step_fwd_reduce_kernel(
     int h,
     int hd,
     int num_splits,
-    __nv_bfloat16* __restrict__ out_step,
+    jepa_f16_t* __restrict__ out_step,
     float* __restrict__ lse_step
 ) {
     if (b <= 0 || h <= 0 || hd <= 0 || num_splits <= 0) {
@@ -1006,7 +1006,7 @@ extern "C" __global__ void flash_attn_step_fwd_reduce_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const size_t bh = static_cast<size_t>(bi) * static_cast<size_t>(h) + static_cast<size_t>(hi);
     const size_t out_off = bh * static_cast<size_t>(hd);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     if (active != nullptr && active[bi] == 0) {
         for (int d = tid; d < hd; d += static_cast<int>(blockDim.x)) {
@@ -1071,11 +1071,11 @@ extern "C" __global__ void flash_attn_step_fwd_reduce_kernel(
 //   flash_attn_step_bwd_reduce_kernel.
 // - Inactive rows (active[b] == 0) leave d_k_cache/d_v_cache untouched and emit 0.
 extern "C" __global__ void flash_attn_step_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out_step,
-    const __nv_bfloat16* __restrict__ q_step,
-    const __nv_bfloat16* __restrict__ k_cache,
-    const __nv_bfloat16* __restrict__ v_cache,
-    const __nv_bfloat16* __restrict__ out_step,
+    const jepa_f16_t* __restrict__ d_out_step,
+    const jepa_f16_t* __restrict__ q_step,
+    const jepa_f16_t* __restrict__ k_cache,
+    const jepa_f16_t* __restrict__ v_cache,
+    const jepa_f16_t* __restrict__ out_step,
     const float* __restrict__ lse_step,
     const int* __restrict__ pos_offsets,
     const int* __restrict__ active,
@@ -1085,7 +1085,7 @@ extern "C" __global__ void flash_attn_step_bwd_kernel(
     int hd,
     int num_splits,
     float scale,
-    __nv_bfloat16* __restrict__ d_q_step,
+    jepa_f16_t* __restrict__ d_q_step,
     float* __restrict__ d_q_partial,
     float* __restrict__ d_k_cache,
     float* __restrict__ d_v_cache
@@ -1106,7 +1106,7 @@ extern "C" __global__ void flash_attn_step_bwd_kernel(
 
     const size_t bh = static_cast<size_t>(bi) * static_cast<size_t>(h) + static_cast<size_t>(hi);
     const size_t q_off = bh * static_cast<size_t>(hd);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     const bool is_active = (active == nullptr) || (active[bi] != 0);
     const int pos = pos_offsets[bi];
@@ -1265,7 +1265,7 @@ extern "C" __global__ void flash_attn_step_bwd_reduce_kernel(
     int h,
     int hd,
     int num_splits,
-    __nv_bfloat16* __restrict__ d_q_step
+    jepa_f16_t* __restrict__ d_q_step
 ) {
     if (b <= 0 || h <= 0 || hd <= 0 || num_splits <= 0) {
         return;
@@ -1278,7 +1278,7 @@ extern "C" __global__ void flash_attn_step_bwd_reduce_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const size_t bh = static_cast<size_t>(bi) * static_cast<size_t>(h) + static_cast<size_t>(hi);
     const size_t out_off = bh * static_cast<size_t>(hd);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     if (active != nullptr && active[bi] == 0) {
         for (int d = tid; d < hd; d += static_cast<int>(blockDim.x)) {

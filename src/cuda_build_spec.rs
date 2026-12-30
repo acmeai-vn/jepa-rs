@@ -10,11 +10,25 @@ pub const EXPECTED_KERNEL_STEMS: [&str; 6] = [
     "optim_ema",
 ];
 
+/// Minimum supported SM version (Turing `sm_75` using FP16 Tensor Cores + FP32 accumulate).
+pub const MIN_SUPPORTED_SM: u32 = 75;
+
+/// Minimum SM version with native BF16 Tensor Cores (Ampere `sm_80`).
+pub const MIN_BF16_SM: u32 = 80;
+
 /// Default target SM architectures intersected with `nvcc --list-gpu-code`.
-pub const CANDIDATE_DEFAULT_SMS: [u32; 6] = [80, 86, 89, 90, 100, 120];
+pub const CANDIDATE_DEFAULT_SMS: [u32; 7] = [75, 80, 86, 89, 90, 100, 120];
 
 /// Fallback SM architectures used when `nvcc --list-gpu-code` is unavailable.
-pub const FALLBACK_DEFAULT_SMS: [u32; 4] = [80, 86, 89, 90];
+pub const FALLBACK_DEFAULT_SMS: [u32; 5] = [75, 80, 86, 89, 90];
+
+/// Dual-precision `nvcc` compilation plan separating Turing FP16 (`sm_75..79`)
+/// from Ampere+ BF16 (`sm_80+`) fatbins built from the same `.cu` sources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CudaBuildPlan {
+    pub bf16_flags: Vec<String>,
+    pub fp16_flags: Vec<String>,
+}
 
 /// Parses `nvcc --list-gpu-code` output into sorted, deduplicated base SM versions.
 ///
@@ -38,26 +52,41 @@ pub fn parse_nvcc_list_gpu_code(stdout: &str) -> Vec<u32> {
     sms
 }
 
-/// Resolves `nvcc` architecture flags from `JEPA_CUDA_ARCHS` and optional toolkit SM support.
+/// Resolves dual-precision `nvcc` flags from `JEPA_CUDA_ARCHS`, optional toolkit SM support,
+/// and optional detected `native_sm` (used when `JEPA_CUDA_ARCHS=native`).
 ///
-/// When `archs_env` is `None`, intersects [`CANDIDATE_DEFAULT_SMS`] with `supported_sms`,
-/// falling back to [`FALLBACK_DEFAULT_SMS`] only if `supported_sms` is `None` or empty.
-/// Returns `Err` if `supported_sms` is non-empty with no `sm_80+` targets, or if
-/// `archs_env` contains empty, malformed, or pre-Ampere (`< 80`) entries.
-pub fn resolve_cuda_arch_flags(
+/// SMs in `75..80` (Turing, e.g. Tesla T4 `sm_75`) compile with `-DJEPA_USE_FP16=1` into
+/// `*_fp16.fatbin`; SMs `>= 80` compile with native BF16 into `*.fatbin`.
+pub fn resolve_cuda_build_plan(
     archs_env: Option<&str>,
     supported_sms: Option<&[u32]>,
-) -> std::result::Result<Vec<String>, String> {
+    native_sm: Option<u32>,
+) -> std::result::Result<CudaBuildPlan, String> {
     if let Some(raw) = archs_env {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(
-                "JEPA_CUDA_ARCHS cannot be empty; expected \"native\" or comma-separated SM versions >= 80"
+                "JEPA_CUDA_ARCHS cannot be empty; expected \"native\" or comma-separated SM versions >= 75"
                     .to_string(),
             );
         }
         if trimmed.eq_ignore_ascii_case("native") {
-            return Ok(vec!["-arch=native".to_string()]);
+            let native_flag = vec!["-arch=native".to_string()];
+            return Ok(match native_sm {
+                Some(sm) if (MIN_SUPPORTED_SM..MIN_BF16_SM).contains(&sm) => CudaBuildPlan {
+                    bf16_flags: Vec::new(),
+                    fp16_flags: native_flag,
+                },
+                Some(sm) if sm < MIN_SUPPORTED_SM => {
+                    return Err(format!(
+                        "detected native CUDA architecture sm_{sm} is unsupported (minimum is sm_75 / Turing)"
+                    ));
+                }
+                _ => CudaBuildPlan {
+                    bf16_flags: native_flag,
+                    fp16_flags: Vec::new(),
+                },
+            });
         }
 
         let mut sms = Vec::new();
@@ -80,16 +109,16 @@ pub fn resolve_cuda_arch_flags(
             let sm = digits.parse::<u32>().map_err(|err| {
                 format!("invalid CUDA architecture {token:?} in JEPA_CUDA_ARCHS={raw:?}: {err}")
             })?;
-            if sm < 80 {
+            if sm < MIN_SUPPORTED_SM {
                 return Err(format!(
-                    "CUDA architecture sm_{sm} is unsupported (minimum is sm_80 / Ampere)"
+                    "CUDA architecture sm_{sm} is unsupported (minimum is sm_75 / Turing)"
                 ));
             }
             sms.push(sm);
         }
         sms.sort_unstable();
         sms.dedup();
-        return Ok(format_gencode_flags(&sms));
+        return Ok(partition_sms_into_plan(&sms));
     }
 
     let sms: Vec<u32> = match supported_sms {
@@ -101,7 +130,7 @@ pub fn resolve_cuda_arch_flags(
                 .collect();
             if filtered.is_empty() {
                 return Err(
-                    "nvcc reports no supported sm_80+ architectures from candidate set [80, 86, 89, 90, 100, 120]"
+                    "nvcc reports no supported sm_75+ architectures from candidate set [75, 80, 86, 89, 90, 100, 120]"
                         .to_string(),
                 );
             }
@@ -110,7 +139,46 @@ pub fn resolve_cuda_arch_flags(
         _ => FALLBACK_DEFAULT_SMS.to_vec(),
     };
 
-    Ok(format_gencode_flags(&sms))
+    Ok(partition_sms_into_plan(&sms))
+}
+
+fn partition_sms_into_plan(sms: &[u32]) -> CudaBuildPlan {
+    let fp16_sms: Vec<u32> = sms
+        .iter()
+        .copied()
+        .filter(|&sm| (MIN_SUPPORTED_SM..MIN_BF16_SM).contains(&sm))
+        .collect();
+    let bf16_sms: Vec<u32> = sms
+        .iter()
+        .copied()
+        .filter(|&sm| sm >= MIN_BF16_SM)
+        .collect();
+    CudaBuildPlan {
+        fp16_flags: if fp16_sms.is_empty() {
+            Vec::new()
+        } else {
+            format_gencode_flags(&fp16_sms)
+        },
+        bf16_flags: if bf16_sms.is_empty() {
+            Vec::new()
+        } else {
+            format_gencode_flags(&bf16_sms)
+        },
+    }
+}
+
+/// Resolves combined `nvcc` architecture flags (convenience wrapper over [`resolve_cuda_build_plan`]).
+#[allow(dead_code)]
+pub fn resolve_cuda_arch_flags(
+    archs_env: Option<&str>,
+    supported_sms: Option<&[u32]>,
+) -> std::result::Result<Vec<String>, String> {
+    let plan = resolve_cuda_build_plan(archs_env, supported_sms, None)?;
+    if !plan.bf16_flags.is_empty() {
+        Ok(plan.bf16_flags)
+    } else {
+        Ok(plan.fp16_flags)
+    }
 }
 
 fn format_gencode_flags(sms: &[u32]) -> Vec<String> {
@@ -133,8 +201,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_fallback_and_blackwell_and_pre_ampere_rejection() {
-        let expected_fallback = vec![
+    fn test_default_fallback_and_blackwell_and_pre_turing_rejection() {
+        let expected_bf16 = vec![
             "-gencode",
             "arch=compute_80,code=sm_80",
             "-gencode",
@@ -144,18 +212,41 @@ mod tests {
             "-gencode",
             "arch=compute_90,code=[sm_90,compute_90]",
         ];
-        assert_eq!(
-            resolve_cuda_arch_flags(None, None).unwrap(),
-            expected_fallback
-        );
+        assert_eq!(resolve_cuda_arch_flags(None, None).unwrap(), expected_bf16);
         assert_eq!(
             resolve_cuda_arch_flags(None, Some(&[])).unwrap(),
-            expected_fallback
+            expected_bf16
         );
 
-        let blackwell = resolve_cuda_arch_flags(None, Some(&[80, 86, 89, 90, 100, 120])).unwrap();
+        let fallback_plan = resolve_cuda_build_plan(None, None, None).unwrap();
         assert_eq!(
-            blackwell,
+            fallback_plan.fp16_flags,
+            vec!["-gencode", "arch=compute_75,code=[sm_75,compute_75]"]
+        );
+
+        let t4_only = resolve_cuda_build_plan(Some("75"), None, None).unwrap();
+        assert!(t4_only.bf16_flags.is_empty());
+        assert_eq!(
+            t4_only.fp16_flags,
+            vec!["-gencode", "arch=compute_75,code=[sm_75,compute_75]"]
+        );
+
+        let native_t4 = resolve_cuda_build_plan(Some("native"), None, Some(75)).unwrap();
+        assert!(native_t4.bf16_flags.is_empty());
+        assert_eq!(native_t4.fp16_flags, vec!["-arch=native"]);
+
+        let native_a100 = resolve_cuda_build_plan(Some("native"), None, Some(80)).unwrap();
+        assert_eq!(native_a100.bf16_flags, vec!["-arch=native"]);
+        assert!(native_a100.fp16_flags.is_empty());
+
+        let blackwell =
+            resolve_cuda_build_plan(None, Some(&[75, 80, 86, 89, 90, 100, 120]), None).unwrap();
+        assert_eq!(
+            blackwell.fp16_flags,
+            vec!["-gencode", "arch=compute_75,code=[sm_75,compute_75]"]
+        );
+        assert_eq!(
+            blackwell.bf16_flags,
             vec![
                 "-gencode",
                 "arch=compute_80,code=sm_80",
@@ -172,6 +263,7 @@ mod tests {
             ]
         );
 
-        assert!(resolve_cuda_arch_flags(None, Some(&[75])).is_err());
+        assert!(resolve_cuda_build_plan(None, Some(&[70]), None).is_err());
+        assert!(resolve_cuda_build_plan(Some("70"), None, None).is_err());
     }
 }

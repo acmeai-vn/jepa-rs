@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use crate::backend::cuda::{CudaBackend, DeviceBuf, GradCheckpointMode, MetricSlot};
+use crate::backend::cuda::{
+    CudaBackend, DeviceBuf, DynamicGradScaler, GradCheckpointMode, MetricSlot,
+};
 use crate::backend::{DeviceSpec, estimate_dual_checkpointing};
 use crate::config::{ExperimentConfig, RegMode};
 use crate::error::{AppError, Result};
@@ -1651,12 +1653,16 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
     let run_val = val_ds.is_some() && args.val_batches > 0;
 
     gpu.metrics.zero_async()?;
+    let mut scaler = DynamicGradScaler::for_precision(gpu.half_precision());
+    let mut ce_acc = 0.0f64;
     let mut steps_since_flush = 0usize;
 
     for step in (start_step + 1)..=total_steps {
         let lr_mult =
             cosine_lr_multiplier(step, total_steps, cfg.train.warmup_steps, P1_MIN_LR_RATIO);
         let cur_lr = cfg.train.lr * (lr_mult as f64);
+        let cur_scale = scaler.scale();
+        let scaled_gs = grad_scale * cur_scale;
 
         model.zero_grad_async()?;
         for _ in 0..grad_accum {
@@ -1667,35 +1673,63 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
                 &y_batch,
                 batch_size,
                 seq_len,
-                grad_scale,
+                scaled_gs,
                 prefill_ckpt,
                 true,
             )?;
         }
 
-        {
+        let stepped = {
             let mut params_mut = model.params_mut();
-            opt.step_all(
+            opt.step_all_scaled(
                 &mut gpu,
                 &mut params_mut,
                 lr_mult,
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
-            )?;
+                cur_scale,
+            )?
+        };
+        if scaler.is_enabled() {
+            let m_host = gpu.metrics.read_host()?;
+            gpu.metrics.zero_async()?;
+            if stepped {
+                ce_acc += (m_host[MetricSlot::CeLoss as usize] as f64) / (cur_scale as f64);
+                steps_since_flush += 1;
+            }
+            scaler.update(stepped);
+        } else {
+            steps_since_flush += 1;
         }
-        steps_since_flush += 1;
 
         let save_now = timer.should_save(step, total_steps);
         let log_now = should_log_step(step, total_steps, args.log_every);
         if save_now || log_now {
-            let m_host = gpu.metrics.read_host()?;
-            gpu.metrics.zero_async()?;
-            let avg_loss =
-                (m_host[MetricSlot::CeLoss as usize] as f64) / (steps_since_flush.max(1) as f64);
+            let denom = steps_since_flush.max(1) as f64;
+            let avg_loss = if scaler.is_enabled() {
+                let l = ce_acc / denom;
+                ce_acc = 0.0;
+                l
+            } else {
+                let m_host = gpu.metrics.read_host()?;
+                gpu.metrics.zero_async()?;
+                (m_host[MetricSlot::CeLoss as usize] as f64) / denom
+            };
+            let had_valid_steps = steps_since_flush > 0;
             steps_since_flush = 0;
 
             if log_now {
-                println!("[phase1] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}");
+                if scaler.is_enabled() {
+                    println!(
+                        "[phase1] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e} fp16_scale={:.0} skip={}",
+                        scaler.scale(),
+                        scaler.skipped_steps()
+                    );
+                } else {
+                    println!(
+                        "[phase1] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}"
+                    );
+                }
             }
             if save_now {
                 let mut state_map = BTreeMap::new();
@@ -1725,7 +1759,8 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
                     insert_f64(&mut state_map, "best_val_loss", best_val_loss);
                     better
                 } else {
-                    let better = avg_loss.is_finite() && avg_loss < best_val_loss;
+                    let better =
+                        had_valid_steps && avg_loss.is_finite() && avg_loss < best_val_loss;
                     if better {
                         best_val_loss = avg_loss;
                     }
@@ -1947,10 +1982,17 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
     };
 
     gpu.metrics.zero_async()?;
+    let mut scaler = DynamicGradScaler::for_precision(gpu.half_precision());
+    let mut pref_acc = 0.0f64;
+    let mut roll_acc = 0.0f64;
+    let mut reg_acc = 0.0f64;
+    let mut align_acc = 0.0f64;
+    let mut infonce_acc = 0.0f64;
     let mut steps_since_flush = 0usize;
     let mut last_probe: Option<(Vec<u32>, usize, usize, Vec<usize>)> = None;
 
     for step in (start_step + 1)..=total_steps {
+        let cur_scale = scaler.scale();
         let lr_mult = if is_warm_resumed && args.rewarmup_steps > 0 {
             warm_resume_lr_multiplier(
                 step,
@@ -1970,6 +2012,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         online.zero_grad_async()?;
         let grad_accum = cfg.train.grad_accum_steps;
         let grad_scale = 1.0 / (grad_accum as f32);
+        let scaled_gs = grad_scale * cur_scale;
 
         for _ in 0..grad_accum {
             let replay_w = if is_phase2b && cfg.train.phase2b_replay_frac > 0.0 {
@@ -2007,7 +2050,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                         b,
                         seq_len,
                         &valid_lens,
-                        grad_scale,
+                        scaled_gs,
                         &mut rng,
                         None,
                         prefill_ckpt,
@@ -2039,7 +2082,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                         &valid_lens,
                         &t0s,
                         &rks,
-                        grad_scale,
+                        scaled_gs,
                         &mut rng,
                         None,
                         prefill_ckpt,
@@ -2079,7 +2122,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                             parallel_rows.len(),
                             t_max,
                             &vlens,
-                            sub_w * grad_scale,
+                            sub_w * scaled_gs,
                             &mut rng,
                             None,
                             prefill_ckpt,
@@ -2105,7 +2148,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                             &vlens,
                             &t0s,
                             &rks,
-                            sub_w * grad_scale,
+                            sub_w * scaled_gs,
                             &mut rng,
                             None,
                             prefill_ckpt,
@@ -2147,7 +2190,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                             &valid_lens,
                             &t0s,
                             &rks,
-                            replay_w * grad_scale,
+                            replay_w * scaled_gs,
                             &mut rng,
                             None,
                             prefill_ckpt,
@@ -2189,7 +2232,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                         &a_padded,
                         a_max,
                         &a_lens,
-                        align_w * grad_scale,
+                        align_w * scaled_gs,
                         &mut rng,
                         None,
                         prefill_ckpt,
@@ -2199,56 +2242,102 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
             }
         }
 
-        // Clip & step optimizer + sync BF16 shadows (0 D2H sync).
-        {
+        // Clip & step optimizer + sync BF16/FP16 shadows (0 D2H sync on BF16).
+        let stepped = {
             let mut params_mut = online.params_mut();
-            opt.step_all(
+            opt.step_all_scaled(
                 &mut gpu,
                 &mut params_mut,
                 lr_mult,
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
-            )?;
-        }
+                cur_scale,
+            )?
+        };
 
-        // EMA update backbone (0 D2H sync).
+        // EMA update backbone (skip if FP16 DynamicGradScaler detected non-finite grads).
         let ema_m = cosine_ema_momentum(
             step,
             total_steps,
             cfg.train.ema_m_start as f32,
             cfg.train.ema_m_end as f32,
         );
-        ema_update_backbone_cuda(&gpu, &online, &mut target, ema_m)?;
-        steps_since_flush += 1;
+        if stepped {
+            ema_update_backbone_cuda(&gpu, &online, &mut target, ema_m)?;
+        }
+        if scaler.is_enabled() {
+            let m_host = gpu.metrics.read_host()?;
+            gpu.metrics.zero_async()?;
+            if stepped {
+                let inv_s = 1.0 / (cur_scale as f64);
+                pref_acc += (m_host[MetricSlot::PrefixLoss as usize] as f64) * inv_s;
+                roll_acc += (m_host[MetricSlot::RolloutLoss as usize] as f64) * inv_s;
+                reg_acc += (m_host[MetricSlot::RegLoss as usize] as f64) * inv_s;
+                align_acc += (m_host[MetricSlot::AlignLoss as usize] as f64) * inv_s;
+                infonce_acc += (m_host[MetricSlot::InfoNceLoss as usize] as f64) * inv_s;
+                steps_since_flush += 1;
+            }
+            scaler.update(stepped);
+        } else {
+            steps_since_flush += 1;
+        }
 
         let save_now = timer.should_save(step, total_steps);
         let log_now = should_log_step(step, total_steps, args.log_every);
         if save_now || log_now {
-            // ONLY D2H metric readback point: log or checkpoint interval.
-            let m_host = gpu.metrics.read_host()?;
-            gpu.metrics.zero_async()?;
             let denom = steps_since_flush.max(1) as f64;
+            let (pref_l, roll_l, reg_l, align_l, infonce_l) = if scaler.is_enabled() {
+                let vals = (
+                    pref_acc / denom,
+                    roll_acc / denom,
+                    reg_acc / denom,
+                    align_acc / denom,
+                    infonce_acc / denom,
+                );
+                pref_acc = 0.0;
+                roll_acc = 0.0;
+                reg_acc = 0.0;
+                align_acc = 0.0;
+                infonce_acc = 0.0;
+                vals
+            } else {
+                // ONLY D2H metric readback point: log or checkpoint interval.
+                let m_host = gpu.metrics.read_host()?;
+                gpu.metrics.zero_async()?;
+                (
+                    (m_host[MetricSlot::PrefixLoss as usize] as f64) / denom,
+                    (m_host[MetricSlot::RolloutLoss as usize] as f64) / denom,
+                    (m_host[MetricSlot::RegLoss as usize] as f64) / denom,
+                    (m_host[MetricSlot::AlignLoss as usize] as f64) / denom,
+                    (m_host[MetricSlot::InfoNceLoss as usize] as f64) / denom,
+                )
+            };
+            let had_valid_steps = steps_since_flush > 0;
             steps_since_flush = 0;
-
-            let pref_l = (m_host[MetricSlot::PrefixLoss as usize] as f64) / denom;
-            let roll_l = (m_host[MetricSlot::RolloutLoss as usize] as f64) / denom;
-            let reg_l = (m_host[MetricSlot::RegLoss as usize] as f64) / denom;
-            let align_l = (m_host[MetricSlot::AlignLoss as usize] as f64) / denom;
-            let infonce_l = (m_host[MetricSlot::InfoNceLoss as usize] as f64) / denom;
             let avg_loss = pref_l + roll_l + reg_l + align_l + infonce_l;
 
             if log_now {
-                println!(
-                    "[phase2/{phase_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}"
-                );
+                if scaler.is_enabled() {
+                    println!(
+                        "[phase2/{phase_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e} fp16_scale={:.0} skip={}",
+                        scaler.scale(),
+                        scaler.skipped_steps()
+                    );
+                } else {
+                    println!(
+                        "[phase2/{phase_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}"
+                    );
+                }
             }
             if save_now {
                 online.sync_to_cpu(&mut online_cpu)?;
                 target.sync_to_cpu(&mut target_cpu)?;
                 let opt_cpu = opt.download_to_cpu_state()?;
 
-                let is_best = avg_loss < best_loss;
-                best_loss = best_loss.min(avg_loss);
+                let is_best = had_valid_steps && avg_loss.is_finite() && avg_loss < best_loss;
+                if is_best {
+                    best_loss = avg_loss;
+                }
                 let mut state_map = BTreeMap::new();
                 insert_str(&mut state_map, "phase", phase_tag);
                 insert_usize(&mut state_map, "step", step);
@@ -2459,12 +2548,16 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
     let grad_scale = 1.0 / (grad_accum as f32);
 
     gpu.metrics.zero_async()?;
+    let mut scaler = DynamicGradScaler::for_precision(gpu.half_precision());
+    let mut ce_acc = 0.0f64;
     let mut steps_since_flush = 0usize;
 
     for step in (start_step + 1)..=total_steps {
         let lr_mult =
             cosine_lr_multiplier(step, total_steps, cfg.train.warmup_steps, MONO_MIN_LR_RATIO);
         let cur_lr = cfg.train.lr * (lr_mult as f64);
+        let cur_scale = scaler.scale();
+        let scaled_gs = grad_scale * cur_scale;
 
         mono.zero_grad_async()?;
         for _ in 0..grad_accum {
@@ -2507,41 +2600,69 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
                 m_steps,
                 &targets,
                 m_steps,
-                grad_scale,
+                scaled_gs,
                 None,
                 true,
             )?;
         }
 
-        {
+        let stepped = {
             let mut params_mut = mono.params_mut();
-            opt.step_all(
+            opt.step_all_scaled(
                 &mut gpu,
                 &mut params_mut,
                 lr_mult,
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
-            )?;
+                cur_scale,
+            )?
+        };
+        if scaler.is_enabled() {
+            let m_host = gpu.metrics.read_host()?;
+            gpu.metrics.zero_async()?;
+            if stepped {
+                ce_acc += (m_host[MetricSlot::CeLoss as usize] as f64) / (cur_scale as f64);
+                steps_since_flush += 1;
+            }
+            scaler.update(stepped);
+        } else {
+            steps_since_flush += 1;
         }
-        steps_since_flush += 1;
 
         let save_now = timer.should_save(step, total_steps);
         let log_now = should_log_step(step, total_steps, args.log_every);
         if save_now || log_now {
-            let m_host = gpu.metrics.read_host()?;
-            gpu.metrics.zero_async()?;
-            let avg_loss =
-                (m_host[MetricSlot::CeLoss as usize] as f64) / (steps_since_flush.max(1) as f64);
+            let denom = steps_since_flush.max(1) as f64;
+            let avg_loss = if scaler.is_enabled() {
+                let l = ce_acc / denom;
+                ce_acc = 0.0;
+                l
+            } else {
+                let m_host = gpu.metrics.read_host()?;
+                gpu.metrics.zero_async()?;
+                (m_host[MetricSlot::CeLoss as usize] as f64) / denom
+            };
+            let had_valid_steps = steps_since_flush > 0;
             steps_since_flush = 0;
 
             if log_now {
-                println!("[mono] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}");
+                if scaler.is_enabled() {
+                    println!(
+                        "[mono] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e} fp16_scale={:.0} skip={}",
+                        scaler.scale(),
+                        scaler.skipped_steps()
+                    );
+                } else {
+                    println!("[mono] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}");
+                }
             }
             if save_now {
                 mono.sync_to_cpu(&mut mono_cpu)?;
                 let opt_cpu = opt.download_to_cpu_state()?;
-                let is_best = avg_loss < best_loss;
-                best_loss = best_loss.min(avg_loss);
+                let is_best = had_valid_steps && avg_loss.is_finite() && avg_loss < best_loss;
+                if is_best {
+                    best_loss = avg_loss;
+                }
                 let mut state_map = BTreeMap::new();
                 insert_str(&mut state_map, "phase", "mono_talker");
                 insert_usize(&mut state_map, "step", step);
@@ -2806,9 +2927,14 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
     let philox_seed = cfg.train.seed;
 
     gpu.metrics.zero_async()?;
+    let mut scaler = DynamicGradScaler::for_precision(gpu.half_precision());
+    let mut ce_acc = 0.0f64;
+    let mut anc_acc = 0.0f64;
     let mut steps_since_flush = 0usize;
 
     for step in (start_step + 1)..=total_steps {
+        let cur_scale = scaler.scale();
+        let scaled_gs = grad_scale * cur_scale;
         let is_stage3b = step > s3a_steps;
         let stage_tag = if is_stage3b { "stage3b" } else { "stage3a" };
         let freeze_backbone = !is_stage3b && step <= warmup_freeze_steps;
@@ -3004,7 +3130,7 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                 philox_seed,
                 step as u64,
                 &mut philox_offset,
-                grad_scale,
+                scaled_gs,
                 d_latents_f32.as_mut(),
                 true,
                 dual_ckpt,
@@ -3020,14 +3146,14 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                         Rc::clone(&gpu.stream),
                         b * m_lat * d_model,
                     )?;
-                    // SAFETY: Latent anchor loss `anchor_weight * grad_scale * mean(1 - cos)`.
+                    // SAFETY: Latent anchor loss `anchor_weight * scaled_gs * mean(1 - cos)`.
                     unsafe {
                         gpu.launch_latent_anchor_fwd_bwd(
                             lat_f32.ptr(),
                             z_ref.ptr(),
                             b * m_lat,
                             d_model,
-                            anchor_weight * grad_scale,
+                            anchor_weight * scaled_gs,
                             COSINE_EPS,
                             d_anc.ptr(),
                             None,
@@ -3085,7 +3211,7 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         }
 
         // Clip and step active parameters only (bridge params during Stage 3a warmup freeze).
-        {
+        let stepped = {
             let mut d_params = dual.params_mut();
             let mut l_params = lora.as_mut().map(CudaLoRAAdapter::params_mut);
             let total_n = d_params.len() + l_params.as_ref().map_or(0, Vec::len);
@@ -3103,16 +3229,29 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
             } else {
                 &all_active[..]
             };
-            opt.step_masked(
+            opt.step_masked_scaled(
                 &mut gpu,
                 &mut params_mut,
                 active,
                 lr_mult,
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
-            )?;
+                cur_scale,
+            )?
+        };
+        if scaler.is_enabled() {
+            let m_host = gpu.metrics.read_host()?;
+            gpu.metrics.zero_async()?;
+            if stepped {
+                let inv_s = 1.0 / (cur_scale as f64);
+                ce_acc += (m_host[MetricSlot::CeLoss as usize] as f64) * inv_s;
+                anc_acc += (m_host[MetricSlot::AnchorLoss as usize] as f64) * inv_s;
+                steps_since_flush += 1;
+            }
+            scaler.update(stepped);
+        } else {
+            steps_since_flush += 1;
         }
-        steps_since_flush += 1;
 
         let should_save = timer.should_save(step, total_steps);
         let should_eval_s3b = is_stage3b
@@ -3121,19 +3260,36 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         let log_now = should_log_step(step, total_steps, args.log_every);
 
         if should_save || should_eval_s3b || log_now {
-            let m_host = gpu.metrics.read_host()?;
-            gpu.metrics.zero_async()?;
             let denom = steps_since_flush.max(1) as f64;
+            let (ce_l, anc_l) = if scaler.is_enabled() {
+                let vals = (ce_acc / denom, anc_acc / denom);
+                ce_acc = 0.0;
+                anc_acc = 0.0;
+                vals
+            } else {
+                let m_host = gpu.metrics.read_host()?;
+                gpu.metrics.zero_async()?;
+                (
+                    (m_host[MetricSlot::CeLoss as usize] as f64) / denom,
+                    (m_host[MetricSlot::AnchorLoss as usize] as f64) / denom,
+                )
+            };
+            let had_valid_steps = steps_since_flush > 0;
             steps_since_flush = 0;
-
-            let ce_l = (m_host[MetricSlot::CeLoss as usize] as f64) / denom;
-            let anc_l = (m_host[MetricSlot::AnchorLoss as usize] as f64) / denom;
             let avg_loss = ce_l + anc_l;
 
             if log_now {
-                println!(
-                    "[dual/{stage_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}"
-                );
+                if scaler.is_enabled() {
+                    println!(
+                        "[dual/{stage_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e} fp16_scale={:.0} skip={}",
+                        scaler.scale(),
+                        scaler.skipped_steps()
+                    );
+                } else {
+                    println!(
+                        "[dual/{stage_tag}] step {step}/{total_steps} loss={avg_loss:.5} lr={cur_lr:.6e}"
+                    );
+                }
             }
 
             if should_save || should_eval_s3b {
@@ -3178,8 +3334,10 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                     insert_f64(&mut state_map, "best_val_loss", best_loss);
                     false
                 } else {
-                    let better = avg_loss < best_loss;
-                    best_loss = best_loss.min(avg_loss);
+                    let better = had_valid_steps && avg_loss.is_finite() && avg_loss < best_loss;
+                    if better {
+                        best_loss = avg_loss;
+                    }
                     insert_f64(&mut state_map, "best_val_loss", best_loss);
                     better
                 };

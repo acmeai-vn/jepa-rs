@@ -21,9 +21,9 @@ namespace {
 
 template <int BLOCK_N, int MAX_HD>
 __device__ void cross_attn_fwd_tiled(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
     int bi,
     int hi,
     int t_q,
@@ -31,7 +31,7 @@ __device__ void cross_attn_fwd_tiled(
     int h,
     int hd,
     float scale,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ lse,
     float* smem
 ) {
@@ -152,7 +152,7 @@ __device__ void cross_attn_fwd_tiled(
         __syncthreads();
     }
 
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
     #pragma unroll
     for (int r = 0; r < JEPA_CA_ROWS_PER_WARP; ++r) {
         const int gq = q_block_start + warp_id * JEPA_CA_ROWS_PER_WARP + r;
@@ -177,9 +177,9 @@ __device__ void cross_attn_fwd_tiled(
 }
 
 __device__ void cross_attn_fwd_fallback(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
     int bi,
     int hi,
     int t_q,
@@ -187,7 +187,7 @@ __device__ void cross_attn_fwd_fallback(
     int h,
     int hd,
     float scale,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ lse
 ) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -249,11 +249,11 @@ __device__ void cross_attn_fwd_fallback(
 
 template <int BLOCK_N, int MAX_HD>
 __device__ void cross_attn_bwd_tiled(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const __nv_bfloat16* __restrict__ out,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
+    const jepa_f16_t* __restrict__ out,
     const float* __restrict__ lse,
     int bi,
     int hi,
@@ -262,7 +262,7 @@ __device__ void cross_attn_bwd_tiled(
     int h,
     int hd,
     float scale,
-    __nv_bfloat16* __restrict__ d_q,
+    jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v,
     float* smem
@@ -438,11 +438,11 @@ __device__ void cross_attn_bwd_tiled(
 }
 
 __device__ void cross_attn_bwd_fallback(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const __nv_bfloat16* __restrict__ out,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
+    const jepa_f16_t* __restrict__ out,
     const float* __restrict__ lse,
     int bi,
     int hi,
@@ -451,7 +451,7 @@ __device__ void cross_attn_bwd_fallback(
     int h,
     int hd,
     float scale,
-    __nv_bfloat16* __restrict__ d_q,
+    jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v
 ) {
@@ -465,7 +465,7 @@ __device__ void cross_attn_bwd_fallback(
     const size_t kv_bh_base = JEPA_IDX_BHSD(bi, hi, 0, 0, h, m_kv, hd);
     const size_t lse_bh_base = (static_cast<size_t>(bi) * static_cast<size_t>(h) +
                                 static_cast<size_t>(hi)) * static_cast<size_t>(t_q);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (int gq = q_block_start + warp_id; gq < q_end; gq += JEPA_CA_NUM_WARPS) {
         const size_t q_off = q_bh_base + static_cast<size_t>(gq) * static_cast<size_t>(hd);
@@ -541,16 +541,16 @@ __device__ void cross_attn_bwd_fallback(
 //   hd <= 128 -> 2 * 32 * 128 * 4 = 32768
 //   hd > 128  -> 0
 extern "C" __global__ void cross_attn_fwd_kernel(
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
     int b,
     int t_q,
     int m_kv,
     int h,
     int hd,
     float scale,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ lse
 ) {
     if (b <= 0 || t_q <= 0 || m_kv <= 0 || h <= 0 || hd <= 0) {
@@ -578,11 +578,11 @@ extern "C" __global__ void cross_attn_fwd_kernel(
 //   hd > 128  -> 0
 // `d_q` (BF16) is overwritten (=); `d_k`, `d_v` (FP32) are accumulated (+= via atomicAdd).
 extern "C" __global__ void cross_attn_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ q,
-    const __nv_bfloat16* __restrict__ k,
-    const __nv_bfloat16* __restrict__ v,
-    const __nv_bfloat16* __restrict__ out,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ q,
+    const jepa_f16_t* __restrict__ k,
+    const jepa_f16_t* __restrict__ v,
+    const jepa_f16_t* __restrict__ out,
     const float* __restrict__ lse,
     int b,
     int t_q,
@@ -590,7 +590,7 @@ extern "C" __global__ void cross_attn_bwd_kernel(
     int h,
     int hd,
     float scale,
-    __nv_bfloat16* __restrict__ d_q,
+    jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v
 ) {

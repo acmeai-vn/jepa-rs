@@ -5,13 +5,13 @@
 <h1 align="center">jepa-rs</h1>
 
 <p align="center">
-  <strong>Engine huấn luyện JEPA-LM 4 giai đoạn bằng Rust thuần + CUDA đa kiến trúc (<code>sm_80+</code>)</strong>
+  <strong>Engine huấn luyện JEPA-LM 4 giai đoạn bằng Rust thuần + CUDA đa kiến trúc (<code>sm_75+</code> Turing FP16 / Ampere+ BF16)</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/acmeai-vn/jepa-rs/actions/workflows/ci.yml"><img src="https://github.com/acmeai-vn/jepa-rs/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
   <img src="https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-orange?logo=rust" alt="Rust 2024 Edition (1.85+)" />
-  <img src="https://img.shields.io/badge/CUDA-sm__80%2B%20BF16%20(Fatbin%20%2B%20PTX)-76B900?logo=nvidia" alt="CUDA sm_80+ BF16 Fatbin and PTX" />
+  <img src="https://img.shields.io/badge/CUDA-sm__75%2B%20FP16%20%7C%20sm__80%2B%20BF16-76B900?logo=nvidia" alt="CUDA sm_75+ FP16 và sm_80+ BF16 Fatbin và PTX" />
   <img src="https://img.shields.io/badge/Dependencies-0%20proc--macros-blue" alt="0 proc-macro dependencies" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--only-green" alt="AGPL-3.0-only License" /></a>
 </p>
@@ -77,24 +77,25 @@ Với pretraining LLM thông thường, các phép nhân ma trận song song l�
 
 ---
 
-## GPU NVIDIA được hỗ trợ (`sm_80+`)
+## GPU NVIDIA được hỗ trợ (`sm_75+`)
 
-| Kiến trúc | Compute Capability | GPU tiêu biểu |
-|-----------|--------------------|---------------|
-| Ampere | `sm_80`, `sm_86` | A100, A10G, RTX 3060–3090 |
-| Ada Lovelace | `sm_89` | L4, L40S, RTX 4070–4090 |
-| Hopper | `sm_90` | H100 |
-| Blackwell | `sm_100`, `sm_120` | B200, RTX 50xx |
+| Kiến trúc | Compute Capability | Độ chính xác | GPU tiêu biểu |
+|-----------|--------------------|--------------|---------------|
+| Turing | `sm_75` | `FP16` Tensor Cores + `FP32` accumulate + `DynamicGradScaler` | Tesla T4, RTX 2060–2080 Ti |
+| Ampere | `sm_80`, `sm_86` | `BF16` Tensor Cores + `FP32` accumulate (0-sync) | A100, A10G, RTX 3060–3090 |
+| Ada Lovelace | `sm_89` | `BF16` Tensor Cores + `FP32` accumulate (0-sync) | L4, L40S, RTX 4070–4090 |
+| Hopper | `sm_90` | `BF16` Tensor Cores + `FP32` accumulate (0-sync) | H100 |
+| Blackwell | `sm_100`, `sm_120` | `BF16` Tensor Cores + `FP32` accumulate (0-sync) | B200, RTX 50xx |
 
-Các GPU đời cũ hơn Ampere (`< sm_80`, ví dụ T4 / V100) không được hỗ trợ vì kernel sử dụng tập lệnh BF16 / tensor-core từ `sm_80+`.
+Các GPU đời cũ hơn Turing (`< sm_75`, ví dụ V100 / P100) không được hỗ trợ; dùng `--device cpu` trên các máy đó.
 
 ### Tùy chỉnh kiến trúc `nvcc` qua `JEPA_CUDA_ARCHS`
 
 | `JEPA_CUDA_ARCHS` | Cơ chế |
 |-------------------|--------|
-| *(không đặt)* | Tự động lấy giao của `[80, 86, 89, 90, 100, 120]` với `nvcc --list-gpu-code` (nhúng PTX ở SM cao nhất để tương thích ngược/tiến). |
-| `native` | Truyền `-arch=native` để biên dịch nhanh cho đúng GPU hiện tại. |
-| `80,89` (hoặc `sm_80,sm_89`) | Chỉ biên dịch các kiến trúc `sm_80+` được chỉ định. |
+| *(không đặt)* | Tự động lấy giao của `[75, 80, 86, 89, 90, 100, 120]` với `nvcc --list-gpu-code` (dual `.fatbin`: `sm_75` FP16 + `sm_80+` BF16 kèm PTX ở SM cao nhất). |
+| `native` | Truyền `-arch=native` để biên dịch nhanh cho đúng GPU hiện tại (tự nhận diện FP16/BF16 qua `nvidia-smi`). |
+| `75` hoặc `80,89` | Chỉ biên dịch các kiến trúc `sm_75+` chỉ định (`75` tạo FP16 fatbin; `80+` tạo BF16 fatbin). |
 
 ---
 

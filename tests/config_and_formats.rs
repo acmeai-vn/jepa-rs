@@ -219,8 +219,12 @@ fn test_resolve_cuda_arch_flags_default_native_custom_and_invalid() {
         ]
     );
 
-    // Rejects empty, pre-Ampere (< 80), or non-numeric entries
-    for bad in ["", "   ", "75", "sm_70", "80,75", "80,abc", "80,"] {
+    // Supports Turing sm_75 (FP16 Tensor Core) and rejects pre-Turing (< 75) or malformed entries
+    assert_eq!(
+        resolve_cuda_arch_flags(Some("75"), None).unwrap(),
+        vec!["-gencode", "arch=compute_75,code=[sm_75,compute_75]"]
+    );
+    for bad in ["", "   ", "70", "sm_60", "80,70", "80,abc", "80,"] {
         assert!(
             resolve_cuda_arch_flags(Some(bad), None).is_err(),
             "expected error for JEPA_CUDA_ARCHS={bad:?}"

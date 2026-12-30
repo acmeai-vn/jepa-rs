@@ -1,7 +1,15 @@
 #ifndef JEPA_CUDA_COMMON_CUH
 #define JEPA_CUDA_COMMON_CUH
 
+#ifdef JEPA_USE_FP16
+#include <cuda_fp16.h>
+typedef __half jepa_f16_t;
+typedef __half2 jepa_f16x2_t;
+#else
 #include <cuda_bf16.h>
+typedef __nv_bfloat16 jepa_f16_t;
+typedef __nv_bfloat162 jepa_f16x2_t;
+#endif
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
@@ -49,36 +57,54 @@
     } while (0)
 
 // ---------------------------------------------------------------------------
-// BF16 / FP32 conversion helpers
+// FP16 / BF16 <-> FP32 conversion helpers
+// (When `JEPA_USE_FP16` is defined for Turing sm_75, `jepa_f16_t` is `__half`
+//  with un-clamped IEEE conversions so overflow propagates to Inf for GradScaler.)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ float jepa_bf16_to_f32(__nv_bfloat16 x) {
+__device__ __forceinline__ float jepa_bf16_to_f32(jepa_f16_t x) {
+#ifdef JEPA_USE_FP16
+    return __half2float(x);
+#else
     return __bfloat162float(x);
+#endif
 }
 
-__device__ __forceinline__ __nv_bfloat16 jepa_f32_to_bf16(float x) {
+__device__ __forceinline__ jepa_f16_t jepa_f32_to_bf16(float x) {
+#ifdef JEPA_USE_FP16
+    return __float2half_rn(x);
+#else
     return __float2bfloat16_rn(x);
+#endif
 }
 
 __device__ __forceinline__ float jepa_bf16_bits_to_f32(uint16_t bits) {
-    __nv_bfloat16 v;
+    jepa_f16_t v;
     memcpy(&v, &bits, sizeof(v));
-    return __bfloat162float(v);
+    return jepa_bf16_to_f32(v);
 }
 
 __device__ __forceinline__ uint16_t jepa_f32_to_bf16_bits(float x) {
-    __nv_bfloat16 v = __float2bfloat16_rn(x);
+    jepa_f16_t v = jepa_f32_to_bf16(x);
     uint16_t bits;
     memcpy(&bits, &v, sizeof(bits));
     return bits;
 }
 
-__device__ __forceinline__ float2 jepa_bf162_to_f32x2(__nv_bfloat162 v) {
+__device__ __forceinline__ float2 jepa_bf162_to_f32x2(jepa_f16x2_t v) {
+#ifdef JEPA_USE_FP16
+    return __half22float2(v);
+#else
     return __bfloat1622float2(v);
+#endif
 }
 
-__device__ __forceinline__ __nv_bfloat162 jepa_f32x2_to_bf162(float2 v) {
+__device__ __forceinline__ jepa_f16x2_t jepa_f32x2_to_bf162(float2 v) {
+#ifdef JEPA_USE_FP16
+    return __float22half2_rn(v);
+#else
     return __float22bfloat162_rn(v);
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -127,30 +153,30 @@ __device__ __forceinline__ void jepa_st_f32_vec4(float* ptr, float4 v) {
     *reinterpret_cast<float4*>(ptr) = v;
 }
 
-__device__ __forceinline__ float4 jepa_ld_bf16_vec4(const __nv_bfloat16* ptr) {
+__device__ __forceinline__ float4 jepa_ld_bf16_vec4(const jepa_f16_t* ptr) {
     const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
-    __nv_bfloat162 lo, hi;
+    jepa_f16x2_t lo, hi;
     memcpy(&lo, &raw.x, sizeof(lo));
     memcpy(&hi, &raw.y, sizeof(hi));
-    const float2 f0 = __bfloat1622float2(lo);
-    const float2 f1 = __bfloat1622float2(hi);
+    const float2 f0 = jepa_bf162_to_f32x2(lo);
+    const float2 f1 = jepa_bf162_to_f32x2(hi);
     return make_float4(f0.x, f0.y, f1.x, f1.y);
 }
 
-__device__ __forceinline__ void jepa_st_bf16_vec4(__nv_bfloat16* ptr, float4 v) {
-    const __nv_bfloat162 lo = __float22bfloat162_rn(make_float2(v.x, v.y));
-    const __nv_bfloat162 hi = __float22bfloat162_rn(make_float2(v.z, v.w));
+__device__ __forceinline__ void jepa_st_bf16_vec4(jepa_f16_t* ptr, float4 v) {
+    const jepa_f16x2_t lo = jepa_f32x2_to_bf162(make_float2(v.x, v.y));
+    const jepa_f16x2_t hi = jepa_f32x2_to_bf162(make_float2(v.z, v.w));
     uint2 raw;
     memcpy(&raw.x, &lo, sizeof(lo));
     memcpy(&raw.y, &hi, sizeof(hi));
     *reinterpret_cast<uint2*>(ptr) = raw;
 }
 
-__device__ __forceinline__ uint4 jepa_ld_bf16_vec8(const __nv_bfloat16* ptr) {
+__device__ __forceinline__ uint4 jepa_ld_bf16_vec8(const jepa_f16_t* ptr) {
     return *reinterpret_cast<const uint4*>(ptr);
 }
 
-__device__ __forceinline__ void jepa_st_bf16_vec8(__nv_bfloat16* ptr, uint4 raw) {
+__device__ __forceinline__ void jepa_st_bf16_vec8(jepa_f16_t* ptr, uint4 raw) {
     *reinterpret_cast<uint4*>(ptr) = raw;
 }
 

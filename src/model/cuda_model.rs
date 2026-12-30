@@ -13,11 +13,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use half::bf16;
-
 use crate::backend::CE_TOKEN_CHUNK;
 use crate::backend::build_rope_tables;
-use crate::backend::cuda::{CudaBackend, CudaStream, DeviceBuf, MetricSlot};
+use crate::backend::cuda::{CudaBackend, CudaStream, DeviceBuf, HalfPrecision, MetricSlot};
 use crate::config::{ModelConfig, OptimizerKind};
 use crate::error::{AppError, Result};
 use crate::losses::cross_entropy::IGNORE_INDEX;
@@ -60,7 +58,7 @@ fn upload_u32_buf(stream: &Rc<CudaStream>, data: &[u32]) -> Result<DeviceBuf<u32
 }
 
 fn alloc_bf16_ones(stream: &Rc<CudaStream>, len: usize) -> Result<DeviceBuf<u16>> {
-    let one_bits = bf16::from_f32(1.0).to_bits();
+    let one_bits = stream.context().half_precision().f32_to_bits(1.0);
     let host = vec![one_bits; len];
     let mut buf = DeviceBuf::alloc(Rc::clone(stream), len)?;
     buf.upload(&host)?;
@@ -631,9 +629,15 @@ impl CudaHybridOptimizer {
         })
     }
 
-    /// Global grad-norm clip + hybrid AdamW / ASM-Muon update + BF16 shadow sync.
-    /// Zero D2H syncs.
-    pub fn step_masked(
+    /// Global grad-norm clip + hybrid AdamW / ASM-Muon update + BF16/FP16 shadow sync.
+    ///
+    /// When `grad_scale == 1.0`, executes with zero D2H syncs (Ampere+ `BF16` fast path) and
+    /// always returns `Ok(true)`. When `grad_scale != 1.0` (Turing `sm_75` `FP16` with
+    /// `DynamicGradScaler`), reads back the 4-byte global `norm_sq` scalar, skips the step
+    /// (returning `Ok(false)`) if non-finite, or fuses unscale + clip into a single
+    /// `scale_f32_inplace` pass per active gradient buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_masked_scaled(
         &mut self,
         gpu: &mut CudaBackend,
         params: &mut [&mut CudaParam],
@@ -641,7 +645,8 @@ impl CudaHybridOptimizer {
         lr_mult: f32,
         base_lr: f32,
         max_grad_norm: f32,
-    ) -> Result<()> {
+        grad_scale: f32,
+    ) -> Result<bool> {
         let n = params.len();
         if active.len() != n
             || self.meta.len() != n
@@ -650,11 +655,16 @@ impl CudaHybridOptimizer {
             || self.shapes.len() != n
         {
             return Err(AppError::InvalidInput(
-                "CudaHybridOptimizer::step_masked: slice lengths must match".to_string(),
+                "CudaHybridOptimizer::step_masked_scaled: slice lengths must match".to_string(),
             ));
         }
         if !active.iter().any(|&a| a) {
-            return Ok(());
+            return Ok(true);
+        }
+        if !grad_scale.is_finite() || grad_scale <= 0.0 {
+            return Err(AppError::InvalidInput(format!(
+                "CudaHybridOptimizer::step_masked_scaled: invalid grad_scale {grad_scale}"
+            )));
         }
 
         // 1. Global L2 gradient norm accumulation across ALL active parameters.
@@ -670,22 +680,57 @@ impl CudaHybridOptimizer {
             }
         }
 
-        // 2. Global gradient clip scaling.
-        if max_grad_norm.is_finite() && max_grad_norm >= 0.0 {
+        // 2. Unscale (if FP16 DynamicGradScaler active) + global gradient clip scaling.
+        if grad_scale == 1.0 {
+            if max_grad_norm.is_finite() && max_grad_norm >= 0.0 {
+                for (i, &is_active) in active.iter().enumerate() {
+                    if !is_active {
+                        continue;
+                    }
+                    let g_ptr = params[i].grad_ptr()?;
+                    // SAFETY: `g_ptr` holds `numel` FP32 elements; `norm_sq_buf` holds 1 FP32 scalar.
+                    unsafe {
+                        gpu.launch_grad_clip_scale(
+                            g_ptr,
+                            params[i].numel,
+                            self.norm_sq_buf.ptr(),
+                            max_grad_norm,
+                            GRAD_CLIP_EPS,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            let mut norm_sq_host = [0.0f32; 1];
+            self.norm_sq_buf.download(&mut norm_sq_host)?;
+            let raw_sq = norm_sq_host[0] as f64;
+            if !raw_sq.is_finite() || raw_sq < 0.0 {
+                return Ok(false);
+            }
+            let inv_scale = 1.0 / (grad_scale as f64);
+            let unscaled_norm = raw_sq.sqrt() * inv_scale;
+            if !unscaled_norm.is_finite() {
+                return Ok(false);
+            }
+            let mut combined = inv_scale;
+            if max_grad_norm.is_finite() && max_grad_norm >= 0.0 {
+                let clip_coef = (max_grad_norm as f64) / (unscaled_norm + (GRAD_CLIP_EPS as f64));
+                if clip_coef.is_finite() && (0.0..1.0).contains(&clip_coef) {
+                    combined = inv_scale * clip_coef;
+                }
+            }
+            let combined_f32 = combined as f32;
+            if !combined_f32.is_finite() {
+                return Ok(false);
+            }
             for (i, &is_active) in active.iter().enumerate() {
                 if !is_active {
                     continue;
                 }
                 let g_ptr = params[i].grad_ptr()?;
-                // SAFETY: `g_ptr` holds `numel` FP32 elements; `norm_sq_buf` holds 1 FP32 scalar.
+                // SAFETY: `g_ptr` holds `numel` FP32 elements.
                 unsafe {
-                    gpu.launch_grad_clip_scale(
-                        g_ptr,
-                        params[i].numel,
-                        self.norm_sq_buf.ptr(),
-                        max_grad_norm,
-                        GRAD_CLIP_EPS,
-                    )?;
+                    gpu.launch_scale_f32_inplace(g_ptr, params[i].numel, combined_f32)?;
                 }
             }
         }
@@ -945,7 +990,45 @@ impl CudaHybridOptimizer {
                 self.step = next_step;
             }
         }
+        Ok(true)
+    }
+
+    /// Global grad-norm clip + hybrid AdamW / ASM-Muon update + BF16 shadow sync.
+    /// Zero D2H syncs.
+    pub fn step_masked(
+        &mut self,
+        gpu: &mut CudaBackend,
+        params: &mut [&mut CudaParam],
+        active: &[bool],
+        lr_mult: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+    ) -> Result<()> {
+        let _ =
+            self.step_masked_scaled(gpu, params, active, lr_mult, base_lr, max_grad_norm, 1.0)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_all_scaled(
+        &mut self,
+        gpu: &mut CudaBackend,
+        params: &mut [&mut CudaParam],
+        lr_mult: f32,
+        base_lr: f32,
+        max_grad_norm: f32,
+        grad_scale: f32,
+    ) -> Result<bool> {
+        let active = vec![true; params.len()];
+        self.step_masked_scaled(
+            gpu,
+            params,
+            &active,
+            lr_mult,
+            base_lr,
+            max_grad_norm,
+            grad_scale,
+        )
     }
 
     pub fn step_all(
@@ -2418,12 +2501,10 @@ impl CudaRolloutCache {
 }
 
 pub(crate) fn download_bf16_to_f32(buf: &DeviceBuf<u16>) -> Result<Vec<f32>> {
+    let hp: HalfPrecision = buf.stream().context().half_precision();
     let mut raw = vec![0u16; buf.len()];
     buf.download(&mut raw)?;
-    Ok(raw
-        .into_iter()
-        .map(|b| half::bf16::from_bits(b).to_f32())
-        .collect())
+    Ok(raw.into_iter().map(|b| hp.bits_to_f32(b)).collect())
 }
 
 pub struct CudaReasoner {

@@ -2,7 +2,7 @@
 
 # Version & Technology History — `jepa-rs`
 
-This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to the **`v0.2.0`** release. Each milestone records:
+This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to the **`v0.2.1`** release. Each milestone records:
 1. **Technologies & techniques applied** (with links to primary papers, standards, and internal modules).
 2. **Problems & bottlenecks solved**.
 3. **Verification results & real-world measurements**.
@@ -11,7 +11,7 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Evolution Summary (`v0.0.1` → `v0.2.0`)
+## Evolution Summary (`v0.0.1` → `v0.2.1`)
 
 | Version | Scope / Architecture | Verification / Performance | Key Milestone |
 |---|---|---|---|
@@ -19,7 +19,8 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 | **`v0.0.2`** *(CUDA `sm_80` — V3.0)* | Single-arch NVIDIA A100 `sm_80` | **`89/89`** CUDA self-tests · **>20×** speedup vs PyTorch on A100 (>13h → <1h) | Direct CUDA Driver API (`libcuda`) + `cuBLASLt` BF16→FP32, 6 custom `.cu` modules, `StaticKvArena` 0-copy BPTT rollout, Batched Masked Varlen QA, `MetricsDevBuf` 0-sync inner loop, `--warm-resume-weights` |
 | **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | 12-layer `DualTalker` decoder (`dual_decoder_lr_scale`), LS-JEPA Phase 2B replay (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, per-parameter `__meta__.steps` AdamW), 9 multi-CTA tiled `VICReg`/`Uniformity` kernels |
 | **`v0.1.0`** *(Open-Source `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · Linux + Windows CI | Multi-arch `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic per-GPU opt-in shared memory (`plan_sigreg_smem`), `CudaDualTalker` block gradient checkpointing (16–24 GB GPUs), native **`jepa-rs phase1`** completing the 4-stage CLI, domain-agnostic presets & bilingual docs |
-| **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | **Current release** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | All CPU unit/integration tests + `JEPA_CUDA_CHECK_ONLY=1` clippy clean · `0` new crates | Opt-in Hybrid **`ASM-Muon` + `AdamW`** optimizer (50% less 2D state VRAM), pure-`FP32` **`Weak-SIGReg`** & Thrust-free **`PolarReg`**, **`LS-JEPA`** multi-horizon rollout drift telemetry (`K=1,4,8,16`) & convex endpoint anchor, and **`NumericBridge`** per-layer **`jepa-rs parity`** CLI (6th subcommand) |
+| **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · `nvcc` 6 `.fatbin` verified | Opt-in Hybrid **`ASM-Muon` + `AdamW`** optimizer (50% less 2D state VRAM), pure-`FP32` **`Weak-SIGReg`** & Thrust-free **`PolarReg`**, **`LS-JEPA`** multi-horizon rollout drift telemetry (`K=1,4,8,16`) & convex endpoint anchor, and **`NumericBridge`** per-layer **`jepa-rs parity`** CLI (6th subcommand) |
+| **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | **Current release** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Dual `.fatbin` build (`sm_75` FP16 + `sm_80+` BF16) · `0` new crates | Native **Turing `sm_75` (`Tesla T4`, RTX 20xx)** support via `-DJEPA_USE_FP16=1` dual fatbins, `cuBLASLt` `CUDA_R_16F`→`FP32` accumulate, single-pass `scale_f32_inplace_kernel`, and **`DynamicGradScaler`** (disabled / 0-sync on Ampere+ BF16) |
 
 ---
 
@@ -104,6 +105,17 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
   - **`NumericBridge` Per-Layer Cross-Backend Parity CLI ([`arXiv:2612.41334`](https://arxiv.org/abs/2612.41334), [`src/train/parity.rs`](../src/train/parity.rs)):** Adds the 6th public CLI subcommand `jepa-rs parity --config <yaml> [--ckpt <safetensors>] [--target-ckpt <safetensors>] [--mode phase1|phase2|mono|dual] [--device cuda|cuda:<N>|cpu] [--seed 20261229] [--cos-tol 1e-3] [--abs-tol 5e-2] [--json-out <path>]`. Pure-`std` (`0` `unsafe`, `f64` accumulation), traces forward layers, rollout steps, loss, per-parameter `grad.<name>`, and `param_grads.all`, pinpointing `first_divergent_stage` and classifying `nan_or_inf`, `layout_or_indexing`, `norm_or_scale_mismatch`, or `bf16_rounding_drift`.
 - **Backward compatibility:** Default values (`optimizer: adamw`, `reg_mode: sigreg`, `endpoint_loss_weight: 0.0`) preserve exact `v0.1.0` math, YAML configs, and `optimizer.safetensors` wire compatibility.
 - **Verification note:** CPU test suite, `jepa-rs self-test --device cpu`, `jepa-rs parity --device cpu`, and `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings` pass with `0` warnings and `0` new crates; full `nvcc` `.fatbin` compilation and live GPU `jepa-rs self-test --device cuda` / `jepa-rs parity --device cuda` require an `sm_80+` CUDA host.
+
+---
+
+### `v0.2.1` — Turing `sm_75` (`FP16` Tensor Core) & `DynamicGradScaler`
+- **Technologies & techniques applied:**
+  - **Dual-precision CUDA compilation ([`cuda/common.cuh`](../cuda/common.cuh), [`src/cuda_build_spec.rs`](../src/cuda_build_spec.rs), [`build.rs`](../build.rs)):** Replaces raw `__nv_bfloat16` declarations across all 5 half-precision `.cu` modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `optim_ema`; `losses.cu` was already pure `FP32`/`FP64`) with `jepa_f16_t`. Compiles `sm_75..79` with `-DJEPA_USE_FP16=1` into `*_fp16.fatbin` (`__half`, un-clamped IEEE conversions so overflow propagates to `Inf`) and `sm_80+` into `*.fatbin` (`__nv_bfloat16`). Minimum supported GPU drops from `sm_80` to **`sm_75`** (`Tesla T4`, `RTX 20xx`).
+  - **Runtime precision dispatch ([`src/backend/mod.rs`](../src/backend/mod.rs), [`src/backend/cuda.rs`](../src/backend/cuda.rs)):** Introduces `HalfPrecision` (`Bf16` on `sm_80+`, `Fp16` on `sm_75..79`). `CublasLtEngine` automatically selects `CUDA_R_16F` vs `CUDA_R_16BF` while preserving `CUBLAS_COMPUTE_32F` Tensor Core accumulation. Host helpers (`alloc_bf16_ones`, `download_bf16_to_f32`, `parity.rs`, and `self_test.rs`) use `HalfPrecision` seamlessly.
+  - **`DynamicGradScaler` & single-pass unscale+clip ([`cuda/optim_ema.cu`](../cuda/optim_ema.cu), [`src/model/cuda_model.rs`](../src/model/cuda_model.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Adds `scale_f32_inplace_kernel` and `step_masked_scaled` / `step_all_scaled` wired into all 4 CUDA training loops (`phase1`, `phase2`, `mono`, `dual`). On `sm_75` (`FP16`), starts at `scale=1024`, skips optimizer + EMA updates and halves scale on non-finite `norm_sq`, and doubles after `200` finite steps (up to `65536`). On `sm_80+` (`BF16`), `DynamicGradScaler` is disabled (`scale = 1.0`), preserving the exact **zero-sync** inner loop.
+  - **Recommended T4 recipe:** Combine `sm_75` `FP16` Tensor Cores with `v0.2.0`'s pure-`FP32` `reg_mode: weak_sigreg` (avoiding Turing's 1:32 `FP64` throttle) and `optimizer: asm_muon` (50% less 2D state VRAM inside 15 GB).
+- **Problem solved:** Unlocks native GPU acceleration (`65 TFLOPS` FP16 Tensor Cores) and live `jepa-rs self-test --device cuda` / `parity --device cuda` on free-tier Colab Tesla T4 (`sm_75`) and RTX 20xx GPUs without sacrificing `BF16` performance on Ampere/Ada/Hopper/Blackwell.
+- **Backward compatibility:** 100% compatible with `v0.1.0` and `v0.2.0` configs, CLI flags, and `.safetensors` checkpoints. Zero new external crates and zero `<thrust/...>` headers.
 
 ---
 

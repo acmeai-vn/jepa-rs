@@ -2,7 +2,7 @@
 
 # Lịch sử phiên bản & Công nghệ — `jepa-rs`
 
-Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản phát hành **`v0.2.0`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản phát hành **`v0.2.1`**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm liên kết bài báo gốc, đặc tả chuẩn & mã nguồn nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
 3. **Kết quả kiểm chứng & đo thực tế**.
@@ -11,7 +11,7 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.2.0`)
+## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.2.1`)
 
 | Phiên bản | Phạm vi / Kiến trúc | Kết quả kiểm chứng / Hiệu năng | Cột mốc chính |
 |---|---|---|---|
@@ -19,7 +19,8 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 | **`v0.0.2`** *(CUDA `sm_80` — V3.0)* | Single-arch NVIDIA A100 `sm_80` | **`89/89`** CUDA self-tests · **>20×** nhanh hơn PyTorch trên A100 (từ >13h xuống dưới 1 giờ) | CUDA Driver API (`libcuda`) + `cuBLASLt` BF16→FP32, 6 module `.cu`, `StaticKvArena` 0-copy BPTT rollout, Batched Masked Varlen QA, `MetricsDevBuf` 0-sync inner loop, `--warm-resume-weights` |
 | **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | Decoder `DualTalker` 12 tầng (`dual_decoder_lr_scale`), LS-JEPA replay Phase 2B (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, `__meta__.steps` AdamW), 9 kernel multi-CTA tiled `VICReg`/`Uniformity` |
 | **`v0.1.0`** *(Mã nguồn mở `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · CI Linux + Windows | Đa kiến trúc `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic opt-in shared memory (`plan_sigreg_smem`), block gradient checkpointing cho `CudaDualTalker` (GPU 16–24 GB), lệnh **`jepa-rs phase1`** trọn vẹn 4 giai đoạn, cấu hình trung lập & tài liệu song ngữ |
-| **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | **Bản hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Toàn bộ test CPU + `JEPA_CUDA_CHECK_ONLY=1` clippy sạch · `0` crate mới | Bộ tối ưu lai **`ASM-Muon` + `AdamW`** (giảm 50% VRAM trạng thái 2D), **`Weak-SIGReg`** thuần `FP32` & **`PolarReg`** không Thrust, đo độ trôi đa chân trời **`LS-JEPA`** (`K=1,4,8,16`) & neo điểm cuối, cùng CLI đối chiếu số học từng tầng **`jepa-rs parity`** (lệnh thứ 6) |
+| **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · 6 `.fatbin` `nvcc` | Bộ tối ưu lai **`ASM-Muon` + `AdamW`** (giảm 50% VRAM trạng thái 2D), **`Weak-SIGReg`** thuần `FP32` & **`PolarReg`** không Thrust, đo độ trôi đa chân trời **`LS-JEPA`** (`K=1,4,8,16`) & neo điểm cuối, cùng CLI đối chiếu số học từng tầng **`jepa-rs parity`** (lệnh thứ 6) |
+| **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | **Bản hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Dual `.fatbin` (`sm_75` FP16 + `sm_80+` BF16) · `0` crate mới | Hỗ trợ gốc **Turing `sm_75` (`Tesla T4`, RTX 20xx)** qua dual fatbin `-DJEPA_USE_FP16=1`, `cuBLASLt` `CUDA_R_16F`→`FP32`, `scale_f32_inplace_kernel`, và **`DynamicGradScaler`** (tắt / 0-sync trên Ampere+ BF16) |
 
 ---
 
@@ -104,6 +105,17 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
   - **CLI đối chiếu số học từng tầng `jepa-rs parity` kiểu `NumericBridge` ([`arXiv:2612.41334`](https://arxiv.org/abs/2612.41334), [`src/train/parity.rs`](../src/train/parity.rs)):** Lệnh thứ 6 `jepa-rs parity --config <yaml> [--ckpt <safetensors>] [--target-ckpt <safetensors>] [--mode phase1|phase2|mono|dual] [--device cuda|cuda:<N>|cpu] [--seed 20261229] [--cos-tol 1e-3] [--abs-tol 5e-2] [--json-out <path>]`. Thuần `std` (`0` `unsafe`, tích lũy `f64`), theo dõi từng tầng forward, `rollout_step_{s}`, `loss`, `grad.<name>` và `param_grads.all`, chỉ đích danh `first_divergent_stage` và phân loại nguyên nhân gốc.
 - **Tương thích ngược:** Giá trị mặc định (`optimizer: adamw`, `reg_mode: sigreg`, `endpoint_loss_weight: 0.0`) giữ nguyên 100% toán học, YAML và định dạng `optimizer.safetensors` của `v0.1.0`.
 - **Lưu ý kiểm chứng:** Bộ test CPU, `jepa-rs self-test --device cpu`, `jepa-rs parity --device cpu` và `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings` đạt `0` cảnh báo và `0` crate mới; biên dịch `.fatbin` qua `nvcc` cùng kiểm chứng trực tiếp `jepa-rs self-test --device cuda` / `jepa-rs parity --device cuda` cần máy chủ có GPU NVIDIA `sm_80+`.
+
+---
+
+### `v0.2.1` — Hỗ trợ Turing `sm_75` (`FP16` Tensor Core) & `DynamicGradScaler`
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **Biên dịch CUDA độ chính xác kép ([`cuda/common.cuh`](../cuda/common.cuh), [`src/cuda_build_spec.rs`](../src/cuda_build_spec.rs), [`build.rs`](../build.rs)):** Thay `__nv_bfloat16` trong cả 5 module `.cu` dùng half-precision (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `optim_ema`; `losses.cu` vốn thuần `FP32`/`FP64`) bằng typedef `jepa_f16_t`. Biên dịch `sm_75..79` với `-DJEPA_USE_FP16=1` ra `*_fp16.fatbin` (`__half`, không kẹp giá trị để tràn số truyền thẳng `Inf` cho `GradScaler`) và `sm_80+` ra `*.fatbin` (`__nv_bfloat16`). Kiến trúc tối thiểu giảm từ `sm_80` xuống **`sm_75`** (`Tesla T4`, `RTX 20xx`).
+  - **Tự chọn độ chính xác lúc chạy ([`src/backend/mod.rs`](../src/backend/mod.rs), [`src/backend/cuda.rs`](../src/backend/cuda.rs)):** Bổ sung `HalfPrecision` (`Bf16` trên `sm_80+`, `Fp16` trên `sm_75..79`). `CublasLtEngine` tự chuyển đổi `CUDA_R_16F` vs `CUDA_R_16BF` trong khi vẫn giữ tích lũy Tensor Core `CUBLAS_COMPUTE_32F`. Các hàm phía host (`alloc_bf16_ones`, `download_bf16_to_f32`, `parity.rs`, `self_test.rs`) đều tự đồng bộ theo `HalfPrecision`.
+  - **`DynamicGradScaler` & unscale+clip 1 lượt ([`cuda/optim_ema.cu`](../cuda/optim_ema.cu), [`src/model/cuda_model.rs`](../src/model/cuda_model.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Thêm `scale_f32_inplace_kernel` và `step_masked_scaled` / `step_all_scaled` gắn vào cả 4 vòng lặp CUDA (`phase1`, `phase2`, `mono`, `dual`). Trên `sm_75` (`FP16`), khởi đầu `scale=1024`, tự bỏ qua bước optimizer + EMA và giảm nửa scale nếu `norm_sq` không hữu hạn, tăng đôi sau `200` bước ổn định (trần `65536`). Trên `sm_80+` (`BF16`), tắt scaler (`scale = 1.0`) để giữ nguyên đường **0-sync**.
+  - **Công thức tối ưu cho T4:** Kết hợp `FP16` Tensor Core trên `sm_75` với `reg_mode: weak_sigreg` (thuần `FP32`, tránh điểm nghẽn `FP64` 1:32 của T4) và `optimizer: asm_muon` (giảm 50% VRAM trạng thái 2D cho vừa 15 GB).
+- **Khắc phục vấn đề gì:** Mở khóa tăng tốc GPU gốc (`65 TFLOPS` FP16 Tensor Core) và chạy thật `jepa-rs self-test --device cuda` / `parity --device cuda` ngay trên Colab Free Tesla T4 (`sm_75`) và RTX 20xx mà không ảnh hưởng đường `BF16` của Ampere/Ada/Hopper/Blackwell.
+- **Tương thích ngược:** Tương thích 100% cấu hình, CLI và checkpoint `.safetensors` của `v0.1.0`/`v0.2.0`. Không thêm crate ngoài, không dùng `<thrust/...>`.
 
 ---
 

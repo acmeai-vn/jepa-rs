@@ -33,14 +33,16 @@ fn main() {
     let check_only = env::var("JEPA_CUDA_CHECK_ONLY").as_deref() == Ok("1");
     if check_only {
         for stem in cuda_build_spec::EXPECTED_KERNEL_STEMS {
-            let fatbin = out_dir.join(format!("{stem}.fatbin"));
-            if !fatbin.exists() {
-                fs::write(&fatbin, []).unwrap_or_else(|err| {
-                    panic!(
-                        "failed to write placeholder fatbin '{}': {err}",
-                        fatbin.display()
-                    )
-                });
+            for suffix in ["", "_fp16"] {
+                let fatbin = out_dir.join(format!("{stem}{suffix}.fatbin"));
+                if !fatbin.exists() {
+                    fs::write(&fatbin, []).unwrap_or_else(|err| {
+                        panic!(
+                            "failed to write placeholder fatbin '{}': {err}",
+                            fatbin.display()
+                        )
+                    });
+                }
             }
         }
         // Intentionally omit `cargo::rustc-link-*` so `cargo check --features cuda`
@@ -55,9 +57,20 @@ fn main() {
     } else {
         None
     };
-    let arch_flags =
-        cuda_build_spec::resolve_cuda_arch_flags(archs_env.as_deref(), supported_sms.as_deref())
-            .unwrap_or_else(|err| panic!("invalid CUDA architecture configuration: {err}"));
+    let native_sm = if archs_env
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("native"))
+    {
+        query_native_sm()
+    } else {
+        None
+    };
+    let plan = cuda_build_spec::resolve_cuda_build_plan(
+        archs_env.as_deref(),
+        supported_sms.as_deref(),
+        native_sm,
+    )
+    .unwrap_or_else(|err| panic!("invalid CUDA architecture configuration: {err}"));
 
     let mut cu_files = collect_cu_files(&cuda_dir);
     cu_files.sort();
@@ -81,40 +94,103 @@ fn main() {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_else(|| panic!("invalid UTF-8 kernel filename '{}'", cu_path.display()));
-        let fatbin_path = out_dir.join(format!("{stem}.fatbin"));
-
-        let output = Command::new(&nvcc)
-            .args(&arch_flags)
-            .args(["-O3", "--use_fast_math", "-fatbin", "-I"])
-            .arg(&cuda_dir)
-            .arg(&cu_path)
-            .arg("-o")
-            .arg(&fatbin_path)
-            .output()
-            .unwrap_or_else(|err| {
+        let bf16_fatbin = out_dir.join(format!("{stem}.fatbin"));
+        if !plan.bf16_flags.is_empty() {
+            compile_cu_to_fatbin(
+                &nvcc,
+                &cuda_dir,
+                &cu_path,
+                &bf16_fatbin,
+                &plan.bf16_flags,
+                &[],
+            );
+        } else {
+            fs::write(&bf16_fatbin, []).unwrap_or_else(|err| {
                 panic!(
-                    "failed to invoke '{nvcc}' for '{}': {err}",
-                    cu_path.display()
+                    "failed to write empty BF16 fatbin '{}': {err}",
+                    bf16_fatbin.display()
                 )
             });
+        }
 
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let hint = if arch_flags.iter().any(|f| f == "-arch=native") {
-                "\nhint: `-arch=native` failed; try setting a numeric architecture (e.g. JEPA_CUDA_ARCHS=86) or unsetting JEPA_CUDA_ARCHS to auto-detect supported sm_80+ targets."
-            } else {
-                ""
-            };
-            panic!(
-                "nvcc failed for '{}' (exit {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}{hint}",
-                cu_path.display(),
-                output.status.code()
+        let fp16_fatbin = out_dir.join(format!("{stem}_fp16.fatbin"));
+        if !plan.fp16_flags.is_empty() {
+            compile_cu_to_fatbin(
+                &nvcc,
+                &cuda_dir,
+                &cu_path,
+                &fp16_fatbin,
+                &plan.fp16_flags,
+                &["-DJEPA_USE_FP16=1"],
             );
+        } else {
+            fs::write(&fp16_fatbin, []).unwrap_or_else(|err| {
+                panic!(
+                    "failed to write empty FP16 fatbin '{}': {err}",
+                    fp16_fatbin.display()
+                )
+            });
         }
     }
 
     emit_cuda_link_flags();
+}
+
+fn compile_cu_to_fatbin(
+    nvcc: &str,
+    cuda_dir: &Path,
+    cu_path: &Path,
+    fatbin_path: &Path,
+    arch_flags: &[String],
+    extra_flags: &[&str],
+) {
+    let output = Command::new(nvcc)
+        .args(arch_flags)
+        .args(extra_flags)
+        .args(["-O3", "--use_fast_math", "-fatbin", "-I"])
+        .arg(cuda_dir)
+        .arg(cu_path)
+        .arg("-o")
+        .arg(fatbin_path)
+        .output()
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to invoke '{nvcc}' for '{}': {err}",
+                cu_path.display()
+            )
+        });
+
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let hint = if arch_flags.iter().any(|f| f == "-arch=native") {
+            "\nhint: `-arch=native` failed; try setting a numeric architecture (e.g. JEPA_CUDA_ARCHS=75 or JEPA_CUDA_ARCHS=86) or unsetting JEPA_CUDA_ARCHS to auto-detect supported sm_75+ targets."
+        } else {
+            ""
+        };
+        panic!(
+            "nvcc failed for '{}' -> '{}' (exit {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}{hint}",
+            cu_path.display(),
+            fatbin_path.display(),
+            output.status.code()
+        );
+    }
+}
+
+fn query_native_sm() -> Option<u32> {
+    let output = Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout.lines().next()?.trim();
+    let mut parts = line.split('.');
+    let major: u32 = parts.next()?.trim().parse().ok()?;
+    let minor: u32 = parts.next()?.trim().parse().ok()?;
+    Some(major * 10 + minor)
 }
 
 fn discover_nvcc() -> String {

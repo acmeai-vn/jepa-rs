@@ -1,7 +1,7 @@
 // Core normalization and GPT-NeoX half-split RoPE kernels for sm_80.
 //
 // Precision contract:
-// - Activations (x, out, d_out, d_x, d_res) are BF16 (__nv_bfloat16); all
+// - Activations (x, out, d_out, d_x, d_res) are BF16 (jepa_f16_t); all
 //   reductions, normalizations, and intermediate gradients are computed in FP32.
 // - Norm weights (w) and accumulated weight gradients (d_w) are FP32.
 // - RMSNorm uses exact rsqrtf(mean_sq + eps) (matching PyTorch layers.py:29-31).
@@ -24,7 +24,7 @@ __device__ __forceinline__ float jepa_l2_norm_from_sum_sq(float sum_sq) {
 }
 
 __device__ __forceinline__ void rope_inplace_impl(
-    __nv_bfloat16* __restrict__ x,
+    jepa_f16_t* __restrict__ x,
     const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab,
     const int* __restrict__ pos_offsets,
@@ -87,12 +87,12 @@ __device__ __forceinline__ void rope_inplace_impl(
 // Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(float) (128 bytes).
 // Block: 1D, multiple of 32 (<= 1024). Grid: (grid_x, 1, 1).
 extern "C" __global__ void rmsnorm_fwd_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const jepa_f16_t* __restrict__ x,
     const float* __restrict__ w,
     int rows,
     int dim,
     float eps,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ inv_rms
 ) {
     if (rows <= 0 || dim <= 0) {
@@ -104,8 +104,8 @@ extern "C" __global__ void rmsnorm_fwd_kernel(
 
     for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
         const size_t row_off = static_cast<size_t>(r) * u_dim;
-        const __nv_bfloat16* row_x = x + row_off;
-        __nv_bfloat16* row_out = out + row_off;
+        const jepa_f16_t* row_x = x + row_off;
+        jepa_f16_t* row_out = out + row_off;
 
         float sum_sq = 0.0f;
         for (int j = tid; j < dim; j += static_cast<int>(blockDim.x)) {
@@ -130,14 +130,14 @@ extern "C" __global__ void rmsnorm_fwd_kernel(
 // `d_res` is optional (may be nullptr) and may alias `d_x` for fused residual add.
 // `d_x` is overwritten (=), `d_w` is accumulated (+= via atomicAdd).
 extern "C" __global__ void rmsnorm_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ x,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ x,
     const float* __restrict__ w,
     const float* __restrict__ inv_rms,
-    const __nv_bfloat16* d_res,
+    const jepa_f16_t* d_res,
     int rows,
     int dim,
-    __nv_bfloat16* d_x,
+    jepa_f16_t* d_x,
     float* __restrict__ d_w
 ) {
     if (rows <= 0 || dim <= 0) {
@@ -162,10 +162,10 @@ extern "C" __global__ void rmsnorm_bwd_kernel(
 
     for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
         const size_t row_off = static_cast<size_t>(r) * u_dim;
-        const __nv_bfloat16* row_dy = d_out + row_off;
-        const __nv_bfloat16* row_x = x + row_off;
-        __nv_bfloat16* row_dx = d_x + row_off;
-        const __nv_bfloat16* row_dres = (d_res != nullptr) ? (d_res + row_off) : nullptr;
+        const jepa_f16_t* row_dy = d_out + row_off;
+        const jepa_f16_t* row_x = x + row_off;
+        jepa_f16_t* row_dx = d_x + row_off;
+        const jepa_f16_t* row_dres = (d_res != nullptr) ? (d_res + row_off) : nullptr;
         const float inv = inv_rms[r];
 
         float local_mean = 0.0f;
@@ -203,12 +203,12 @@ extern "C" __global__ void rmsnorm_bwd_kernel(
 // Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(float) (128 bytes).
 // Saves FP32 `rms_out`, `inv_rms`, and `l2_norm` for exact HybridNorm backward.
 extern "C" __global__ void hybridnorm_fwd_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const jepa_f16_t* __restrict__ x,
     const float* __restrict__ w,
     int rows,
     int dim,
     float eps,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ rms_out,
     float* __restrict__ inv_rms,
     float* __restrict__ l2_norm
@@ -223,9 +223,9 @@ extern "C" __global__ void hybridnorm_fwd_kernel(
 
     for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
         const size_t row_off = static_cast<size_t>(r) * u_dim;
-        const __nv_bfloat16* row_x = x + row_off;
+        const jepa_f16_t* row_x = x + row_off;
         float* row_rms = rms_out + row_off;
-        __nv_bfloat16* row_out = out + row_off;
+        jepa_f16_t* row_out = out + row_off;
 
         float sum_sq = 0.0f;
         for (int j = tid; j < dim; j += bdim) {
@@ -264,8 +264,8 @@ extern "C" __global__ void hybridnorm_fwd_kernel(
 // Fuses L2Norm backward (exact d_out / eps when r_norm == 0) -> RMSNorm backward.
 // `d_x` is overwritten (=), `d_w` is accumulated (+= via atomicAdd).
 extern "C" __global__ void hybridnorm_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ x,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ x,
     const float* __restrict__ w,
     const float* __restrict__ rms_out,
     const float* __restrict__ inv_rms,
@@ -273,7 +273,7 @@ extern "C" __global__ void hybridnorm_bwd_kernel(
     int rows,
     int dim,
     float eps,
-    __nv_bfloat16* __restrict__ d_x,
+    jepa_f16_t* __restrict__ d_x,
     float* __restrict__ d_w
 ) {
     if (rows <= 0 || dim <= 0) {
@@ -297,10 +297,10 @@ extern "C" __global__ void hybridnorm_bwd_kernel(
 
     for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
         const size_t row_off = static_cast<size_t>(r) * u_dim;
-        const __nv_bfloat16* row_dy = d_out + row_off;
-        const __nv_bfloat16* row_x = x + row_off;
+        const jepa_f16_t* row_dy = d_out + row_off;
+        const jepa_f16_t* row_x = x + row_off;
         const float* row_rms = rms_out + row_off;
-        __nv_bfloat16* row_dx = d_x + row_off;
+        jepa_f16_t* row_dx = d_x + row_off;
         const float inv = inv_rms[r];
         const float r_norm = l2_norm[r];
         const float denom = r_norm + eps;
@@ -352,11 +352,11 @@ extern "C" __global__ void hybridnorm_bwd_kernel(
 // Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(float) (128 bytes).
 // Computes out = x / (||x||_2 + eps) in FP32.
 extern "C" __global__ void l2_norm_fwd_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const jepa_f16_t* __restrict__ x,
     int rows,
     int dim,
     float eps,
-    __nv_bfloat16* __restrict__ out,
+    jepa_f16_t* __restrict__ out,
     float* __restrict__ norm
 ) {
     if (rows <= 0 || dim <= 0) {
@@ -369,8 +369,8 @@ extern "C" __global__ void l2_norm_fwd_kernel(
 
     for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
         const size_t row_off = static_cast<size_t>(r) * u_dim;
-        const __nv_bfloat16* row_x = x + row_off;
-        __nv_bfloat16* row_out = out + row_off;
+        const jepa_f16_t* row_x = x + row_off;
+        jepa_f16_t* row_out = out + row_off;
 
         float sum_sq = 0.0f;
         for (int j = tid; j < dim; j += bdim) {
@@ -394,13 +394,13 @@ extern "C" __global__ void l2_norm_fwd_kernel(
 // Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(float) (128 bytes).
 // Overwrites d_x (=). Exact limit d_out / eps when norm[r] == 0.0f.
 extern "C" __global__ void l2_norm_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ x,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ x,
     const float* __restrict__ norm,
     int rows,
     int dim,
     float eps,
-    __nv_bfloat16* __restrict__ d_x
+    jepa_f16_t* __restrict__ d_x
 ) {
     if (rows <= 0 || dim <= 0) {
         return;
@@ -412,9 +412,9 @@ extern "C" __global__ void l2_norm_bwd_kernel(
 
     for (int r = static_cast<int>(blockIdx.x); r < rows; r += static_cast<int>(gridDim.x)) {
         const size_t row_off = static_cast<size_t>(r) * u_dim;
-        const __nv_bfloat16* row_dy = d_out + row_off;
-        const __nv_bfloat16* row_x = x + row_off;
-        __nv_bfloat16* row_dx = d_x + row_off;
+        const jepa_f16_t* row_dy = d_out + row_off;
+        const jepa_f16_t* row_x = x + row_off;
+        jepa_f16_t* row_dx = d_x + row_off;
         const float r_norm = norm[r];
         const float denom = r_norm + eps;
 
@@ -441,7 +441,7 @@ extern "C" __global__ void l2_norm_bwd_kernel(
 // In-place GPT-NeoX half-split RoPE on canonical BHSD [B, H, T, hd].
 // `cos_tab`, `sin_tab`: FP32 [max_len, hd]; `pos_offsets`: [B].
 extern "C" __global__ void rope_inplace_fwd_kernel(
-    __nv_bfloat16* __restrict__ x,
+    jepa_f16_t* __restrict__ x,
     const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab,
     const int* __restrict__ pos_offsets,
@@ -456,7 +456,7 @@ extern "C" __global__ void rope_inplace_fwd_kernel(
 
 // Inverse in-place GPT-NeoX half-split RoPE (flips sine sign).
 extern "C" __global__ void rope_inplace_bwd_kernel(
-    __nv_bfloat16* __restrict__ x,
+    jepa_f16_t* __restrict__ x,
     const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab,
     const int* __restrict__ pos_offsets,

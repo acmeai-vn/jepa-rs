@@ -1,16 +1,16 @@
 # jepa-rs
 
-> Zero-dependency Pure Rust + Multi-Arch NVIDIA CUDA (`sm_80+`) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models — zero proc-macro crates and zero Python runtime dependencies.
+> Zero-dependency Pure Rust + Multi-Arch NVIDIA CUDA (`sm_75+` Turing FP16 / Ampere+ BF16) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models — zero proc-macro crates and zero Python runtime dependencies.
 
 ## Overview
 
-`jepa-rs` (`v0.2.0`) compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test` and `parity`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
+`jepa-rs` (`v0.2.1`) compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test` and `parity`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` FP16/BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
 
 - Repository: https://github.com/acmeai-vn/jepa-rs
 - License: `AGPL-3.0-only`
 - Dependencies: strictly `memmap2 = "=0.9.5"` and `half = "=2.4.1"` (`0` proc-macro crates)
 - Key speedup: **>20x** faster Phase 2 JEPA SST BPTT rollout than the reference PyTorch loop on NVIDIA A100 (`sm_80`) by replacing 192 `torch.utils.checkpoint` frames and `torch.cat` KV-cache copies with a zero-copy `StaticKvArena`, batched masked varlen QA execution, and GPU-resident `MetricsDevBuf` accumulation.
-- GPU support: Single-binary multi-arch `.fatbin` + forward-compatible PTX for NVIDIA Ampere (`sm_80`, `sm_86`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_120`), plus pure-`std` CPU reference backend.
+- GPU support: Single-binary dual-precision multi-arch `.fatbin` + forward-compatible PTX for NVIDIA Turing (`sm_75` FP16 + `DynamicGradScaler`), Ampere (`sm_80`, `sm_86`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_120`), plus pure-`std` CPU reference backend.
 - Consumer 16–24 GB VRAM support: Adaptive activation gradient checkpointing (`--grad-checkpointing auto|on|off`) checks 80% of total GPU VRAM for Reasoner prefill and 75% of free GPU VRAM for `CudaDualTalker` block recomputation.
 - Checkpoint compatibility: Reads/writes HuggingFace `.safetensors` atomically with exact alphabetical tied-weight deduplication (`lm_head.weight` vs `tok_emb.weight`).
 
@@ -36,7 +36,7 @@ All defaults match `v0.1.0` verbatim:
 
 - [README (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.md): Build instructions, GPU matrix, 4-stage quickstart, comparison table, and FAQ.
 - [README (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.vi.md): Full Vietnamese documentation companion.
-- [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.2.0` release.
+- [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.2.1` release.
 - [Version & Technology History (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.vi.md): Vietnamese changelog and citations.
 - [Binary Data Formats](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/data-formats.md): Byte-level `.bin` (`uint16` LE) and `.jbin` (`JEPQ` v1) wire specification with reference Python packer snippet.
 

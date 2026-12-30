@@ -19,8 +19,8 @@ use crate::backend::cuda_ffi::{
     CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
     CU_STREAM_NON_BLOCKING, CUBLAS_COMPUTE_32F, CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS,
     CUBLASLT_MATMUL_DESC_TRANSA, CUBLASLT_MATMUL_DESC_TRANSB,
-    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUDA_R_16BF, CUDA_R_32F, CUcontext, CUdevice,
-    CUdeviceptr, CUfunction, CUmodule, CUstream, CublasLtHandle, CublasLtMatmulAlgo,
+    CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F, CUcontext,
+    CUdevice, CUdeviceptr, CUfunction, CUmodule, CUstream, CublasLtHandle, CublasLtMatmulAlgo,
     CublasLtMatmulDesc, CublasLtMatmulHeuristicResult, CublasLtMatmulPreference,
     CublasLtMatrixLayout, check_cu, check_cublas, cuCtxCreate_v2, cuCtxDestroy_v2, cuCtxSetCurrent,
     cuDeviceGet, cuDeviceGetAttribute, cuDeviceGetCount, cuFuncSetAttribute, cuInit,
@@ -34,9 +34,9 @@ use crate::backend::cuda_ffi::{
 };
 pub use crate::backend::{
     ActivationArenaLayout, CheckpointDecision, ColMajorGemmMapping,
-    DEFAULT_CUBLASLT_WORKSPACE_BYTES, GemmPlanKey, GradCheckpointMode, StaticKvArenaLayout,
-    VramEstimate, estimate_prefill_checkpointing, map_row_major_gemm_to_col_major,
-    pad_to_multiple_of_32, plan_sigreg_smem, pool_bucket_bytes,
+    DEFAULT_CUBLASLT_WORKSPACE_BYTES, DynamicGradScaler, GemmPlanKey, GradCheckpointMode,
+    HalfPrecision, StaticKvArenaLayout, VramEstimate, estimate_prefill_checkpointing,
+    map_row_major_gemm_to_col_major, pad_to_multiple_of_32, plan_sigreg_smem, pool_bucket_bytes,
 };
 use crate::config::ModelConfig;
 use crate::error::{AppError, Result};
@@ -50,6 +50,17 @@ const CROSS_ATTN_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cross
 const LOSSES_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/losses.fatbin"));
 const OPTIM_EMA_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/optim_ema.fatbin"));
 
+const NORM_ROPE_FP16_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/norm_rope_fp16.fatbin"));
+const SWIGLU_FP16_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/swiglu_fp16.fatbin"));
+const FLASH_ATTN_FP16_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/flash_attn_fp16.fatbin"));
+const CROSS_ATTN_FP16_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cross_attn_fp16.fatbin"));
+const LOSSES_FP16_FATBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/losses_fp16.fatbin"));
+const OPTIM_EMA_FP16_FATBIN: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/optim_ema_fp16.fatbin"));
+
 // ---------------------------------------------------------------------------
 // Device & Stream RAII wrappers
 // ---------------------------------------------------------------------------
@@ -62,6 +73,7 @@ pub struct CudaContext {
     sm_count: i32,
     cc_major: i32,
     cc_minor: i32,
+    half_precision: HalfPrecision,
     max_optin_smem_bytes: u32,
 }
 
@@ -94,11 +106,7 @@ impl CudaContext {
         let sm_count = query_device_attr(device, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         let cc_major = query_device_attr(device, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let cc_minor = query_device_attr(device, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
-        if cc_major < 8 {
-            return Err(AppError::Cuda(format!(
-                "GPU cuda:{device_ordinal} has compute capability sm_{cc_major}{cc_minor}, but jepa-rs requires Ampere sm_80+ for native bf16 kernels; pass --device cpu on this host"
-            )));
-        }
+        let half_precision = HalfPrecision::from_compute_capability(cc_major, cc_minor)?;
         let max_optin_raw = query_device_attr(
             device,
             CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
@@ -129,6 +137,7 @@ impl CudaContext {
             sm_count,
             cc_major,
             cc_minor,
+            half_precision,
             max_optin_smem_bytes,
         }))
     }
@@ -168,6 +177,14 @@ impl CudaContext {
 
     pub fn compute_capability(&self) -> (i32, i32) {
         (self.cc_major, self.cc_minor)
+    }
+
+    pub fn half_precision(&self) -> HalfPrecision {
+        self.half_precision
+    }
+
+    pub fn is_fp16(&self) -> bool {
+        self.half_precision.is_fp16()
     }
 
     pub fn max_optin_smem_bytes(&self) -> u32 {
@@ -757,6 +774,7 @@ impl LossKernelHandles {
 pub struct OptimGlueKernelHandles {
     pub global_grad_norm_sq: CUfunction,
     pub grad_clip_scale: CUfunction,
+    pub scale_f32_inplace: CUfunction,
     pub adamw_step_and_cast_bf16: CUfunction,
     pub ema_update: CUfunction,
     pub f32_to_bf16: CUfunction,
@@ -797,6 +815,7 @@ impl OptimGlueKernelHandles {
                 .optim_ema
                 .get_function("global_grad_norm_sq_kernel")?,
             grad_clip_scale: modules.optim_ema.get_function("grad_clip_scale_kernel")?,
+            scale_f32_inplace: modules.optim_ema.get_function("scale_f32_inplace_kernel")?,
             adamw_step_and_cast_bf16: modules
                 .optim_ema
                 .get_function("adamw_step_and_cast_bf16_kernel")?,
@@ -1094,13 +1113,45 @@ fn ensure_dynamic_smem(module: &CudaModule, func: CUfunction, smem_bytes: u32) -
 
 impl CudaKernelModules {
     pub fn load_all(ctx: Rc<CudaContext>) -> Result<Self> {
+        let (norm_rope_img, swiglu_img, flash_attn_img, cross_attn_img, losses_img, optim_ema_img) =
+            if ctx.is_fp16() {
+                if NORM_ROPE_FP16_FATBIN.is_empty() {
+                    let (maj, min) = ctx.compute_capability();
+                    return Err(AppError::Cuda(format!(
+                        "GPU sm_{maj}{min} requires FP16 Turing fatbins, but this binary was compiled without sm_75 (rebuild with JEPA_CUDA_ARCHS=75 or unset JEPA_CUDA_ARCHS)"
+                    )));
+                }
+                (
+                    NORM_ROPE_FP16_FATBIN,
+                    SWIGLU_FP16_FATBIN,
+                    FLASH_ATTN_FP16_FATBIN,
+                    CROSS_ATTN_FP16_FATBIN,
+                    LOSSES_FP16_FATBIN,
+                    OPTIM_EMA_FP16_FATBIN,
+                )
+            } else {
+                if NORM_ROPE_FATBIN.is_empty() {
+                    let (maj, min) = ctx.compute_capability();
+                    return Err(AppError::Cuda(format!(
+                        "GPU sm_{maj}{min} requires BF16 Ampere+ fatbins, but this binary was compiled without sm_80+ (rebuild with JEPA_CUDA_ARCHS=80,86,89,90 or unset JEPA_CUDA_ARCHS)"
+                    )));
+                }
+                (
+                    NORM_ROPE_FATBIN,
+                    SWIGLU_FATBIN,
+                    FLASH_ATTN_FATBIN,
+                    CROSS_ATTN_FATBIN,
+                    LOSSES_FATBIN,
+                    OPTIM_EMA_FATBIN,
+                )
+            };
         Ok(Self {
-            norm_rope: CudaModule::load_fatbin(Rc::clone(&ctx), "norm_rope", NORM_ROPE_FATBIN)?,
-            swiglu: CudaModule::load_fatbin(Rc::clone(&ctx), "swiglu", SWIGLU_FATBIN)?,
-            flash_attn: CudaModule::load_fatbin(Rc::clone(&ctx), "flash_attn", FLASH_ATTN_FATBIN)?,
-            cross_attn: CudaModule::load_fatbin(Rc::clone(&ctx), "cross_attn", CROSS_ATTN_FATBIN)?,
-            losses: CudaModule::load_fatbin(Rc::clone(&ctx), "losses", LOSSES_FATBIN)?,
-            optim_ema: CudaModule::load_fatbin(ctx, "optim_ema", OPTIM_EMA_FATBIN)?,
+            norm_rope: CudaModule::load_fatbin(Rc::clone(&ctx), "norm_rope", norm_rope_img)?,
+            swiglu: CudaModule::load_fatbin(Rc::clone(&ctx), "swiglu", swiglu_img)?,
+            flash_attn: CudaModule::load_fatbin(Rc::clone(&ctx), "flash_attn", flash_attn_img)?,
+            cross_attn: CudaModule::load_fatbin(Rc::clone(&ctx), "cross_attn", cross_attn_img)?,
+            losses: CudaModule::load_fatbin(Rc::clone(&ctx), "losses", losses_img)?,
+            optim_ema: CudaModule::load_fatbin(ctx, "optim_ema", optim_ema_img)?,
         })
     }
 }
@@ -1246,7 +1297,7 @@ impl CublasLtEngine {
         let plan = if let Some(existing) = self.cache.get(&key) {
             existing
         } else {
-            let built = build_bf16_plan(self.handle, key, max_ws)?;
+            let built = build_bf16_plan(self.handle, key, max_ws, self.ctx.half_precision())?;
             self.cache.entry(key).or_insert(built)
         };
 
@@ -1325,11 +1376,16 @@ fn build_bf16_plan(
     handle: CublasLtHandle,
     key: GemmPlanKey,
     max_workspace_bytes: usize,
+    half_precision: HalfPrecision,
 ) -> Result<CublasLtPlan> {
     let mapping = map_row_major_gemm_to_col_major(key.m, key.n, key.k, key.trans_a, key.trans_b);
+    let half_dtype = match half_precision {
+        HalfPrecision::Bf16 => CUDA_R_16BF,
+        HalfPrecision::Fp16 => CUDA_R_16F,
+    };
 
     let mut desc: CublasLtMatmulDesc = ptr::null_mut();
-    // SAFETY: `desc` is a valid writable output pointer; BF16 inputs accumulate in FP32.
+    // SAFETY: `desc` is a valid writable output pointer; BF16/FP16 inputs accumulate in FP32.
     check_cublas(
         unsafe { cublasLtMatmulDescCreate(&mut desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) },
         "cublasLtMatmulDescCreate",
@@ -1381,7 +1437,7 @@ fn build_bf16_plan(
         check_cublas(
             cublasLtMatrixLayoutCreate(
                 &mut plan.a_layout,
-                CUDA_R_16BF,
+                half_dtype,
                 mapping.first_rows as u64,
                 mapping.first_cols as u64,
                 mapping.first_ld as i64,
@@ -1391,7 +1447,7 @@ fn build_bf16_plan(
         check_cublas(
             cublasLtMatrixLayoutCreate(
                 &mut plan.b_layout,
-                CUDA_R_16BF,
+                half_dtype,
                 mapping.second_rows as u64,
                 mapping.second_cols as u64,
                 mapping.second_ld as i64,
@@ -1401,7 +1457,7 @@ fn build_bf16_plan(
         check_cublas(
             cublasLtMatrixLayoutCreate(
                 &mut plan.c_layout,
-                CUDA_R_16BF,
+                half_dtype,
                 mapping.out_rows as u64,
                 mapping.out_cols as u64,
                 mapping.out_ld as i64,
@@ -1411,7 +1467,7 @@ fn build_bf16_plan(
         check_cublas(
             cublasLtMatrixLayoutCreate(
                 &mut plan.d_layout,
-                CUDA_R_16BF,
+                half_dtype,
                 mapping.out_rows as u64,
                 mapping.out_cols as u64,
                 mapping.out_ld as i64,
@@ -1662,7 +1718,8 @@ impl CudaBackend {
         let (maj, min) = ctx.compute_capability();
         let total_mb = total_bytes / (1024 * 1024);
         println!(
-            "device=cuda:{device_ordinal} sm_{maj}{min} SMs={} max_smem={}B vram={total_mb}MiB",
+            "device=cuda:{device_ordinal} sm_{maj}{min} ({}) SMs={} max_smem={}B vram={total_mb}MiB",
+            ctx.half_precision().name(),
             ctx.sm_count(),
             ctx.max_optin_smem_bytes(),
         );
@@ -1708,6 +1765,14 @@ impl CudaBackend {
 
     pub fn synchronize(&self) -> Result<()> {
         self.stream.synchronize()
+    }
+
+    pub fn half_precision(&self) -> HalfPrecision {
+        self.ctx.half_precision()
+    }
+
+    pub fn is_fp16(&self) -> bool {
+        self.ctx.is_fp16()
     }
 
     // -----------------------------------------------------------------------
@@ -3730,6 +3795,40 @@ impl CudaBackend {
             launch_kernel(
                 &self.stream,
                 self.optim_kernels.grad_clip_scale,
+                (grid_x, 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
+    /// Multiplies an FP32 buffer in-place by `scale` (`scale_f32_inplace_kernel`).
+    ///
+    /// # Safety
+    /// `data` must hold `n` FP32 elements in `self.ctx`.
+    pub unsafe fn launch_scale_f32_inplace(
+        &self,
+        mut data: CUdeviceptr,
+        n: usize,
+        mut scale: f32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_u64 = n as u64;
+        let block_x = 256u32;
+        let grid_x = grid_1d_stride(n, block_x);
+        let mut params = [
+            param_ptr(&mut data),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut scale),
+        ];
+        // SAFETY: Parameter order/types match `scale_f32_inplace_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.scale_f32_inplace,
                 (grid_x, 1, 1),
                 (block_x, 1, 1),
                 0,

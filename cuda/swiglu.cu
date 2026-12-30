@@ -70,10 +70,10 @@ __device__ __forceinline__ float4 swiglu_eval_f32x4(float4 g, float4 u) {
 
 // out = silu(gate) * up (BF16 in/out, FP32 SiLU).
 extern "C" __global__ void swiglu_fwd_kernel(
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
+    const jepa_f16_t* __restrict__ gate,
+    const jepa_f16_t* __restrict__ up,
     uint64_t n,
-    __nv_bfloat16* __restrict__ out
+    jepa_f16_t* __restrict__ out
 ) {
     if (n == 0u) {
         return;
@@ -106,12 +106,12 @@ extern "C" __global__ void swiglu_fwd_kernel(
 
 // Overwrites d_gate (=) and d_up (=) (BF16 in/out, FP32 SiLU derivative).
 extern "C" __global__ void swiglu_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
-    const __nv_bfloat16* __restrict__ gate,
-    const __nv_bfloat16* __restrict__ up,
+    const jepa_f16_t* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ gate,
+    const jepa_f16_t* __restrict__ up,
     uint64_t n,
-    __nv_bfloat16* __restrict__ d_gate,
-    __nv_bfloat16* __restrict__ d_up
+    jepa_f16_t* __restrict__ d_gate,
+    jepa_f16_t* __restrict__ d_up
 ) {
     if (n == 0u) {
         return;
@@ -135,18 +135,18 @@ extern "C" __global__ void swiglu_bwd_kernel(
 // Gather rows w[ids[t], :] -> out[t, :] (BF16 shadow weights -> BF16 activations).
 // Out-of-range ids emit zeros rather than reading OOB memory.
 extern "C" __global__ void embedding_fwd_kernel(
-    const __nv_bfloat16* __restrict__ w,
+    const jepa_f16_t* __restrict__ w,
     const uint32_t* __restrict__ ids,
     int vocab_size,
     int n_tokens,
     int dim,
-    __nv_bfloat16* __restrict__ out
+    jepa_f16_t* __restrict__ out
 ) {
     if (vocab_size <= 0 || n_tokens <= 0 || dim <= 0) {
         return;
     }
     const size_t u_dim = static_cast<size_t>(dim);
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (int t = static_cast<int>(blockIdx.x); t < n_tokens; t += static_cast<int>(gridDim.x)) {
         const uint32_t id = ids[t];
@@ -166,7 +166,7 @@ extern "C" __global__ void embedding_fwd_kernel(
 
 // Scatter-add BF16 d_out[t, :] into FP32 d_w[ids[t], :] via atomicAdd (+=).
 extern "C" __global__ void embedding_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ d_out,
     const uint32_t* __restrict__ ids,
     int vocab_size,
     int n_tokens,
@@ -195,14 +195,14 @@ extern "C" __global__ void embedding_bwd_kernel(
 // Deterministic counter-based Philox-4x32-10 inverted dropout.
 // `mask_out` is optional (may be nullptr when backward regenerates from seed/step/offset).
 extern "C" __global__ void dropout_fwd_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const jepa_f16_t* __restrict__ x,
     uint64_t n,
     float p,
     uint64_t seed,
     uint64_t step,
     uint64_t offset,
     uint8_t* __restrict__ mask_out,
-    __nv_bfloat16* __restrict__ out
+    jepa_f16_t* __restrict__ out
 ) {
     if (n == 0u) {
         return;
@@ -215,7 +215,7 @@ extern "C" __global__ void dropout_fwd_kernel(
     const bool all_keep = (p <= 0.0f);
     const bool all_drop = (p >= 1.0f);
     const float scale = all_drop ? 0.0f : (all_keep ? 1.0f : (1.0f / (1.0f - p)));
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     for (uint64_t g = tid; g < n_groups; g += stride) {
         const uint64_t base = g << 2;
@@ -265,14 +265,14 @@ extern "C" __global__ void dropout_fwd_kernel(
 // Overwrites d_x (=). Uses explicit `mask` when non-null, otherwise deterministically
 // regenerates the Philox-4x32-10 mask from (seed, step, offset).
 extern "C" __global__ void dropout_bwd_kernel(
-    const __nv_bfloat16* __restrict__ d_out,
+    const jepa_f16_t* __restrict__ d_out,
     const uint8_t* __restrict__ mask,
     uint64_t n,
     float p,
     uint64_t seed,
     uint64_t step,
     uint64_t offset,
-    __nv_bfloat16* __restrict__ d_x
+    jepa_f16_t* __restrict__ d_x
 ) {
     if (n == 0u) {
         return;
@@ -284,7 +284,7 @@ extern "C" __global__ void dropout_bwd_kernel(
     const bool all_keep = (p <= 0.0f);
     const bool all_drop = (p >= 1.0f);
     const float scale = all_drop ? 0.0f : (all_keep ? 1.0f : (1.0f / (1.0f - p)));
-    const __nv_bfloat16 zero_bf16 = jepa_f32_to_bf16(0.0f);
+    const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
 
     if (mask != nullptr) {
         for (uint64_t idx = tid; idx < n; idx += stride) {

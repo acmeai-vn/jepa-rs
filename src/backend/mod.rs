@@ -69,6 +69,133 @@ const ROLLOUT_BF16_D_SLOTS: usize = 8;
 const ROLLOUT_BF16_FF_SLOTS: usize = 3;
 const ROLLOUT_F32_SCALAR_SLOTS: usize = 2;
 
+/// Runtime 16-bit floating-point storage/GEMM format selected from GPU compute capability.
+///
+/// - Ampere+ (`sm_80+`): native `BF16` Tensor Cores with FP32 accumulation (no GradScaler needed).
+/// - Turing (`sm_75..79`, e.g. Tesla T4): `FP16` Tensor Cores with FP32 accumulation + `DynamicGradScaler`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HalfPrecision {
+    Bf16,
+    Fp16,
+}
+
+impl HalfPrecision {
+    pub fn from_compute_capability(major: i32, minor: i32) -> Result<Self> {
+        if major >= 8 {
+            Ok(Self::Bf16)
+        } else if major == 7 && minor >= 5 {
+            Ok(Self::Fp16)
+        } else {
+            Err(AppError::Cuda(format!(
+                "compute capability sm_{major}{minor} is unsupported; jepa-rs requires Turing sm_75+ (FP16) or Ampere sm_80+ (BF16); pass --device cpu on this host"
+            )))
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Fp16 => "fp16",
+        }
+    }
+
+    pub fn is_fp16(self) -> bool {
+        matches!(self, Self::Fp16)
+    }
+
+    pub fn f32_to_bits(self, v: f32) -> u16 {
+        match self {
+            Self::Bf16 => half::bf16::from_f32(v).to_bits(),
+            Self::Fp16 => half::f16::from_f32(v).to_bits(),
+        }
+    }
+
+    pub fn bits_to_f32(self, bits: u16) -> f32 {
+        match self {
+            Self::Bf16 => half::bf16::from_bits(bits).to_f32(),
+            Self::Fp16 => half::f16::from_bits(bits).to_f32(),
+        }
+    }
+
+    pub fn quantize_f32(self, v: f32) -> f32 {
+        self.bits_to_f32(self.f32_to_bits(v))
+    }
+}
+
+/// Dynamic loss scaler used on Turing `sm_75` (`FP16` Tensor Core) training loops.
+///
+/// Disabled (`scale = 1.0`) on Ampere+ `BF16` GPUs so zero inner-loop D2H syncs occur.
+#[derive(Debug, Clone)]
+pub struct DynamicGradScaler {
+    enabled: bool,
+    scale: f32,
+    min_scale: f32,
+    max_scale: f32,
+    growth_factor: f32,
+    backoff_factor: f32,
+    growth_interval: u64,
+    growth_tracker: u64,
+    skipped_steps: u64,
+}
+
+impl DynamicGradScaler {
+    pub fn for_precision(precision: HalfPrecision) -> Self {
+        match precision {
+            HalfPrecision::Bf16 => Self {
+                enabled: false,
+                scale: 1.0,
+                min_scale: 1.0,
+                max_scale: 1.0,
+                growth_factor: 2.0,
+                backoff_factor: 0.5,
+                growth_interval: 200,
+                growth_tracker: 0,
+                skipped_steps: 0,
+            },
+            HalfPrecision::Fp16 => Self {
+                enabled: true,
+                scale: 1024.0,
+                min_scale: 1.0,
+                max_scale: 65536.0,
+                growth_factor: 2.0,
+                backoff_factor: 0.5,
+                growth_interval: 200,
+                growth_tracker: 0,
+                skipped_steps: 0,
+            },
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn scale(&self) -> f32 {
+        if self.enabled { self.scale } else { 1.0 }
+    }
+
+    pub fn skipped_steps(&self) -> u64 {
+        self.skipped_steps
+    }
+
+    pub fn update(&mut self, found_finite: bool) {
+        if !self.enabled {
+            return;
+        }
+        if found_finite {
+            self.growth_tracker += 1;
+            if self.growth_tracker >= self.growth_interval {
+                self.growth_tracker = 0;
+                self.scale = (self.scale * self.growth_factor).min(self.max_scale);
+            }
+        } else {
+            self.growth_tracker = 0;
+            self.skipped_steps += 1;
+            self.scale = (self.scale * self.backoff_factor).max(self.min_scale);
+        }
+    }
+}
+
 /// Parsed `--device` specification (`cpu`, `cuda`, or `cuda:<ordinal>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSpec {
@@ -1333,5 +1460,56 @@ mod tests {
             estimate_prefill_checkpointing(GradCheckpointMode::Auto, 0, 0, &t1, 16).unwrap();
         assert!(d_zero.prefill_checkpoint);
         assert!(!d_zero.rollout_checkpoint);
+    }
+
+    #[test]
+    fn test_half_precision_and_dynamic_grad_scaler() {
+        assert_eq!(
+            HalfPrecision::from_compute_capability(7, 5).unwrap(),
+            HalfPrecision::Fp16
+        );
+        assert_eq!(
+            HalfPrecision::from_compute_capability(8, 0).unwrap(),
+            HalfPrecision::Bf16
+        );
+        assert_eq!(
+            HalfPrecision::from_compute_capability(8, 9).unwrap(),
+            HalfPrecision::Bf16
+        );
+        assert!(HalfPrecision::from_compute_capability(7, 0).is_err());
+        assert!(HalfPrecision::from_compute_capability(6, 1).is_err());
+
+        for hp in [HalfPrecision::Bf16, HalfPrecision::Fp16] {
+            let b1 = hp.f32_to_bits(1.5);
+            assert_eq!(hp.bits_to_f32(b1), 1.5);
+            assert_eq!(hp.quantize_f32(0.0), 0.0);
+        }
+        assert!(HalfPrecision::Fp16.quantize_f32(70000.0).is_infinite());
+
+        let mut bf_scaler = DynamicGradScaler::for_precision(HalfPrecision::Bf16);
+        assert!(!bf_scaler.is_enabled());
+        assert_eq!(bf_scaler.scale(), 1.0);
+        bf_scaler.update(false);
+        assert_eq!(bf_scaler.scale(), 1.0);
+        assert_eq!(bf_scaler.skipped_steps(), 0);
+
+        let mut fp_scaler = DynamicGradScaler::for_precision(HalfPrecision::Fp16);
+        assert!(fp_scaler.is_enabled());
+        assert_eq!(fp_scaler.scale(), 1024.0);
+        fp_scaler.update(false);
+        assert_eq!(fp_scaler.scale(), 512.0);
+        assert_eq!(fp_scaler.skipped_steps(), 1);
+        for _ in 0..20 {
+            fp_scaler.update(false);
+        }
+        assert_eq!(fp_scaler.scale(), 1.0);
+        for _ in 0..200 {
+            fp_scaler.update(true);
+        }
+        assert_eq!(fp_scaler.scale(), 2.0);
+        for _ in 0..(200 * 20) {
+            fp_scaler.update(true);
+        }
+        assert_eq!(fp_scaler.scale(), 65536.0);
     }
 }
