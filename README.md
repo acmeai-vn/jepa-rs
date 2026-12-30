@@ -77,6 +77,8 @@ Standard LLM pretraining is mostly large parallel matrix multiplications where P
 - **`v0.3.0` AdamW-Free `AF-Muon` & Compile-Time `WeaveProfiler`**:
   - **`AF-Muon` (`train.optimizer: af_muon`, `optimizer_kind = 2`)**: Eliminates all `AdamW` second-moment buffers across vocab (`tok_emb.weight`, `lm_head.weight` via support-aware finite-cap LMO), 1D norms/scalars/`lora_*` (RMS-normalized updates), and 2D hidden matrices (`ASM-Muon`). On 12L `d=640, V=32768, d_ff=1792`, optimizer state VRAM drops **`~656 MB` (`AdamW`) → `~412 MB` (`ASM-Muon`) → `~328 MB` (`AF-Muon`, -20.4% vs `ASM-Muon`, -50.0% vs `AdamW`)**. Configurable via `af_muon_cap` (`4.0`), `af_muon_eps` (`1e-8`), `af_muon_aux_lr_scale` (`1.0`).
   - **`WeaveProfiler` (`--features cuda,weave-profile` / `JEPA_WEAVE_PROFILE=1`)**: Intra-kernel per-warp timeline profiler using 1 × 32-bit register/warp, `0` shared memory, `0` cross-warp atomics, and cache-streaming 16-byte stores (`0%` overhead in default release builds). Pass `--weave-profile-out <trace.json> [--weave-profile-steps N]` to print a warp-stall table (`p50`/`p95`/`imbal`) and export Perfetto/`chrome://tracing` JSON.
+- **`v0.4.0` Opt-In `StepJEPA` & `A²-JEPA` Scope 1** (defaults `0`/`0.0` preserve exact `v0.1.0`–`v0.3.1` behavior):
+  - Domain-agnostic `JEPQ` v2 `STEP_QA` (`kind = 5`, `STEP_QA_IGNORE_LABEL = 0xFFFF`), student-only `StepHeads` / `CudaStepHeads` (`step_boundary_emb`, `halting_head`, `inv_dynamics`), `DualTalker` `step_slot_emb`, 14 strict-`FP32` step-head CUDA kernels, 15-slot `MetricsDevBuf`, Phase 2 `--step-qa <path.jbin>`, and V4 `parity --mode phase2` / Step-QA self-tests (live Tesla T4 `sm_75` verification runs on `feat/jepa-rs-v0-4-0` before merging `main` / tagging `v0.4.0`).
 
 ---
 
@@ -213,7 +215,7 @@ jepa-rs parity \
   --json-out ./runs/parity_phase2.json
 ```
 
-Run `jepa-rs --help` to inspect all flags (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`, `--ckpt`, `--target-ckpt`, `--seed`, `--cos-tol`, `--abs-tol`, `--json-out`).
+Run `jepa-rs --help` to inspect all flags (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--step-qa`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`, `--ckpt`, `--target-ckpt`, `--seed`, `--cos-tol`, `--abs-tol`, `--json-out`).
 
 ---
 

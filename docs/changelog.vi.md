@@ -2,7 +2,7 @@
 
 # Lịch sử phiên bản & Công nghệ — `jepa-rs`
 
-Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản **`v0.3.1`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản **`v0.4.0`**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm liên kết bài báo gốc, đặc tả chuẩn & mã nguồn nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
 3. **Kết quả kiểm chứng & đo thực tế**.
@@ -11,7 +11,7 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.3.1`)
+## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.4.0`)
 
 | Phiên bản | Phạm vi / Kiến trúc | Kết quả kiểm chứng / Hiệu năng | Cột mốc chính |
 |---|---|---|---|
@@ -22,7 +22,8 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 | **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · 6 `.fatbin` `nvcc` | Bộ tối ưu lai **`ASM-Muon` + `AdamW`** (giảm 50% VRAM trạng thái 2D), **`Weak-SIGReg`** thuần `FP32` & **`PolarReg`** không Thrust, đo độ trôi đa chân trời **`LS-JEPA`** (`K=1,4,8,16`) & neo điểm cuối, cùng CLI đối chiếu số học từng tầng **`jepa-rs parity`** (lệnh thứ 6) |
 | **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`57.9s`** (`0` cảnh báo) | Hỗ trợ gốc **Turing `sm_75` (`Tesla T4`, RTX 20xx)** qua dual fatbin `-DJEPA_USE_FP16=1`, `cuBLASLt` `CUDA_R_16F`→`FP32`, `scale_f32_inplace_kernel`, và **`DynamicGradScaler`** (tắt / 0-sync trên Ampere+ BF16) |
 | **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`56–58s`** (`0` cảnh báo) | Bộ tối ưu 0-AdamW **`AF-Muon`** (`optimizer_kind=2`, **-20.4% VRAM so với `ASM-Muon`**, **-50% so với `AdamW`**) + **`WeaveProfiler`** bật lúc compile (`--features cuda,weave-profile`, 1 thanh ghi/warp, 0 smem, xuất Perfetto JSON) |
-| **`v0.3.1`** *(`vicreg_tiled` coalesced `FP32`)* | **Hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`108/108`** prod + **`109/109`** weave CUDA self-test trên T4 · parity `d=640` `0.000e0` / `2.05e-8` · build **`56.8s`** (`0` cảnh báo) | `vicreg_center_and_var` 32 cột coalesced `FP32` + `vicreg_cov_*`/`vicreg_unif_*` thuần `FP32` + `vicreg_unif_bwd` 1 lượt + `WeaveProfiler` `unif_dots`/`unif_bwd` + self-test `d=640` |
+| **`v0.3.1`** *(`vicreg_tiled` coalesced `FP32`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`108/108`** prod + **`109/109`** weave CUDA self-test trên T4 · parity `d=640` `0.000e0` / `2.05e-8` · build **`56.8s`** (`0` cảnh báo) | `vicreg_center_and_var` 32 cột coalesced `FP32` + `vicreg_cov_*`/`vicreg_unif_*` thuần `FP32` + `vicreg_unif_bwd` 1 lượt + `WeaveProfiler` `unif_dots`/`unif_bwd` + self-test `d=640` |
+| **`v0.4.0`** *(`StepJEPA` & `A²-JEPA` Scope 1)* | **Hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Đã pass kiểm tra cục bộ CPU + `JEPA_CUDA_CHECK_ONLY=1`; chờ chạy kiểm chứng T4 thật trên `feat/jepa-rs-v0-4-0` | `JEPQ` v2 `STEP_QA` (`kind = 5`), `StepHeads` / `CudaStepHeads` trung lập miền dữ liệu, `DualTalker` `step_slot_emb`, 14 kernel CUDA `FP32`, `MetricsDevBuf` 15 slot, `--step-qa`, `parity --mode phase2` V4 & bộ self-test Step-QA |
 
 ---
 
@@ -155,8 +156,19 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Định hướng tiếp theo (Roadmap `v0.4.0+`)
+### `v0.4.0` — Engine `StepJEPA` & `A²-JEPA` Inverse-Dynamics / Halting (Scope 1)
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **Định dạng `JEPQ` v2 `STEP_QA` & cấu hình trung lập miền dữ liệu ([`src/io/qa_pack.rs`](../src/io/qa_pack.rs), [`src/config.rs`](../src/config.rs)):** Bổ sung `JBIN_VERSION_V2 = 2`, `KIND_STEP_QA = 5` (`StepQaRecord`), nhãn bỏ qua `STEP_QA_IGNORE_LABEL = 0xFFFF` và `validate_and_filter_step_qa`. Thêm các trường tùy chọn `ModelConfig` (`step_max_k` trong `0..=64`, `domain_classes`, `constraint_classes`, `action_classes`) và `TrainConfig` (`lambda_inv`, `lambda_halt`, `step_qa_frac`), mặc định toàn bộ là `0` / `0.0`.
+  - **`StepHeads` chỉ phía student & `DualTalker` `step_slot_emb` ([`src/losses/step_jepa.rs`](../src/losses/step_jepa.rs), [`src/model/step_heads.rs`](../src/model/step_heads.rs), [`src/model/reasoner.rs`](../src/model/reasoner.rs), [`src/model/dual_talker.rs`](../src/model/dual_talker.rs)):** Cài đặt `bce_with_logits_masked_fwd_bwd` và `small_ce_masked_fwd_bwd` đảm bảo loss/grad bằng đúng `0.0` khi mọi nhãn bị bỏ qua (`active_count == 0` / toàn bộ `0xFFFF`). Thêm `StepHeads` (`step_boundary_emb`, `halting_head`, `inv_dynamics` MLP + RMSNorm + CE đa đầu) tách khỏi EMA target (`JEPAReasoner::new_phase2_target`, `is_v4_step_head_param`) và định tuyến qua `AdamW`/`ASM-Muon`/`AF-Muon`. Thêm `step_slot_emb` tùy chọn trên `DualTalker` / `CudaDualTalker`.
+  - **14 kernel CUDA `FP32` cho step-head & `MetricsDevBuf` 15 slot ([`cuda/losses.cu`](../cuda/losses.cu), [`src/backend/cuda.rs`](../src/backend/cuda.rs), [`src/model/cuda_model.rs`](../src/model/cuda_model.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Bổ sung 14 kernel `FP32` (`step_emb_add_bf16`, `step_emb_grad_reduce_f32`, `inv_dyn_concat_f32`, `inv_dyn_split_grad_f32`, `silu_f32_fwd/bwd`, `rmsnorm_f32_fwd/bwd`, `linear_f32_fwd/bwd_dx/bwd_dw`, `halting_bce_fwd_bwd`, `small_ce_bias_fwd_bwd`, `metrics_add_scalar`), `CudaStepHeads` và 4 slot metric mới (`StepJepaLoss = 11`, `InvLoss = 12`, `HaltLoss = 13`, `StepQaCount = 14`). Tích hợp `--step-qa <path.jbin>` vào cả vòng lặp `phase2` CPU và CUDA kèm chuẩn hóa telemetry cho `grad_accum_steps > 1` và hỗ trợ warm-resume V3→V4.
+  - **Mở rộng `parity --mode phase2` cho V4 & self-test Step-QA ([`src/train/parity.rs`](../src/train/parity.rs), [`src/train/self_test.rs`](../src/train/self_test.rs)):** Mở rộng `parity --mode phase2` để đối chiếu `step_qa_step_traced` với `phase2_step_qa_cuda_traced` khi bật trường V4 (nhánh không V4 giữ nguyên 100% giống `v0.3.1`). Bổ sung `cpu_step_jepa_bce_halt`, `cpu_step_jepa_inv_dyn`, `cuda_step_jepa_bce_halt`, `cuda_step_jepa_inv_dyn` (gồm ca toàn bộ `0xFFFF` trả `0.0` chính xác) và `cuda_step_jepa_phase2_2step` (`OptimizerKind::AfMuon` + `RegMode::WeakSigreg`).
+- **Tương thích ngược:** Tương thích 100% cấu hình, CLI, định dạng `JEPQ` v1 (`kind = 1..4`) và checkpoint `.safetensors` `v0.1.0`–`v0.3.1`. Không thêm crate ngoài, không có proc-macro và không dùng `<thrust/...>`.
+- **Tình trạng kiểm chứng:** Đã kiểm chứng cục bộ trên Windows (unit/integration test CPU, `self-test --device cpu`, `parity --mode phase2 --device cpu`, `fmt`, `clippy` CPU/CUDA `-D warnings`, và `JEPA_CUDA_CHECK_ONLY=1 cargo check --features cuda,weave-profile`). **Biên dịch `nvcc`, `jepa-rs self-test --device cuda` và `jepa-rs parity --device cuda` trực tiếp trên NVIDIA Tesla T4 (`sm_75`) sẽ chạy trên nhánh `feat/jepa-rs-v0-4-0` trước khi merge vào `main` / gắn tag `v0.4.0`.**
+
+---
+
+## Định hướng tiếp theo (Roadmap `v0.5.0+`)
 
 | Phiên bản dự kiến | Hạng mục chính | Mục tiêu |
 |---|---|---|
-| **`v0.4.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + shard `uint32` (`128k–256k` vocab), packer `.bin`/`.jbin` thuần Rust, mở rộng **`StepJEPA`** / **`A²-JEPA`** và tùy chọn `FP8` (`sm_89+`) / Multi-GPU DDP | Xóa bỏ bộ đệm logit toàn cục cho từ điển lớn, mở rộng suy luận theo bước latent và tăng tốc huấn luyện đa GPU |
+| **`v0.5.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + shard `uint32` (`128k–256k` vocab), packer `.bin`/`.jbin` thuần Rust, và tùy chọn `FP8` (`sm_89+`) / Multi-GPU DDP | Xóa bỏ bộ đệm logit toàn cục cho từ điển lớn và mở rộng huấn luyện đa GPU |

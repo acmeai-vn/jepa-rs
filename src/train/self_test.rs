@@ -675,6 +675,261 @@ pub fn run_cpu_self_test() -> Result<Vec<SelfTestRow>> {
         ));
     }
 
+    // 11. v0.4.0 StepJEPA halting BCE + InverseDynamicsHead CPU self-tests.
+    {
+        use crate::config::ModelConfig;
+        use crate::io::qa_pack::STEP_QA_IGNORE_LABEL;
+        use crate::losses::step_jepa::bce_with_logits_masked_fwd_bwd;
+        use crate::model::{InvDynLabels, StepHeads};
+
+        // 11a. cpu_step_jepa_bce_halt: finite-diff + active_count == 0 guard.
+        let halt_cfg = ModelConfig {
+            vocab_size: 32,
+            ctx_len: 8,
+            d_model: 16,
+            n_heads: 2,
+            d_ff: 32,
+            n_layers: 1,
+            mono_layers: 1,
+            dual_enc_layers: 1,
+            dual_dec_layers: 1,
+            latent_steps: 2,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            tie_embeddings: true,
+            step_max_k: 3,
+            domain_classes: 0,
+            constraint_classes: 0,
+            action_classes: 0,
+        };
+        let mut sh = StepHeads::new(&halt_cfg, &mut rng)?.expect("step_heads");
+        sh.zero_grad();
+        let rows_h = 6usize;
+        let d_h = halt_cfg.d_model;
+        let p_step = fill_uniform(&mut rng, rows_h * d_h, 0.8);
+        let targets = vec![0.0f32, 1.0, 0.0, 1.0, 1.0, 0.0];
+        let mask = vec![1u8, 1, 0, 1, 0, 0];
+        let lam_halt = 0.3f32;
+        let (logits, _) = sh.halting_fwd(&p_step, rows_h);
+        let (loss_h, d_logits) =
+            bce_with_logits_masked_fwd_bwd(&logits, &targets, Some(&mask), lam_halt);
+        let d_p_step = sh.halting_bwd(&p_step, &d_logits, rows_h);
+        let fd_eps = 1e-3f32;
+        let mut max_fd = 0.0f32;
+        let eval_halt = |head: &StepHeads, p: &[f32]| -> f32 {
+            let (lg, _) = head.halting_fwd(p, rows_h);
+            bce_with_logits_masked_fwd_bwd(&lg, &targets, Some(&mask), lam_halt).0
+        };
+        let mut p_pert = p_step.clone();
+        for i in 0..p_step.len() {
+            p_pert[i] = p_step[i] + fd_eps;
+            let lp = eval_halt(&sh, &p_pert) as f64;
+            p_pert[i] = p_step[i] - fd_eps;
+            let lm = eval_halt(&sh, &p_pert) as f64;
+            p_pert[i] = p_step[i];
+            let fd = (lp - lm) / (2.0 * fd_eps as f64);
+            max_fd = max_fd.max((fd as f32 - d_p_step[i]).abs());
+        }
+        for j in 0..d_h {
+            let orig = sh.halting_weight.data[j];
+            sh.halting_weight.data[j] = orig + fd_eps;
+            let lp = eval_halt(&sh, &p_step) as f64;
+            sh.halting_weight.data[j] = orig - fd_eps;
+            let lm = eval_halt(&sh, &p_step) as f64;
+            sh.halting_weight.data[j] = orig;
+            let fd = (lp - lm) / (2.0 * fd_eps as f64);
+            max_fd = max_fd.max((fd as f32 - sh.halting_weight.grad[j]).abs());
+        }
+        {
+            let orig = sh.halting_bias.data[0];
+            sh.halting_bias.data[0] = orig + fd_eps;
+            let lp = eval_halt(&sh, &p_step) as f64;
+            sh.halting_bias.data[0] = orig - fd_eps;
+            let lm = eval_halt(&sh, &p_step) as f64;
+            sh.halting_bias.data[0] = orig;
+            let fd = (lp - lm) / (2.0 * fd_eps as f64);
+            max_fd = max_fd.max((fd as f32 - sh.halting_bias.grad[0]).abs());
+        }
+        let mixed_fin = loss_h.is_finite()
+            && all_finite(&d_p_step)
+            && all_finite(&sh.halting_weight.grad)
+            && all_finite(&sh.halting_bias.grad);
+
+        // Zero active mask (`active_count == 0`) must return exact 0.0 loss and exact 0.0 grads.
+        sh.zero_grad();
+        let zero_mask = vec![0u8; rows_h];
+        let (z_loss, z_dlogits) =
+            bce_with_logits_masked_fwd_bwd(&logits, &targets, Some(&zero_mask), lam_halt);
+        let z_dp = sh.halting_bwd(&p_step, &z_dlogits, rows_h);
+        let zero_ok = z_loss == 0.0
+            && z_dlogits.iter().all(|&v| v == 0.0 && v.is_finite())
+            && z_dp.iter().all(|&v| v == 0.0 && v.is_finite())
+            && sh
+                .halting_weight
+                .grad
+                .iter()
+                .all(|&v| v == 0.0 && v.is_finite())
+            && sh
+                .halting_bias
+                .grad
+                .iter()
+                .all(|&v| v == 0.0 && v.is_finite());
+
+        rows.push(SelfTestRow::from_finite_diff(
+            "cpu_step_jepa_bce_halt",
+            "step",
+            max_fd,
+            mixed_fin && zero_ok,
+            2e-3,
+        ));
+
+        // 11b. cpu_step_jepa_inv_dyn: finite-diff + all-0xFFFF zero-loss/zero-grad guard.
+        let inv_cfg = ModelConfig {
+            domain_classes: 3,
+            constraint_classes: 4,
+            action_classes: 5,
+            ..halt_cfg
+        };
+        let mut ish = StepHeads::new(&inv_cfg, &mut rng)?.expect("inv step_heads");
+        let b_inv = 4usize;
+        let d_inv = inv_cfg.d_model;
+        let z_q = fill_uniform(&mut rng, b_inv * d_inv, 0.7);
+        let p0 = fill_uniform(&mut rng, b_inv * d_inv, 0.7);
+        let dom_lbl = [0u16, STEP_QA_IGNORE_LABEL, 2, 1];
+        let con_lbl = [STEP_QA_IGNORE_LABEL, 3, 1, STEP_QA_IGNORE_LABEL];
+        let act_lbl = [4u16, 0, STEP_QA_IGNORE_LABEL, 2];
+        let lam_inv = 0.25f32;
+        let norm_eps = inv_cfg.norm_eps as f32;
+
+        ish.zero_grad();
+        let (il_mix, d_zq, d_p0, _) = ish.inv_dyn_fwd_bwd(
+            &z_q,
+            &p0,
+            InvDynLabels {
+                domain: &dom_lbl,
+                constraint: &con_lbl,
+                action: &act_lbl,
+            },
+            b_inv,
+            lam_inv,
+            1.0,
+            norm_eps,
+        );
+        let mut inv_fd = 0.0f32;
+        let mut ish_probe = ish.clone();
+        let mut zq_pert = z_q.clone();
+        let mut p0_pert = p0.clone();
+        for i in 0..z_q.len() {
+            zq_pert[i] = z_q[i] + fd_eps;
+            let lp = ish_probe
+                .inv_dyn_fwd_bwd(
+                    &zq_pert,
+                    &p0,
+                    InvDynLabels {
+                        domain: &dom_lbl,
+                        constraint: &con_lbl,
+                        action: &act_lbl,
+                    },
+                    b_inv,
+                    lam_inv,
+                    0.0,
+                    norm_eps,
+                )
+                .0 as f64;
+            zq_pert[i] = z_q[i] - fd_eps;
+            let lm = ish_probe
+                .inv_dyn_fwd_bwd(
+                    &zq_pert,
+                    &p0,
+                    InvDynLabels {
+                        domain: &dom_lbl,
+                        constraint: &con_lbl,
+                        action: &act_lbl,
+                    },
+                    b_inv,
+                    lam_inv,
+                    0.0,
+                    norm_eps,
+                )
+                .0 as f64;
+            zq_pert[i] = z_q[i];
+            let fd = (lp - lm) / (2.0 * fd_eps as f64);
+            inv_fd = inv_fd.max((fd as f32 - d_zq[i]).abs());
+
+            p0_pert[i] = p0[i] + fd_eps;
+            let lp2 = ish_probe
+                .inv_dyn_fwd_bwd(
+                    &z_q,
+                    &p0_pert,
+                    InvDynLabels {
+                        domain: &dom_lbl,
+                        constraint: &con_lbl,
+                        action: &act_lbl,
+                    },
+                    b_inv,
+                    lam_inv,
+                    0.0,
+                    norm_eps,
+                )
+                .0 as f64;
+            p0_pert[i] = p0[i] - fd_eps;
+            let lm2 = ish_probe
+                .inv_dyn_fwd_bwd(
+                    &z_q,
+                    &p0_pert,
+                    InvDynLabels {
+                        domain: &dom_lbl,
+                        constraint: &con_lbl,
+                        action: &act_lbl,
+                    },
+                    b_inv,
+                    lam_inv,
+                    0.0,
+                    norm_eps,
+                )
+                .0 as f64;
+            p0_pert[i] = p0[i];
+            let fd2 = (lp2 - lm2) / (2.0 * fd_eps as f64);
+            inv_fd = inv_fd.max((fd2 as f32 - d_p0[i]).abs());
+        }
+        let inv_mix_fin = il_mix.is_finite()
+            && all_finite(&d_zq)
+            && all_finite(&d_p0)
+            && ish.params().iter().all(|p| all_finite(&p.grad));
+
+        // Explicit all-0xFFFF check: loss == 0.0 and exact 0.0 finite grads.
+        ish.zero_grad();
+        let all_ign = [STEP_QA_IGNORE_LABEL; 4];
+        let (il_ign, dzq_ign, dp0_ign, _) = ish.inv_dyn_fwd_bwd(
+            &z_q,
+            &p0,
+            InvDynLabels {
+                domain: &all_ign,
+                constraint: &all_ign,
+                action: &all_ign,
+            },
+            b_inv,
+            lam_inv,
+            1.0,
+            norm_eps,
+        );
+        let inv_ign_ok = il_ign == 0.0
+            && dzq_ign.iter().all(|&v| v == 0.0 && v.is_finite())
+            && dp0_ign.iter().all(|&v| v == 0.0 && v.is_finite())
+            && ish
+                .params()
+                .iter()
+                .all(|p| p.grad.iter().all(|&v| v == 0.0 && v.is_finite()));
+
+        rows.push(SelfTestRow::from_finite_diff(
+            "cpu_step_jepa_inv_dyn",
+            "step",
+            inv_fd,
+            inv_mix_fin && inv_ign_ok,
+            5e-3,
+        ));
+    }
+
     Ok(rows)
 }
 
@@ -4591,6 +4846,532 @@ pub fn run_cuda_self_test(
             &expected,
             TOL_FP32,
         ));
+    }
+
+    // 11. v0.4.0 StepJEPA / A^2-JEPA CUDA self-tests.
+    {
+        use crate::config::{ExperimentConfig, OptimizerKind, RegMode, TrainConfig};
+        use crate::io::qa_pack::{STEP_QA_IGNORE_LABEL, StepQaRecord};
+        use crate::losses::step_jepa::bce_with_logits_masked_fwd_bwd;
+        use crate::model::cuda_model::{
+            CudaHybridOptimizer, CudaReasoner, CudaStepHeads, ema_update_backbone_cuda,
+        };
+        use crate::model::{InvDynLabels, JEPAReasoner, StepHeads};
+        use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
+        use crate::train::build_param_group_meta;
+        use crate::train::cuda_trainer::phase2_step_qa_cuda_traced;
+        use crate::train::phase2::{
+            SIGREG_NUM_KNOTS, SIGREG_T_MAX, sample_sigreg_dirs, step_qa_step_traced,
+        };
+
+        let v4_cfg_model = ModelConfig {
+            vocab_size: 32,
+            ctx_len: 8,
+            d_model: 16,
+            n_heads: 2,
+            d_ff: 32,
+            n_layers: 2,
+            mono_layers: 1,
+            dual_enc_layers: 1,
+            dual_dec_layers: 1,
+            latent_steps: 2,
+            rope_theta: 10000.0,
+            norm_eps: 1e-6,
+            tie_embeddings: true,
+            step_max_k: 3,
+            domain_classes: 3,
+            constraint_classes: 4,
+            action_classes: 5,
+        };
+        let mut v4_gpu =
+            CudaBackend::new(device_ordinal, &v4_cfg_model, 4, GradCheckpointMode::Off)?;
+        let v4_hp = v4_gpu.half_precision();
+        let v4_stream = Rc::clone(&v4_gpu.stream);
+
+        // 11a. cuda_step_jepa_bce_halt: loss + d_p_step + d_w + d_b vs CPU reference.
+        {
+            let mut sh_cpu = StepHeads::new(&v4_cfg_model, &mut rng)?.expect("step_heads");
+            sh_cpu.zero_grad();
+            let mut sh_gpu = CudaStepHeads::from_cpu(&v4_gpu, &sh_cpu, true)?;
+            for p in sh_gpu.params() {
+                p.zero_grad_async()?;
+            }
+            let rows_h = 6usize;
+            let d_h = v4_cfg_model.d_model;
+            let p_step = fill_uniform(&mut rng, rows_h * d_h, 0.8);
+            let targets = vec![0.0f32, 1.0, 0.0, 1.0, 1.0, 0.0];
+            let mask = vec![1u8, 1, 0, 1, 0, 0];
+            let lam_halt = 0.35f32;
+            let grad_scale = 0.7f32;
+
+            let (lg_cpu, _) = sh_cpu.halting_fwd(&p_step, rows_h);
+            let (loss_cpu, mut dl_cpu) =
+                bce_with_logits_masked_fwd_bwd(&lg_cpu, &targets, Some(&mask), lam_halt);
+            for g in &mut dl_cpu {
+                *g *= grad_scale;
+            }
+            let dp_cpu = sh_cpu.halting_bwd(&p_step, &dl_cpu, rows_h);
+
+            let p_dev = upload_f32(&v4_stream, &p_step)?;
+            let t_dev = upload_f32(&v4_stream, &targets)?;
+            let m_dev = upload_u8(&v4_stream, &mask)?;
+            let dp_dev = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&v4_stream), rows_h * d_h)?;
+            v4_gpu.metrics.zero_async()?;
+            let lg_gpu = sh_gpu
+                .halting_fwd_bwd(
+                    &v4_gpu,
+                    &p_dev,
+                    &t_dev,
+                    Some(&m_dev),
+                    rows_h,
+                    3,
+                    lam_halt,
+                    grad_scale,
+                    &dp_dev,
+                    true,
+                    true,
+                )?
+                .expect("halt trace logits");
+            let mh = v4_gpu.metrics.read_host()?;
+            let loss_gpu = mh[MetricSlot::HaltLoss as usize];
+            let dp_gpu = download_f32(&dp_dev)?;
+            let dw_gpu = download_f32(sh_gpu.halting_weight.grad_f32.as_ref().unwrap())?;
+            let db_gpu = download_f32(sh_gpu.halting_bias.grad_f32.as_ref().unwrap())?;
+
+            let mut max_d = (loss_gpu - loss_cpu).abs();
+            let mut fin = loss_gpu.is_finite() && loss_cpu.is_finite();
+            for (g, c) in [
+                (lg_gpu.as_slice(), lg_cpu.as_slice()),
+                (dp_gpu.as_slice(), dp_cpu.as_slice()),
+                (dw_gpu.as_slice(), sh_cpu.halting_weight.grad.as_slice()),
+                (db_gpu.as_slice(), sh_cpu.halting_bias.grad.as_slice()),
+            ] {
+                let (d, f) = max_abs_diff_slice(g, c);
+                fin &= f;
+                max_d = max_d.max(d);
+            }
+            rows.push(SelfTestRow::from_finite_diff(
+                "cuda_step_jepa_bce_halt",
+                "step",
+                max_d,
+                fin,
+                TOL_FP32,
+            ));
+        }
+
+        // 11b. cuda_step_jepa_inv_dyn: mixed valid/0xFFFF vs CPU + explicit all-0xFFFF zero check.
+        {
+            let mut sh_cpu = StepHeads::new(&v4_cfg_model, &mut rng)?.expect("step_heads");
+            let mut sh_gpu = CudaStepHeads::from_cpu(&v4_gpu, &sh_cpu, true)?;
+
+            let b_inv = 4usize;
+            let t_max = 4usize;
+            let max_s = 3usize;
+            let d_inv = v4_cfg_model.d_model;
+            let t0s = vec![2i32, 4, 1, 3];
+            let raw_prefix = fill_uniform(&mut rng, b_inv * t_max * d_inv, 0.7);
+            let raw_rollout = fill_uniform(&mut rng, b_inv * max_s * d_inv, 0.7);
+            // Round-trip inputs through the active half precision so CPU and CUDA compare pure FP32 head math.
+            let pref_q: Vec<f32> = raw_prefix
+                .iter()
+                .map(|&v| v4_hp.bits_to_f32(v4_hp.f32_to_bits(v)))
+                .collect();
+            let roll_q: Vec<f32> = raw_rollout
+                .iter()
+                .map(|&v| v4_hp.bits_to_f32(v4_hp.f32_to_bits(v)))
+                .collect();
+            let mut z_q_cpu = Vec::with_capacity(b_inv * d_inv);
+            let mut p0_cpu = Vec::with_capacity(b_inv * d_inv);
+            for (bi, &t0) in t0s.iter().enumerate() {
+                let z_off = (bi * t_max + (t0 as usize - 1)) * d_inv;
+                z_q_cpu.extend_from_slice(&pref_q[z_off..z_off + d_inv]);
+                let p_off = (bi * max_s) * d_inv;
+                p0_cpu.extend_from_slice(&roll_q[p_off..p_off + d_inv]);
+            }
+
+            let pref_bits: Vec<u16> = raw_prefix.iter().map(|&v| v4_hp.f32_to_bits(v)).collect();
+            let roll_bits: Vec<u16> = raw_rollout.iter().map(|&v| v4_hp.f32_to_bits(v)).collect();
+            let mut pref_dev = DeviceBuf::<u16>::alloc(Rc::clone(&v4_stream), pref_bits.len())?;
+            pref_dev.upload(&pref_bits)?;
+            let mut roll_dev = DeviceBuf::<u16>::alloc(Rc::clone(&v4_stream), roll_bits.len())?;
+            roll_dev.upload(&roll_bits)?;
+            let t0s_dev = upload_i32(&v4_stream, &t0s)?;
+
+            let dom_lbl = [0u16, STEP_QA_IGNORE_LABEL, 2, 1];
+            let con_lbl = [STEP_QA_IGNORE_LABEL, 3, 1, STEP_QA_IGNORE_LABEL];
+            let act_lbl = [4u16, 0, STEP_QA_IGNORE_LABEL, 2];
+            let lam_inv = 0.25f32;
+            let grad_scale = 0.5f32;
+            let norm_eps = v4_cfg_model.norm_eps as f32;
+
+            sh_cpu.zero_grad();
+            let (loss_cpu, d_zq_cpu, d_p0_cpu, ic_cpu) = sh_cpu.inv_dyn_fwd_bwd(
+                &z_q_cpu,
+                &p0_cpu,
+                InvDynLabels {
+                    domain: &dom_lbl,
+                    constraint: &con_lbl,
+                    action: &act_lbl,
+                },
+                b_inv,
+                lam_inv,
+                grad_scale,
+                norm_eps,
+            );
+            let mut dp_pref_exp = vec![0.0f32; b_inv * t_max * d_inv];
+            let mut dp_roll_exp = vec![0.0f32; b_inv * max_s * d_inv];
+            for (bi, &t0) in t0s.iter().enumerate() {
+                let z_off = (bi * t_max + (t0 as usize - 1)) * d_inv;
+                dp_pref_exp[z_off..z_off + d_inv]
+                    .copy_from_slice(&d_zq_cpu[bi * d_inv..(bi + 1) * d_inv]);
+                let p_off = (bi * max_s) * d_inv;
+                dp_roll_exp[p_off..p_off + d_inv]
+                    .copy_from_slice(&d_p0_cpu[bi * d_inv..(bi + 1) * d_inv]);
+            }
+
+            for p in sh_gpu.params() {
+                p.zero_grad_async()?;
+            }
+            let dp_pref_dev =
+                DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&v4_stream), dp_pref_exp.len())?;
+            let dp_roll_dev =
+                DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&v4_stream), dp_roll_exp.len())?;
+            v4_gpu.metrics.zero_async()?;
+            let ic_gpu = sh_gpu
+                .inv_dyn_fwd_bwd(
+                    &v4_gpu,
+                    &pref_dev,
+                    &t0s_dev,
+                    &roll_dev,
+                    InvDynLabels {
+                        domain: &dom_lbl,
+                        constraint: &con_lbl,
+                        action: &act_lbl,
+                    },
+                    b_inv,
+                    t_max,
+                    max_s,
+                    lam_inv,
+                    grad_scale,
+                    norm_eps,
+                    &dp_pref_dev,
+                    &dp_roll_dev,
+                    true,
+                    true,
+                )?
+                .expect("inv_dyn trace");
+            let mh = v4_gpu.metrics.read_host()?;
+            let loss_gpu = mh[MetricSlot::InvLoss as usize];
+            let mut max_d = (loss_gpu - loss_cpu).abs();
+            let mut fin = loss_gpu.is_finite() && loss_cpu.is_finite();
+            let (dn, fn_) = max_abs_diff_slice(&ic_gpu.norm_h, &ic_cpu.norm_h);
+            fin &= fn_;
+            max_d = max_d.max(dn);
+            for (g_opt, c_opt) in [
+                (&ic_gpu.domain_logits, &ic_cpu.domain_logits),
+                (&ic_gpu.constraint_logits, &ic_cpu.constraint_logits),
+                (&ic_gpu.action_logits, &ic_cpu.action_logits),
+            ] {
+                if let (Some(g), Some(c)) = (g_opt, c_opt) {
+                    let (d, f) = max_abs_diff_slice(g, c);
+                    fin &= f;
+                    max_d = max_d.max(d);
+                }
+            }
+            for (g, c) in [
+                (download_f32(&dp_pref_dev)?, dp_pref_exp),
+                (download_f32(&dp_roll_dev)?, dp_roll_exp),
+            ] {
+                let (d, f) = max_abs_diff_slice(&g, &c);
+                fin &= f;
+                max_d = max_d.max(d);
+            }
+            for (cp, hp_cpu) in sh_gpu.params().into_iter().zip(sh_cpu.params()) {
+                if cp.name.starts_with("inv_dynamics.") {
+                    let gg = download_f32(cp.grad_f32.as_ref().unwrap())?;
+                    let (d, f) = max_abs_diff_slice(&gg, &hp_cpu.grad);
+                    fin &= f;
+                    max_d = max_d.max(d);
+                }
+            }
+
+            // Explicit all-0xFFFF batch: must yield exact 0.0 loss and exact 0.0 finite grads.
+            for p in sh_gpu.params() {
+                p.zero_grad_async()?;
+            }
+            dp_pref_dev.zero_async()?;
+            dp_roll_dev.zero_async()?;
+            v4_gpu.metrics.zero_async()?;
+            let all_ign = [STEP_QA_IGNORE_LABEL; 4];
+            let _ = sh_gpu.inv_dyn_fwd_bwd(
+                &v4_gpu,
+                &pref_dev,
+                &t0s_dev,
+                &roll_dev,
+                InvDynLabels {
+                    domain: &all_ign,
+                    constraint: &all_ign,
+                    action: &all_ign,
+                },
+                b_inv,
+                t_max,
+                max_s,
+                lam_inv,
+                grad_scale,
+                norm_eps,
+                &dp_pref_dev,
+                &dp_roll_dev,
+                true,
+                false,
+            )?;
+            let mh_ign = v4_gpu.metrics.read_host()?;
+            let mut all_ign_zero = mh_ign[MetricSlot::InvLoss as usize] == 0.0
+                && mh_ign[MetricSlot::InvLoss as usize].is_finite();
+            all_ign_zero &= download_f32(&dp_pref_dev)?
+                .iter()
+                .all(|&v| v == 0.0 && v.is_finite());
+            all_ign_zero &= download_f32(&dp_roll_dev)?
+                .iter()
+                .all(|&v| v == 0.0 && v.is_finite());
+            for cp in sh_gpu.params() {
+                if cp.name.starts_with("inv_dynamics.") {
+                    all_ign_zero &= download_f32(cp.grad_f32.as_ref().unwrap())?
+                        .iter()
+                        .all(|&v| v == 0.0 && v.is_finite());
+                }
+            }
+
+            rows.push(SelfTestRow::from_finite_diff(
+                "cuda_step_jepa_inv_dyn",
+                "step",
+                max_d,
+                fin && all_ign_zero,
+                TOL_FP32,
+            ));
+        }
+
+        // 11c. cuda_step_jepa_phase2_2step: 2-step V4 Phase 2 with AfMuon + WeakSigreg.
+        {
+            let v4_cfg = ExperimentConfig {
+                name: "self_test_v4_phase2".to_string(),
+                tier: "test".to_string(),
+                model: v4_cfg_model.clone(),
+                train: TrainConfig {
+                    optimizer: OptimizerKind::AfMuon,
+                    reg_mode: RegMode::WeakSigreg,
+                    use_vicreg_reg: false,
+                    use_sigreg: true,
+                    lambda_sigreg: 0.1,
+                    sigreg_num_slices: 8,
+                    lambda_halt: 0.2,
+                    lambda_inv: 0.3,
+                    step_qa_frac: 1.0,
+                    endpoint_loss_weight: 0.25,
+                    cosine_k: 4.0,
+                    batch_size: 2,
+                    grad_accum_steps: 1,
+                    lr: 1e-3,
+                    weight_decay: 0.01,
+                    grad_clip: 1.0,
+                    ..TrainConfig::default()
+                },
+                data: None,
+            };
+            let mut init_rng = ChaCha20Rng::new(20_261_230);
+            let mut on_cpu = JEPAReasoner::new_phase2_sst(&v4_cfg_model, &mut init_rng)?;
+            let mut tgt_cpu = on_cpu.clone();
+            tgt_cpu.step_heads = None;
+            let mut on_gpu = CudaReasoner::from_cpu(&v4_gpu, &on_cpu, true)?;
+            let mut tgt_gpu = CudaReasoner::from_cpu(&v4_gpu, &tgt_cpu, false)?;
+
+            let shapes_owned: Vec<(String, Vec<usize>)> = on_cpu
+                .named_shapes()
+                .into_iter()
+                .map(|(n, s)| (n.to_string(), s.to_vec()))
+                .collect();
+            let shapes_refs: Vec<(&str, &[usize])> = shapes_owned
+                .iter()
+                .map(|(n, s)| (n.as_str(), s.as_slice()))
+                .collect();
+            let meta =
+                build_param_group_meta(&shapes_refs, v4_cfg.train.weight_decay, 1.0, 1.0, 1.0);
+            let muon_hp = MuonHyperparams::from_train_config(&v4_cfg.train);
+            let init_data: Vec<Vec<f32>> = on_cpu
+                .named_params()
+                .into_iter()
+                .map(|(_, d)| d.to_vec())
+                .collect();
+            let init_refs: Vec<&[f32]> = init_data.iter().map(Vec::as_slice).collect();
+            let mut opt_cpu = HybridOptimizerState::new(
+                &shapes_refs,
+                &init_refs,
+                meta.clone(),
+                OptimizerKind::AfMuon,
+                muon_hp,
+            );
+            let mut opt_gpu = CudaHybridOptimizer::new(
+                &v4_stream,
+                &shapes_refs,
+                meta,
+                OptimizerKind::AfMuon,
+                muon_hp,
+            )?;
+
+            let batches = [
+                vec![
+                    StepQaRecord {
+                        q_ids: vec![1, 5, 9, 13],
+                        domain_id: 0,
+                        constraint_id: STEP_QA_IGNORE_LABEL,
+                        action_id: 2,
+                        step_spans: vec![(0, 2), (2, 3), (5, 2)],
+                        step_tok_ids: vec![2, 4, 6, 8, 10, 12, 14],
+                        ans_ids: vec![3, 7],
+                    },
+                    StepQaRecord {
+                        q_ids: vec![2, 6, 10],
+                        domain_id: STEP_QA_IGNORE_LABEL,
+                        constraint_id: 3,
+                        action_id: STEP_QA_IGNORE_LABEL,
+                        step_spans: vec![(0, 2), (2, 2)],
+                        step_tok_ids: vec![1, 3, 5, 7],
+                        ans_ids: vec![9, 11],
+                    },
+                ],
+                vec![
+                    StepQaRecord {
+                        q_ids: vec![4, 8, 12, 16, 20],
+                        domain_id: 2,
+                        constraint_id: 1,
+                        action_id: 4,
+                        step_spans: vec![(0, 3)],
+                        step_tok_ids: vec![15, 17, 19],
+                        ans_ids: vec![21, 23],
+                    },
+                    StepQaRecord {
+                        q_ids: vec![3, 6],
+                        domain_id: 1,
+                        constraint_id: STEP_QA_IGNORE_LABEL,
+                        action_id: 0,
+                        step_spans: vec![(0, 2), (2, 1), (3, 2)],
+                        step_tok_ids: vec![22, 24, 26, 28, 30],
+                        ans_ids: vec![25, 27],
+                    },
+                ],
+            ];
+            let mut dir_rng = ChaCha20Rng::new(20_261_231);
+            let dirs = sample_sigreg_dirs(
+                v4_cfg_model.d_model,
+                v4_cfg.train.sigreg_num_slices,
+                &mut dir_rng,
+            );
+            let fixed = Some((dirs.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX));
+            let mut dummy_rng = ChaCha20Rng::new(77);
+            let mut max_loss_diff = 0.0f32;
+            let mut fin = true;
+
+            for batch in &batches {
+                let chosen: Vec<&StepQaRecord> = batch.iter().collect();
+                on_cpu.zero_grad();
+                let (m_cpu, _) = step_qa_step_traced(
+                    &v4_cfg,
+                    &mut on_cpu,
+                    &tgt_cpu,
+                    &cpu,
+                    &chosen,
+                    1.0,
+                    &mut dummy_rng,
+                    fixed,
+                    false,
+                )?;
+                on_gpu.zero_grad_async()?;
+                v4_gpu.metrics.zero_async()?;
+                let _ = phase2_step_qa_cuda_traced(
+                    &v4_cfg,
+                    &mut on_gpu,
+                    &mut tgt_gpu,
+                    &mut v4_gpu,
+                    &chosen,
+                    1.0,
+                    &mut dummy_rng,
+                    fixed,
+                    false,
+                    true,
+                    false,
+                )?;
+                let mh = v4_gpu.metrics.read_host()?;
+                let l_gpu = mh[MetricSlot::StepJepaLoss as usize]
+                    + mh[MetricSlot::InvLoss as usize]
+                    + mh[MetricSlot::HaltLoss as usize]
+                    + mh[MetricSlot::RegLoss as usize];
+                fin &= l_gpu.is_finite() && m_cpu.total.is_finite();
+                max_loss_diff = max_loss_diff.max((l_gpu - m_cpu.total as f32).abs());
+
+                {
+                    let mut pg = on_cpu.named_params_grads_mut();
+                    let mut ps: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                    let mut gs: Vec<&mut [f32]> = Vec::with_capacity(pg.len());
+                    for (_, _, p, g) in &mut pg {
+                        ps.push(&mut **p);
+                        gs.push(&mut **g);
+                    }
+                    opt_cpu.step_all(
+                        &mut ps,
+                        &mut gs,
+                        1.0,
+                        v4_cfg.train.lr as f32,
+                        v4_cfg.train.grad_clip as f32,
+                    )?;
+                    let on_n = on_cpu.named_params();
+                    let mut tg_n = tgt_cpu.named_params_mut();
+                    ema_update_backbone(&on_n, &mut tg_n, 0.99);
+                }
+                {
+                    let mut pm = on_gpu.params_mut();
+                    opt_gpu.step_all(
+                        &mut v4_gpu,
+                        &mut pm,
+                        1.0,
+                        v4_cfg.train.lr as f32,
+                        v4_cfg.train.grad_clip as f32,
+                    )?;
+                }
+                ema_update_backbone_cuda(&v4_gpu, &on_gpu, &mut tgt_gpu, 0.99)?;
+            }
+
+            let mut on_sync = on_cpu.clone();
+            let mut tgt_sync = tgt_cpu.clone();
+            on_gpu.sync_to_cpu(&mut on_sync)?;
+            tgt_gpu.sync_to_cpu(&mut tgt_sync)?;
+            let mut max_w_diff = 0.0f32;
+            for ((_, a), (_, b)) in on_sync
+                .named_params()
+                .into_iter()
+                .zip(on_cpu.named_params())
+            {
+                let (d, f) = max_abs_diff_slice(a, b);
+                fin &= f;
+                max_w_diff = max_w_diff.max(d);
+            }
+            for ((_, a), (_, b)) in tgt_sync
+                .named_params()
+                .into_iter()
+                .zip(tgt_cpu.named_params())
+            {
+                let (d, f) = max_abs_diff_slice(a, b);
+                fin &= f;
+                max_w_diff = max_w_diff.max(d);
+            }
+            fin &= tgt_sync.step_heads.is_none();
+
+            rows.push(SelfTestRow::from_finite_diff(
+                "cuda_step_jepa_phase2_2step",
+                "e2e",
+                max_loss_diff.max(max_w_diff),
+                fin,
+                TOL_BF16_BWD,
+            ));
+        }
     }
 
     #[cfg(feature = "weave-profile")]

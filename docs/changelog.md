@@ -2,7 +2,7 @@
 
 # Version & Technology History — `jepa-rs`
 
-This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to **`v0.3.1`**. Each milestone records:
+This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to **`v0.4.0`**. Each milestone records:
 1. **Technologies & techniques applied** (with links to primary papers, standards, and internal modules).
 2. **Problems & bottlenecks solved**.
 3. **Verification results & real-world measurements**.
@@ -11,7 +11,7 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Evolution Summary (`v0.0.1` → `v0.3.1`)
+## Evolution Summary (`v0.0.1` → `v0.4.0`)
 
 | Version | Scope / Architecture | Verification / Performance | Key Milestone |
 |---|---|---|---|
@@ -22,7 +22,8 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 | **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · `nvcc` 6 `.fatbin` verified | Opt-in Hybrid **`ASM-Muon` + `AdamW`** optimizer (50% less 2D state VRAM), pure-`FP32` **`Weak-SIGReg`** & Thrust-free **`PolarReg`**, **`LS-JEPA`** multi-horizon rollout drift telemetry (`K=1,4,8,16`) & convex endpoint anchor, and **`NumericBridge`** per-layer **`jepa-rs parity`** CLI (6th subcommand) |
 | **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`57.9s`** build (`0` warnings) | Native **Turing `sm_75` (`Tesla T4`, RTX 20xx)** support via `-DJEPA_USE_FP16=1` dual fatbins, `cuBLASLt` `CUDA_R_16F`→`FP32` accumulate, single-pass `scale_f32_inplace_kernel`, and **`DynamicGradScaler`** (disabled / 0-sync on Ampere+ BF16) |
 | **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`56–58s`** build (`0` warnings) | AdamW-Free **`AF-Muon`** optimizer (`optimizer_kind=2`, **-20.4% VRAM vs `ASM-Muon`**, **-50% vs `AdamW`**) + compile-time gated **`WeaveProfiler`** (`--features cuda,weave-profile`, 1 reg/warp, 0 smem, Perfetto JSON export) |
-| **`v0.3.1`** *(Coalesced `FP32` `vicreg_tiled`)* | **Current** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`108/108`** prod + **`109/109`** weave T4 CUDA self-tests · `d=640` parity `0.000e0` / `2.05e-8` · **`56.8s`** build (`0` warnings) | Coalesced 32-col `FP32` `vicreg_center_and_var` + pure-`FP32` `vicreg_cov_*`/`vicreg_unif_*` + 1-pass `vicreg_unif_bwd` + `WeaveProfiler` `unif_dots`/`unif_bwd` + `d=640` parity self-test |
+| **`v0.3.1`** *(Coalesced `FP32` `vicreg_tiled`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`108/108`** prod + **`109/109`** weave T4 CUDA self-tests · `d=640` parity `0.000e0` / `2.05e-8` · **`56.8s`** build (`0` warnings) | Coalesced 32-col `FP32` `vicreg_center_and_var` + pure-`FP32` `vicreg_cov_*`/`vicreg_unif_*` + 1-pass `vicreg_unif_bwd` + `WeaveProfiler` `unif_dots`/`unif_bwd` + `d=640` parity self-test |
+| **`v0.4.0`** *(`StepJEPA` & `A²-JEPA` Scope 1)* | **Current** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Local CPU + `JEPA_CUDA_CHECK_ONLY=1` gate green; live T4 CUDA gate pending on `feat/jepa-rs-v0-4-0` | Optional `JEPQ` v2 `STEP_QA` (`kind = 5`), domain-agnostic `StepHeads` / `CudaStepHeads`, `DualTalker` `step_slot_emb`, 14 strict-`FP32` step-head CUDA kernels, 15-slot `MetricsDevBuf`, Phase 2 `--step-qa`, V4 `parity --mode phase2` & Step-QA self-tests |
 
 ---
 
@@ -155,8 +156,19 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Roadmap (`v0.4.0+`)
+### `v0.4.0` — `StepJEPA` & `A²-JEPA` Inverse-Dynamics / Halting Engine (Scope 1)
+- **Technologies & techniques applied:**
+  - **Domain-agnostic `JEPQ` v2 `STEP_QA` format & config ([`src/io/qa_pack.rs`](../src/io/qa_pack.rs), [`src/config.rs`](../src/config.rs)):** Adds `JBIN_VERSION_V2 = 2` and `KIND_STEP_QA = 5` (`StepQaRecord`) with `STEP_QA_IGNORE_LABEL = 0xFFFF` and `validate_and_filter_step_qa`. Adds opt-in `ModelConfig` fields (`step_max_k` in `0..=64`, `domain_classes`, `constraint_classes`, `action_classes`) and `TrainConfig` fields (`lambda_inv`, `lambda_halt`, `step_qa_frac`), all defaulting to `0` / `0.0`.
+  - **Student-only `StepHeads` & `DualTalker` `step_slot_emb` ([`src/losses/step_jepa.rs`](../src/losses/step_jepa.rs), [`src/model/step_heads.rs`](../src/model/step_heads.rs), [`src/model/reasoner.rs`](../src/model/reasoner.rs), [`src/model/dual_talker.rs`](../src/model/dual_talker.rs)):** Adds masked BCE (`bce_with_logits_masked_fwd_bwd`) and masked small-class CE (`small_ce_masked_fwd_bwd`) with exact `0.0` loss/grad when all targets are ignored (`active_count == 0` / all `0xFFFF`). Adds `StepHeads` (`step_boundary_emb`, `halting_head`, `inv_dynamics` MLP + RMSNorm + multi-head CE) excluded from EMA target models (`JEPAReasoner::new_phase2_target`, `is_v4_step_head_param`) and routed through `AdamW`/`ASM-Muon`/`AF-Muon`. Adds optional `step_slot_emb` on `DualTalker` / `CudaDualTalker`.
+  - **Strict-`FP32` CUDA Step-Head Kernels & 15-Slot `MetricsDevBuf` ([`cuda/losses.cu`](../cuda/losses.cu), [`src/backend/cuda.rs`](../src/backend/cuda.rs), [`src/model/cuda_model.rs`](../src/model/cuda_model.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Adds 14 custom strict-`FP32` kernels (`step_emb_add_bf16`, `step_emb_grad_reduce_f32`, `inv_dyn_concat_f32`, `inv_dyn_split_grad_f32`, `silu_f32_fwd/bwd`, `rmsnorm_f32_fwd/bwd`, `linear_f32_fwd/bwd_dx/bwd_dw`, `halting_bce_fwd_bwd`, `small_ce_bias_fwd_bwd`, `metrics_add_scalar`), `CudaStepHeads`, and 4 new `MetricSlot` entries (`StepJepaLoss = 11`, `InvLoss = 12`, `HaltLoss = 13`, `StepQaCount = 14`). Wires `--step-qa <path.jbin>` into both CPU and CUDA `phase2` loops with accurate `grad_accum_steps` telemetry scaling and V3→V4 warm-resume support.
+  - **V4 `parity --mode phase2` & Step-QA Self-Tests ([`src/train/parity.rs`](../src/train/parity.rs), [`src/train/self_test.rs`](../src/train/self_test.rs)):** Extends `parity --mode phase2` to trace `step_qa_step_traced` vs `phase2_step_qa_cuda_traced` when V4 fields are enabled (leaving the non-V4 branch untouched and byte-identical to `v0.3.1`). Adds `cpu_step_jepa_bce_halt`, `cpu_step_jepa_inv_dyn`, `cuda_step_jepa_bce_halt`, `cuda_step_jepa_inv_dyn` (including explicit all-`0xFFFF` exact-zero loss/grad guard), and `cuda_step_jepa_phase2_2step` (`OptimizerKind::AfMuon` + `RegMode::WeakSigreg`).
+- **Backward compatibility:** 100% compatible with `v0.1.0`–`v0.3.1` configs, CLI flags, `JEPQ` v1 (`kind = 1..4`), and `.safetensors` checkpoints. Zero new external crates, zero proc-macros, and zero `<thrust/...>` headers.
+- **Verification status:** Verified locally on Windows (CPU unit/integration tests, `self-test --device cpu`, `parity --mode phase2 --device cpu`, `fmt`, `clippy` CPU/CUDA `-D warnings`, and `JEPA_CUDA_CHECK_ONLY=1 cargo check --features cuda,weave-profile`). **Live NVIDIA Tesla T4 (`sm_75`) `nvcc` build, `jepa-rs self-test --device cuda`, and `jepa-rs parity --device cuda` verification run on `feat/jepa-rs-v0-4-0` before merging `main` / tagging `v0.4.0`.**
+
+---
+
+## Roadmap (`v0.5.0+`)
 
 | Target Version | Planned Scope | Goal |
 |---|---|---|
-| **`v0.4.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + `uint32` token shards (`128k–256k` vocab), native Rust `.bin`/`.jbin` packer, **`StepJEPA`** / **`A²-JEPA`** research extensions, and optional `FP8` (`sm_89+`) / Multi-GPU DDP | Eliminate global logit buffers for large-vocab tokenizers, unlock latent step-level reasoning, and scale training throughput |
+| **`v0.5.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + `uint32` token shards (`128k–256k` vocab), native Rust `.bin`/`.jbin` packer, and optional `FP8` (`sm_89+`) / Multi-GPU DDP | Eliminate global logit buffers for large-vocab tokenizers and scale multi-GPU training throughput |

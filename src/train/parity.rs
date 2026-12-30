@@ -14,10 +14,12 @@ use crate::config::ExperimentConfig;
 use crate::error::{AppError, Result};
 use crate::io::checkpoint::load_model_safetensors;
 use crate::io::json::{JsonValue, to_json_string};
+use crate::io::qa_pack::{STEP_QA_IGNORE_LABEL, StepQaRecord};
 use crate::model::{DualTalker, JEPAReasoner, MonoTalker, ReasonerPhase1};
 use crate::rng::ChaCha20Rng;
 use crate::train::phase2::{
     SIGREG_NUM_KNOTS, SIGREG_T_MAX, rollout_sst_step_traced, sample_sigreg_dirs,
+    step_qa_step_traced,
 };
 
 /// Training stage traced by `jepa-rs parity`.
@@ -421,11 +423,208 @@ fn run_parity_phase1(
     Ok((cand_label, report))
 }
 
+fn synthetic_step_qa_batch(
+    cfg: &ExperimentConfig,
+    batch_size: usize,
+    seed: u64,
+) -> Vec<StepQaRecord> {
+    let mut data_rng = ChaCha20Rng::new(seed);
+    let vocab = cfg.model.vocab_size as u32;
+    let max_k = cfg.model.step_max_k.max(1);
+    let q_len = cfg.model.ctx_len.clamp(1, 16);
+    let step_len = cfg.model.ctx_len.clamp(1, 6);
+    let mut records = Vec::with_capacity(batch_size);
+    for bi in 0..batch_size {
+        let step_k = if bi == 0 { max_k } else { (max_k - 1).max(1) };
+        let q_ids: Vec<u16> = (0..q_len)
+            .map(|_| (data_rng.next_u32() % vocab) as u16)
+            .collect();
+        let mut step_spans = Vec::with_capacity(step_k);
+        let mut step_tok_ids = Vec::with_capacity(step_k * step_len);
+        for _ in 0..step_k {
+            let off = step_tok_ids.len() as u16;
+            for _ in 0..step_len {
+                step_tok_ids.push((data_rng.next_u32() % vocab) as u16);
+            }
+            step_spans.push((off, step_len as u16));
+        }
+        let ans_ids: Vec<u16> = (0..2)
+            .map(|_| (data_rng.next_u32() % vocab) as u16)
+            .collect();
+        let domain_id = if cfg.model.domain_classes > 0 && bi % 2 == 0 {
+            (data_rng.next_u32() as usize % cfg.model.domain_classes) as u16
+        } else {
+            STEP_QA_IGNORE_LABEL
+        };
+        let constraint_id = if cfg.model.constraint_classes > 0 && (batch_size == 1 || bi % 2 == 1)
+        {
+            (data_rng.next_u32() as usize % cfg.model.constraint_classes) as u16
+        } else {
+            STEP_QA_IGNORE_LABEL
+        };
+        let action_id = if cfg.model.action_classes > 0 && bi % 2 == 0 {
+            (data_rng.next_u32() as usize % cfg.model.action_classes) as u16
+        } else {
+            STEP_QA_IGNORE_LABEL
+        };
+        records.push(StepQaRecord {
+            q_ids,
+            domain_id,
+            constraint_id,
+            action_id,
+            step_spans,
+            step_tok_ids,
+            ans_ids,
+        });
+    }
+    records
+}
+
+fn run_parity_phase2_v4(
+    cfg: &ExperimentConfig,
+    args: &ParityArgs,
+    device_spec: DeviceSpec,
+) -> Result<(String, ParityPhaseReport)> {
+    let b = cfg.train.batch_size.clamp(1, 2);
+
+    let mut online_rng = ChaCha20Rng::new(args.seed);
+    let mut online_ref = JEPAReasoner::new_phase2_sst(&cfg.model, &mut online_rng)?;
+    if let Some(ref ckpt) = args.ckpt_path {
+        let state = load_model_safetensors(ckpt)?;
+        online_ref.load_safetensors(&state)?;
+    }
+
+    let target_ref = if let Some(ref tgt_ckpt) = args.target_ckpt_path {
+        let mut t_rng = ChaCha20Rng::new(args.seed.wrapping_add(1));
+        let mut tgt = JEPAReasoner::new_phase2_target(&cfg.model, &mut t_rng)?;
+        let state = load_model_safetensors(tgt_ckpt)?;
+        tgt.load_safetensors(&state)?;
+        tgt
+    } else if args.ckpt_path.is_some() {
+        println!(
+            "note: --ckpt provided without --target-ckpt; cloning online backbone into target (ignoring V4 step heads; pass --target-ckpt for full non-identical target coverage)"
+        );
+        let mut tgt = online_ref.clone();
+        tgt.step_heads = None;
+        tgt
+    } else {
+        let mut t_rng = ChaCha20Rng::new(args.seed.wrapping_add(1));
+        JEPAReasoner::new_phase2_target(&cfg.model, &mut t_rng)?
+    };
+
+    let records = synthetic_step_qa_batch(cfg, b, args.seed.wrapping_add(202));
+    let chosen: Vec<&StepQaRecord> = records.iter().collect();
+    let mut dir_rng = ChaCha20Rng::new(args.seed.wrapping_add(303));
+    let dirs = sample_sigreg_dirs(cfg.model.d_model, cfg.train.sigreg_num_slices, &mut dir_rng);
+    let fixed_dirs = Some((dirs.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX));
+
+    let mut online_cand_cpu = online_ref.clone();
+    let target_cand_cpu = target_ref.clone();
+    let cpu = CpuBackend;
+    online_ref.zero_grad();
+    let mut ref_reg_rng = ChaCha20Rng::new(args.seed.wrapping_add(404));
+    let (metrics_ref, ref_trace) = step_qa_step_traced(
+        cfg,
+        &mut online_ref,
+        &target_ref,
+        &cpu,
+        &chosen,
+        1.0,
+        &mut ref_reg_rng,
+        fixed_dirs,
+        true,
+    )?;
+    let _ = metrics_ref.total;
+    let mut ref_stages = ref_trace.ok_or_else(|| {
+        AppError::Format("step_qa_step_traced returned None with trace=true".to_string())
+    })?;
+    append_named_grads(&mut ref_stages, &online_ref.named_grads());
+
+    let (cand_label, cand_stages) = match device_spec {
+        DeviceSpec::Cpu => {
+            online_cand_cpu.zero_grad();
+            let mut cand_reg_rng = ChaCha20Rng::new(args.seed.wrapping_add(404));
+            let (metrics_cand, cand_trace) = step_qa_step_traced(
+                cfg,
+                &mut online_cand_cpu,
+                &target_cand_cpu,
+                &cpu,
+                &chosen,
+                1.0,
+                &mut cand_reg_rng,
+                fixed_dirs,
+                true,
+            )?;
+            let _ = metrics_cand.total;
+            let mut cs = cand_trace.ok_or_else(|| {
+                AppError::Format("step_qa_step_traced returned None with trace=true".to_string())
+            })?;
+            append_named_grads(&mut cs, &online_cand_cpu.named_grads());
+            ("cpu(fp32)".to_string(), cs)
+        }
+        DeviceSpec::Cuda(ordinal) => {
+            #[cfg(feature = "cuda")]
+            {
+                use crate::backend::cuda::{CudaBackend, GradCheckpointMode};
+                use crate::model::cuda_model::CudaReasoner;
+                use crate::train::cuda_trainer::phase2_step_qa_cuda_traced;
+                let mut gpu = CudaBackend::new(ordinal, &cfg.model, b, GradCheckpointMode::Off)?;
+                let mut gpu_online = CudaReasoner::from_cpu(&gpu, &online_cand_cpu, true)?;
+                let mut gpu_target = CudaReasoner::from_cpu(&gpu, &target_cand_cpu, false)?;
+                gpu_online.zero_grad_async()?;
+                let mut cand_reg_rng = ChaCha20Rng::new(args.seed.wrapping_add(404));
+                let cand_trace = phase2_step_qa_cuda_traced(
+                    cfg,
+                    &mut gpu_online,
+                    &mut gpu_target,
+                    &mut gpu,
+                    &chosen,
+                    1.0,
+                    &mut cand_reg_rng,
+                    fixed_dirs,
+                    false,
+                    true,
+                    true,
+                )?;
+                let mut cs = cand_trace.ok_or_else(|| {
+                    AppError::Format(
+                        "phase2_step_qa_cuda_traced returned None with trace=true".to_string(),
+                    )
+                })?;
+                append_cuda_grads(&mut cs, &gpu_online.params())?;
+                (
+                    format!("cuda:{ordinal}({})", gpu.half_precision().name()),
+                    cs,
+                )
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                let _ = ordinal;
+                return Err(AppError::Cuda(
+                    "cuda backend is not compiled in; rebuild with --features cuda".to_string(),
+                ));
+            }
+        }
+    };
+
+    let report = compare_owned_traces(
+        "phase2",
+        &ref_stages,
+        &cand_stages,
+        args.cos_tol,
+        args.abs_tol,
+    )?;
+    Ok((cand_label, report))
+}
+
 fn run_parity_phase2(
     cfg: &ExperimentConfig,
     args: &ParityArgs,
     device_spec: DeviceSpec,
 ) -> Result<(String, ParityPhaseReport)> {
+    if cfg.model.has_step_jepa() || cfg.model.has_inv_dynamics() {
+        return run_parity_phase2_v4(cfg, args, device_spec);
+    }
     let b = cfg.train.batch_size.clamp(1, 2);
     let t = cfg.model.ctx_len.clamp(4, 32);
     let rollout_steps = cfg

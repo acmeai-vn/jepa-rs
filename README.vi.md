@@ -77,6 +77,8 @@ Với pretraining LLM thông thường, các phép nhân ma trận song song l�
 - **Nâng cấp `v0.3.0`: `AF-Muon` (0-AdamW) & `WeaveProfiler` nội kernel**:
   - **`AF-Muon` (`train.optimizer: af_muon`, `optimizer_kind = 2`)**: Loại bỏ hoàn toàn bộ đệm bậc hai `v` của `AdamW` trên toàn model — bảng từ vựng (`tok_emb.weight`, `lm_head.weight` qua *support-aware finite-cap LMO*), tham số 1D/scalar/`lora_*` (chuẩn hóa RMS), và ma trận 2D ẩn (`ASM-Muon`). Trên 12L `d=640, V=32768, d_ff=1792`, VRAM optimizer giảm **`~656 MB` (`AdamW`) → `~412 MB` (`ASM-Muon`) → `~328 MB` (`AF-Muon`, -20.4% so với `ASM-Muon`, -50.0% so với `AdamW`)**. Tùy chỉnh qua `af_muon_cap` (`4.0`), `af_muon_eps` (`1e-8`), `af_muon_aux_lr_scale` (`1.0`).
   - **`WeaveProfiler` (`--features cuda,weave-profile` / `JEPA_WEAVE_PROFILE=1`)**: Profiler nội kernel theo từng warp chỉ tốn 1 thanh ghi 32-bit/warp, `0` shared memory, `0` atomic liên warp, ghi bypass cache 16 byte (`0%` overhead ở bản release mặc định). Truyền `--weave-profile-out <trace.json> [--weave-profile-steps N]` để in bảng warp-stall (`p50`/`p95`/`imbal`) và xuất JSON Perfetto/`chrome://tracing`.
+- **Nâng cấp tùy chọn `v0.4.0`: `StepJEPA` & `A²-JEPA` Scope 1** (mặc định `0`/`0.0` giữ nguyên 100% hành vi `v0.1.0`–`v0.3.1`):
+  - Định dạng `JEPQ` v2 `STEP_QA` (`kind = 5`, `STEP_QA_IGNORE_LABEL = 0xFFFF`) trung lập miền dữ liệu, `StepHeads` / `CudaStepHeads` chỉ phía student (`step_boundary_emb`, `halting_head`, `inv_dynamics`), `DualTalker` `step_slot_emb`, 14 kernel CUDA `FP32` cho step-head, `MetricsDevBuf` 15 slot, cờ `--step-qa <path.jbin>` cho `phase2`, cùng `parity --mode phase2` V4 và bộ self-test Step-QA (kiểm chứng trực tiếp trên Tesla T4 `sm_75` chạy trên `feat/jepa-rs-v0-4-0` trước khi merge `main` / gắn tag `v0.4.0`).
 
 ---
 
@@ -213,7 +215,7 @@ jepa-rs parity \
   --json-out ./runs/parity_phase2.json
 ```
 
-Chạy `jepa-rs --help` để xem toàn bộ tham số tùy chọn (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`, `--ckpt`, `--target-ckpt`, `--seed`, `--cos-tol`, `--abs-tol`, `--json-out`).
+Chạy `jepa-rs --help` để xem toàn bộ tham số tùy chọn (`--max-steps`, `--phase2a-steps`, `--phase2b-steps`, `--stage3a-steps`, `--stage3b-steps`, `--step-qa`, `--val-shards`, `--eval-every`, `--label-smoothing`, `--warm-resume-weights`, `--resume`, `--ckpt`, `--target-ckpt`, `--seed`, `--cos-tol`, `--abs-tol`, `--json-out`).
 
 ---
 
