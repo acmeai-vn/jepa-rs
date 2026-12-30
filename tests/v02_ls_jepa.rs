@@ -361,6 +361,7 @@ fn test_phase2_cpu_checkpoint_logs_multi_horizon_drift_and_endpoint() {
         shards_dir,
         qa_sst_path: None,
         qa_align_path: None,
+        step_qa_path: None,
         phase1_ckpt: p1_path,
         ckpt_dir: ckpt_dir.clone(),
         device: "cpu".to_string(),

@@ -531,6 +531,7 @@ fn test_phase1_phase2_mono_dual_cpu_smoke_with_af_muon() {
         shards_dir: shards_dir.clone(),
         qa_sst_path: Some(qa_sst_path),
         qa_align_path: Some(qa_align_path),
+        step_qa_path: None,
         phase1_ckpt: p1_ckpt.clone(),
         ckpt_dir: p2_dir.clone(),
         device: "cpu".to_string(),

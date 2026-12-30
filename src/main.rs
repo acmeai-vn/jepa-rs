@@ -26,7 +26,7 @@ Usage:
       [--weave-profile-out <path.json>] [--weave-profile-steps N]
 
   jepa-rs phase2 --config <yaml> --shards <dir> --phase1-ckpt <safetensors> \\
-      --ckpt-dir <dir> [--qa-sst <jbin>] [--qa-align <jbin>] \\
+      --ckpt-dir <dir> [--qa-sst <jbin>] [--qa-align <jbin>] [--step-qa <jbin>] \\
       [--device cpu|cuda|cuda:<N>] [--grad-checkpointing auto|on|off] \\
       [--log-every 50] [--resume] [--warm-resume-weights <ckpt_dir>] \\
       [--rewarmup-steps N] [--max-steps N] [--phase2a-steps N] [--phase2b-steps N] \\
@@ -276,6 +276,7 @@ fn run_cli(args: &[String]) -> Result<()> {
                     "--shards",
                     "--qa-sst",
                     "--qa-align",
+                    "--step-qa",
                     "--phase1-ckpt",
                     "--ckpt-dir",
                     "--device",
@@ -303,6 +304,7 @@ fn run_cli(args: &[String]) -> Result<()> {
                 shards_dir: req_path(&flags, "--shards")?,
                 qa_sst_path: flags.values.get("--qa-sst").map(PathBuf::from),
                 qa_align_path: flags.values.get("--qa-align").map(PathBuf::from),
+                step_qa_path: flags.values.get("--step-qa").map(PathBuf::from),
                 phase1_ckpt: req_path(&flags, "--phase1-ckpt")?,
                 ckpt_dir: req_path(&flags, "--ckpt-dir")?,
                 device,

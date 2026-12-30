@@ -5,18 +5,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jepa_rs::AppError;
 use jepa_rs::backend::CpuBackend;
-use jepa_rs::config::{ModelConfig, TrainConfig, parse_config_str};
+use jepa_rs::config::{ExperimentConfig, ModelConfig, OptimizerKind, RegMode, TrainConfig, parse_config_str};
+use jepa_rs::io::json::{JsonValue, parse_json};
 use jepa_rs::io::qa_pack::{
     JBIN_MAGIC, JBIN_VERSION, JBIN_VERSION_V2, KIND_MONO_PROBE, KIND_STEP_QA,
     STEP_QA_IGNORE_LABEL, StepQaRecord, encode_step_qa, load_step_qa,
     validate_and_filter_step_qa,
 };
+use jepa_rs::io::safetensors::{read_safetensors, write_safetensors_atomic};
 use jepa_rs::losses::step_jepa::{bce_with_logits_masked_fwd_bwd, small_ce_masked_fwd_bwd};
 use jepa_rs::model::step_heads::{InvDynLabels, StepHeads, is_v4_step_head_param};
-use jepa_rs::model::{DualTalker, JEPAReasoner};
+use jepa_rs::model::{DualTalker, JEPAReasoner, ReasonerPhase1};
 use jepa_rs::optim::ema::ema_update_backbone;
 use jepa_rs::optim::muon::{ParamOptimKind, classify_param_af_muon, classify_param_optimizer};
 use jepa_rs::rng::ChaCha20Rng;
+use jepa_rs::train::phase2::{
+    Phase2Args, load_filtered_step_qa, run_phase2, validate_phase2_step_qa_args,
+};
 use jepa_rs::train::{build_param_group_meta, is_latent_bridge_param, validate_ema_key_sets};
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1030,4 +1035,350 @@ fn v04_dual_talker_step_slot_emb_keys_and_stage3a_bridge() {
     );
 
     assert!(is_latent_bridge_param("step_slot_emb.weight"));
+}
+
+// --- Task 3: CPU Phase 2 --step-qa loop, CLI guards, telemetry, V3->V4 warm-resume ---
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "jepa_rs_v04_t3_{tag}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn v4_phase2_tiny_exp(with_v4: bool) -> ExperimentConfig {
+    let mut cfg = ExperimentConfig {
+        name: "v04_t3_tiny".to_string(),
+        tier: "test".to_string(),
+        ..ExperimentConfig::default()
+    };
+    cfg.model = v4_tiny_cfg();
+    if !with_v4 {
+        cfg.model.step_max_k = 0;
+        cfg.model.domain_classes = 0;
+        cfg.model.constraint_classes = 0;
+        cfg.model.action_classes = 0;
+    }
+    cfg.train.batch_size = 2;
+    cfg.train.grad_accum_steps = 1;
+    cfg.train.lr = 1e-2;
+    cfg.train.weight_decay = 0.01;
+    cfg.train.warmup_steps = 1;
+    cfg.train.max_steps = 4;
+    cfg.train.grad_clip = 1.0;
+    cfg.train.seed = 2026;
+    cfg.train.ema_m_start = 0.5;
+    cfg.train.ema_m_end = 0.9;
+    cfg.train.cosine_k = 4.0;
+    cfg.train.rollout_k_schedule = vec![2, 3];
+    cfg.train.parallel_sst_frac = 0.5;
+    cfg.train.rollout_loss_weight = 0.5;
+    cfg.train.endpoint_loss_weight = 0.2;
+    cfg.train.qa_align_frac = 0.0;
+    cfg.train.use_vicreg_reg = false;
+    cfg.train.use_sigreg = false;
+    cfg.train.reg_mode = RegMode::WeakSigreg;
+    cfg.train.lambda_sigreg = 0.05;
+    cfg.train.sigreg_num_slices = 4;
+    cfg.train.optimizer = OptimizerKind::AfMuon;
+    cfg.train.checkpoint_every_steps = 1;
+    cfg.train.checkpoint_every_minutes = 60;
+    if with_v4 {
+        cfg.train.step_qa_frac = 1.0;
+        cfg.train.lambda_inv = 0.3;
+        cfg.train.lambda_halt = 0.2;
+    }
+    cfg
+}
+
+fn write_tiny_shard_and_phase1(dir: &TempDir, cfg: &ExperimentConfig) -> (PathBuf, PathBuf) {
+    let shards_dir = dir.path.join("shards");
+    fs::create_dir_all(&shards_dir).unwrap();
+    let mut tok_bytes = Vec::with_capacity(256 * 2);
+    for i in 0..256u16 {
+        tok_bytes.extend_from_slice(&(i % (cfg.model.vocab_size as u16)).to_le_bytes());
+    }
+    fs::write(shards_dir.join("train_000.bin"), tok_bytes).unwrap();
+
+    let p1_path = dir.path.join("phase1.safetensors");
+    let p1 = ReasonerPhase1::new(&cfg.model, &mut ChaCha20Rng::new(101)).unwrap();
+    write_safetensors_atomic(&p1_path, &p1.to_safetensors().unwrap()).unwrap();
+    (shards_dir, p1_path)
+}
+
+fn sample_step_qa_records() -> Vec<StepQaRecord> {
+    vec![
+        StepQaRecord {
+            q_ids: vec![1, 5, 6, 7],
+            domain_id: 0,
+            constraint_id: 1,
+            action_id: 2,
+            step_spans: vec![(0, 3), (3, 2)],
+            step_tok_ids: vec![8, 9, 10, 11, 12],
+            ans_ids: vec![20, 2],
+        },
+        StepQaRecord {
+            q_ids: vec![1, 13, 14],
+            domain_id: 2,
+            constraint_id: STEP_QA_IGNORE_LABEL,
+            action_id: 4,
+            step_spans: vec![(0, 2), (2, 2), (4, 1)],
+            step_tok_ids: vec![15, 16, 17, 18, 19],
+            ans_ids: vec![21, 2],
+        },
+        StepQaRecord {
+            q_ids: vec![1, 3],
+            domain_id: 1,
+            constraint_id: 3,
+            action_id: STEP_QA_IGNORE_LABEL,
+            step_spans: vec![(0, 4)],
+            step_tok_ids: vec![22, 23, 24, 25],
+            ans_ids: vec![26],
+        },
+    ]
+}
+
+fn base_phase2_args(shards_dir: PathBuf, p1_path: PathBuf, ckpt_dir: PathBuf) -> Phase2Args {
+    Phase2Args {
+        shards_dir,
+        qa_sst_path: None,
+        qa_align_path: None,
+        step_qa_path: None,
+        phase1_ckpt: p1_path,
+        ckpt_dir,
+        device: "cpu".to_string(),
+        grad_checkpointing: "off".to_string(),
+        log_every: 0,
+        resume: false,
+        warm_resume_weights: None,
+        rewarmup_steps: 0,
+        max_steps: Some(4),
+        phase2a_steps: None,
+        phase2b_steps: None,
+        weave_profile_out: None,
+        weave_profile_steps: 1,
+    }
+}
+
+#[test]
+fn v04_load_filtered_step_qa_skips_overflow_without_truncating_and_errors_if_empty() {
+    let cfg = v4_tiny_cfg(); // ctx_len=16, step_max_k=4
+
+    // None returns empty Ok.
+    assert!(load_filtered_step_qa(None, &cfg).unwrap().is_empty());
+
+    // Mixed file: 1 valid record + 1 step_count overflow + 1 q_len+step_count overflow.
+    let mixed = vec![
+        StepQaRecord {
+            q_ids: vec![1, 2, 3],
+            domain_id: 1,
+            constraint_id: 0,
+            action_id: 2,
+            step_spans: vec![(0, 2), (2, 2)],
+            step_tok_ids: vec![4, 5, 6, 7],
+            ans_ids: vec![],
+        },
+        StepQaRecord {
+            q_ids: vec![1, 2],
+            domain_id: 0,
+            constraint_id: 0,
+            action_id: 0,
+            step_spans: vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)], // 5 > step_max_k=4
+            step_tok_ids: vec![1, 2, 3, 4, 5],
+            ans_ids: vec![],
+        },
+        StepQaRecord {
+            q_ids: vec![1; 15],
+            domain_id: 0,
+            constraint_id: 0,
+            action_id: 0,
+            step_spans: vec![(0, 1), (1, 1)], // 15 + 2 = 17 > ctx_len=16
+            step_tok_ids: vec![10, 11],
+            ans_ids: vec![],
+        },
+    ];
+    let mixed_bytes = encode_step_qa(&mixed).unwrap();
+    let mixed_file = TempFile::write("t3_mixed", &mixed_bytes);
+    let kept = load_filtered_step_qa(Some(&mixed_file.path), &cfg).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].step_spans.len(), 2);
+
+    // All-overflow file must return Err(AppError::InvalidInput).
+    let all_overflow = encode_step_qa(&mixed[1..]).unwrap();
+    let overflow_file = TempFile::write("t3_all_overflow", &all_overflow);
+    let err = load_filtered_step_qa(Some(&overflow_file.path), &cfg)
+        .expect_err("expected InvalidInput when all step_qa records are skipped");
+    assert!(
+        matches!(err, AppError::InvalidInput(_)),
+        "expected AppError::InvalidInput, got {err:?}"
+    );
+}
+
+#[test]
+fn v04_phase2_cli_step_qa_guards_and_zero_overhead_v3_compat() {
+    let dummy_path = PathBuf::from("step_qa.jbin");
+
+    // --step-qa with step_qa_frac == 0.0 -> Err(AppError::Config)
+    let mut cfg_no_frac = v4_phase2_tiny_exp(true);
+    cfg_no_frac.train.step_qa_frac = 0.0;
+    let err = validate_phase2_step_qa_args(&cfg_no_frac, Some(&dummy_path))
+        .expect_err("expected Config error when step_qa_frac == 0.0");
+    assert!(
+        matches!(err, AppError::Config(_)),
+        "expected AppError::Config, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("step_qa_frac"),
+        "error message should mention step_qa_frac: {err}"
+    );
+
+    // --step-qa with step_max_k == 0 -> Err(AppError::Config)
+    let mut cfg_no_k = v4_phase2_tiny_exp(false);
+    cfg_no_k.train.step_qa_frac = 0.5;
+    let err = validate_phase2_step_qa_args(&cfg_no_k, Some(&dummy_path))
+        .expect_err("expected Config error when step_max_k == 0");
+    assert!(
+        matches!(err, AppError::Config(_)),
+        "expected AppError::Config, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("step_max_k"),
+        "error message should mention step_max_k: {err}"
+    );
+
+    // step_qa_frac > 0.0 without --step-qa warns once and returns Ok.
+    let cfg_warn = v4_phase2_tiny_exp(true);
+    validate_phase2_step_qa_args(&cfg_warn, None).expect("warn-only when step_qa_path is None");
+
+    // Default V3.1 JEPAReasoner has 0 V4 keys.
+    let cfg_v3 = v4_phase2_tiny_exp(false);
+    let r_v3 = JEPAReasoner::new_phase2_sst(&cfg_v3.model, &mut ChaCha20Rng::new(1)).unwrap();
+    assert!(r_v3.step_heads.is_none());
+    assert!(
+        r_v3.to_safetensors()
+            .unwrap()
+            .keys()
+            .all(|k| !is_v4_step_head_param(k))
+    );
+}
+
+#[test]
+fn v04_phase2_cpu_step_qa_e2e_and_telemetry() {
+    let dir = TempDir::new("e2e");
+    let cfg = v4_phase2_tiny_exp(true);
+    let (shards_dir, p1_path) = write_tiny_shard_and_phase1(&dir, &cfg);
+    let step_qa_path = dir.path.join("step_qa.jbin");
+    fs::write(&step_qa_path, encode_step_qa(&sample_step_qa_records()).unwrap()).unwrap();
+
+    let ckpt_dir = dir.path.join("ckpt_v4");
+    let mut args = base_phase2_args(shards_dir, p1_path, ckpt_dir.clone());
+    args.step_qa_path = Some(step_qa_path);
+    args.max_steps = Some(4);
+
+    let out_path = run_phase2(&cfg, &args, &CpuBackend).expect("run_phase2 with step_qa");
+    assert!(out_path.is_file());
+
+    let state_text = fs::read_to_string(ckpt_dir.join("latest").join("train_state.json")).unwrap();
+    let state = parse_json(&state_text).unwrap();
+    for key in ["step_jepa_loss", "inv_loss", "halt_loss", "train_loss"] {
+        match state.get(key) {
+            Some(JsonValue::Number(v)) => {
+                assert!(v.is_finite(), "train_state.json {key} is not finite: {v}");
+            }
+            other => panic!("train_state.json missing numeric {key}, got {other:?}: {state_text}"),
+        }
+    }
+
+    let metrics_text = fs::read_to_string(ckpt_dir.join("metrics.jsonl")).unwrap();
+    assert!(!metrics_text.trim().is_empty());
+    for line in metrics_text.lines() {
+        let obj = parse_json(line).unwrap();
+        for key in ["step_jepa_loss", "inv_loss", "halt_loss"] {
+            assert!(
+                matches!(obj.get(key), Some(JsonValue::Number(v)) if v.is_finite()),
+                "metrics.jsonl line missing finite {key}: {line}"
+            );
+        }
+    }
+
+    let extra_tensors =
+        read_safetensors(&ckpt_dir.join("latest").join("extra_tensors.safetensors")).unwrap();
+    assert!(
+        extra_tensors.keys().all(|k| !is_v4_step_head_param(k)),
+        "target extra_tensors.safetensors must have 0 V4 keys"
+    );
+
+    let model_tensors =
+        read_safetensors(&ckpt_dir.join("latest").join("model.safetensors")).unwrap();
+    assert!(
+        model_tensors.keys().any(|k| is_v4_step_head_param(k)),
+        "online model.safetensors must include V4 head keys"
+    );
+}
+
+#[test]
+fn v04_warm_resume_from_v3_and_strict_resume_v4() {
+    let dir = TempDir::new("warm_resume");
+    let cfg_v3 = v4_phase2_tiny_exp(false);
+    let (shards_dir, p1_path) = write_tiny_shard_and_phase1(&dir, &cfg_v3);
+    let step_qa_path = dir.path.join("step_qa.jbin");
+    fs::write(&step_qa_path, encode_step_qa(&sample_step_qa_records()).unwrap()).unwrap();
+
+    // 1. Save a V3.1 Phase 2 checkpoint (0 V4 keys).
+    let v3_ckpt_dir = dir.path.join("ckpt_v3");
+    let mut v3_args = base_phase2_args(shards_dir.clone(), p1_path.clone(), v3_ckpt_dir.clone());
+    v3_args.max_steps = Some(2);
+    run_phase2(&cfg_v3, &v3_args, &CpuBackend).expect("v3 phase2");
+    let v3_latest = v3_ckpt_dir.join("latest");
+    let v3_model = read_safetensors(&v3_latest.join("model.safetensors")).unwrap();
+    assert!(v3_model.keys().all(|k| !is_v4_step_head_param(k)));
+
+    // 2. Warm-resume V3.1 weights into a V4 config and run steps 3..4.
+    let cfg_v4 = v4_phase2_tiny_exp(true);
+    let v4_ckpt_dir = dir.path.join("ckpt_v4");
+    let mut v4_args = base_phase2_args(shards_dir.clone(), p1_path.clone(), v4_ckpt_dir.clone());
+    v4_args.step_qa_path = Some(step_qa_path.clone());
+    v4_args.warm_resume_weights = Some(v3_latest);
+    v4_args.rewarmup_steps = 1;
+    v4_args.max_steps = Some(4);
+    run_phase2(&cfg_v4, &v4_args, &CpuBackend).expect("warm-resume v3 -> v4");
+
+    let state_text =
+        fs::read_to_string(v4_ckpt_dir.join("latest").join("train_state.json")).unwrap();
+    let state = parse_json(&state_text).unwrap();
+    assert_eq!(state.get("step"), Some(&JsonValue::Number(4.0)));
+
+    // 3. Remove a V4 key from latest/model.safetensors and verify strict --resume fails with Format.
+    let v4_model_path = v4_ckpt_dir.join("latest").join("model.safetensors");
+    let mut v4_model = read_safetensors(&v4_model_path).unwrap();
+    let removed = v4_model.remove("halting_head.weight");
+    assert!(removed.is_some(), "expected halting_head.weight in V4 model");
+    write_safetensors_atomic(&v4_model_path, &v4_model).unwrap();
+
+    let mut resume_args = base_phase2_args(shards_dir, p1_path, v4_ckpt_dir);
+    resume_args.step_qa_path = Some(step_qa_path);
+    resume_args.resume = true;
+    resume_args.max_steps = Some(5);
+    let err = run_phase2(&cfg_v4, &resume_args, &CpuBackend)
+        .expect_err("expected strict --resume to reject missing V4 key");
+    assert!(
+        matches!(err, AppError::Format(_)),
+        "expected AppError::Format, got {err:?}"
+    );
 }

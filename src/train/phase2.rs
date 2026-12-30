@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::backend::{Backend, DeviceSpec, Tensor};
-use crate::config::{ExperimentConfig, RegMode};
+use crate::config::{ExperimentConfig, ModelConfig, RegMode};
 use crate::error::{AppError, Result};
 use crate::io::checkpoint::{
     append_metrics_jsonl, load_checkpoint, load_model_safetensors, load_warm_resume_weights,
@@ -10,15 +10,19 @@ use crate::io::checkpoint::{
 };
 use crate::io::json::JsonValue;
 use crate::io::memmap::{MemmapShardDataset, discover_train_shards};
-use crate::io::qa_pack::{QaAlignRecord, QaSstRecord, load_qa_align, load_qa_sst};
+use crate::io::qa_pack::{
+    QaAlignRecord, QaSstRecord, StepQaRecord, load_qa_align, load_qa_sst, load_step_qa,
+    validate_and_filter_step_qa,
+};
 use crate::io::safetensors::write_safetensors_atomic;
 use crate::losses::infonce::{adaptive_avg_pool1d_varlen_fwd, infonce_fwd_bwd};
 use crate::losses::polarreg::{polarreg_dir_fwd_bwd, polarreg_radial_fwd_bwd};
 use crate::losses::sigreg::sigreg_fwd_bwd;
 use crate::losses::sst::cosine_sst_fwd_bwd;
+use crate::losses::step_jepa::bce_with_logits_masked_fwd_bwd;
 use crate::losses::vicreg::vicreg_unif_fwd_bwd;
 use crate::losses::weak_sigreg::weak_sigreg_fwd_bwd;
-use crate::model::JEPAReasoner;
+use crate::model::{InvDynLabels, JEPAReasoner, NamedTraceStages};
 use crate::optim::ema::ema_update_backbone;
 use crate::optim::muon::{HybridOptimizerState, MuonHyperparams};
 use crate::optim::schedule::{
@@ -45,6 +49,7 @@ pub struct Phase2Args {
     pub shards_dir: PathBuf,
     pub qa_sst_path: Option<PathBuf>,
     pub qa_align_path: Option<PathBuf>,
+    pub step_qa_path: Option<PathBuf>,
     pub phase1_ckpt: PathBuf,
     pub ckpt_dir: PathBuf,
     pub device: String,
@@ -1142,12 +1147,453 @@ pub(crate) fn run_collapse_probe<B: Backend>(
     Ok(Some((collapse, drift)))
 }
 
+#[allow(dead_code)] // `total`, `endpoint`, and `cos_sim` are consumed by Task 5 (`parity.rs`).
+pub(crate) struct StepQaMetrics {
+    pub total: f64,
+    pub step_jepa: f64,
+    pub inv_loss: f64,
+    pub halt_loss: f64,
+    pub vicreg: f64,
+    pub sigreg: f64,
+    pub endpoint: f64,
+    pub cos_sim: f64,
+}
+
+pub fn load_filtered_step_qa(path: Option<&Path>, cfg: &ModelConfig) -> Result<Vec<StepQaRecord>> {
+    let Some(p) = path else {
+        return Ok(Vec::new());
+    };
+    let raw = load_step_qa(p)?;
+    let (kept, skipped) = validate_and_filter_step_qa(raw, cfg)?;
+    if skipped > 0 {
+        eprintln!(
+            "[phase2] step_qa filter skipped {skipped} record(s) overflowing step_max_k ({}) or ctx_len ({}); kept {}",
+            cfg.step_max_k,
+            cfg.ctx_len,
+            kept.len()
+        );
+    }
+    if kept.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "all step_qa records in '{}' were skipped after filtering (step_max_k={}, ctx_len={})",
+            p.display(),
+            cfg.step_max_k,
+            cfg.ctx_len
+        )));
+    }
+    Ok(kept)
+}
+
+pub fn validate_phase2_step_qa_args(
+    cfg: &ExperimentConfig,
+    step_qa_path: Option<&Path>,
+) -> Result<()> {
+    if step_qa_path.is_some() {
+        if cfg.train.step_qa_frac == 0.0 {
+            return Err(AppError::Config(
+                "--step-qa requires train.step_qa_frac > 0.0".to_string(),
+            ));
+        }
+        if !cfg.model.has_step_jepa() {
+            return Err(AppError::Config(
+                "--step-qa requires model.step_max_k > 0".to_string(),
+            ));
+        }
+    } else if cfg.train.step_qa_frac > 0.0 {
+        eprintln!(
+            "[phase2] warning: train.step_qa_frac={} > 0.0 without --step-qa; running standard SST steps",
+            cfg.train.step_qa_frac
+        );
+    }
+    Ok(())
+}
+
+/// Shared CPU Step-QA forward/backward step with optional stage tracing for parity checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_qa_step_traced<B: Backend>(
+    cfg: &ExperimentConfig,
+    online: &mut JEPAReasoner,
+    target: &JEPAReasoner,
+    backend: &B,
+    chosen: &[&StepQaRecord],
+    loss_scale: f32,
+    rng: &mut ChaCha20Rng,
+    fixed_dirs: Option<(&[f32], usize, f32)>,
+    trace: bool,
+) -> Result<(StepQaMetrics, Option<NamedTraceStages>)> {
+    let b = chosen.len();
+    if b == 0 {
+        return Ok((
+            StepQaMetrics {
+                total: 0.0,
+                step_jepa: 0.0,
+                inv_loss: 0.0,
+                halt_loss: 0.0,
+                vicreg: 0.0,
+                sigreg: 0.0,
+                endpoint: 0.0,
+                cos_sim: 0.0,
+            },
+            if trace { Some(Vec::new()) } else { None },
+        ));
+    }
+
+    let d_model = cfg.model.d_model;
+    let q_max = chosen.iter().map(|r| r.q_ids.len()).max().unwrap_or(0);
+    let rollout_ks: Vec<usize> = chosen.iter().map(|r| r.step_spans.len()).collect();
+    let max_steps = rollout_ks.iter().copied().max().unwrap_or(0);
+    let roll_rows = b * max_steps;
+
+    // 1. Target step latents (no-grad EMA target): flatten active (bi, s) spans, encode, pool m=1.
+    let mut step_coords: Vec<(usize, usize)> = Vec::new();
+    let mut step_lens: Vec<usize> = Vec::new();
+    let mut s_max = 0usize;
+    for (bi, rec) in chosen.iter().enumerate() {
+        for (s, &(_off, len)) in rec.step_spans.iter().enumerate() {
+            let l = len as usize;
+            step_coords.push((bi, s));
+            step_lens.push(l);
+            s_max = s_max.max(l);
+        }
+    }
+    let n_active = step_coords.len();
+    let mut step_padded = vec![0u32; n_active * s_max];
+    for (row_i, &(bi, s)) in step_coords.iter().enumerate() {
+        let (off, len) = chosen[bi].step_spans[s];
+        let start = off as usize;
+        let end = start + (len as usize);
+        let tok_slice = &chosen[bi].step_tok_ids[start..end];
+        let dst_off = row_i * s_max;
+        for (ti, &tok) in tok_slice.iter().enumerate() {
+            step_padded[dst_off + ti] = tok as u32;
+        }
+    }
+    let (z_step_enc, _) = target.forward_encode_latents_with_cache(
+        backend,
+        &step_padded,
+        n_active,
+        s_max,
+        Some(&step_lens),
+        None,
+        false,
+        None,
+    )?;
+    let z_step_pooled = adaptive_avg_pool1d_varlen_fwd(&z_step_enc, &step_lens, 1, d_model);
+
+    let mut tgt_rollout = vec![0.0f32; roll_rows * d_model];
+    let mut rollout_mask = vec![false; roll_rows];
+    for (row_i, &(bi, s)) in step_coords.iter().enumerate() {
+        let src_off = row_i * d_model;
+        let dst_off = (bi * max_steps + s) * d_model;
+        tgt_rollout[dst_off..dst_off + d_model]
+            .copy_from_slice(&z_step_pooled[src_off..src_off + d_model]);
+        rollout_mask[bi * max_steps + s] = true;
+    }
+
+    // 2. Student question prefill & K_max_b-step rollout with step_boundary_emb.
+    let mut q_padded = vec![0u32; b * q_max];
+    let mut t0s = Vec::with_capacity(b);
+    for (bi, rec) in chosen.iter().enumerate() {
+        t0s.push(rec.q_ids.len());
+        let dst_off = bi * q_max;
+        for (ti, &tok) in rec.q_ids.iter().enumerate() {
+            q_padded[dst_off + ti] = tok as u32;
+        }
+    }
+    let (out, cache) = online.prefill_and_rollout_fwd_cached_step(
+        backend,
+        &q_padded,
+        b,
+        q_max,
+        &t0s,
+        &t0s,
+        &rollout_ks,
+        false,
+        None,
+        true,
+        None,
+        true,
+    )?;
+
+    // 3. L_step-jepa (cosine SST + optional convex endpoint blend inside 1.0) + collapse reg.
+    let k_cos = cfg.train.cosine_k as f32;
+    let w_end = cfg.train.endpoint_loss_weight as f32;
+    let pred_roll_t = Tensor::from_vec(vec![roll_rows, d_model], out.p_rollout.clone())?;
+    let tgt_roll_t = Tensor::from_vec(vec![roll_rows, d_model], tgt_rollout)?;
+    let (rollout_loss, cos_sim, d_p_roll_sst) =
+        cosine_sst_fwd_bwd(&pred_roll_t, &tgt_roll_t, Some(&rollout_mask), k_cos);
+
+    let mut d_p_rollout = vec![0.0f32; roll_rows * d_model];
+    let (endpoint_loss, step_jepa_loss) = if w_end > 0.0 {
+        let mut endpoint_mask = vec![false; roll_rows];
+        for (bi, &rk) in rollout_ks.iter().enumerate() {
+            if rk >= 1 {
+                endpoint_mask[bi * max_steps + (rk - 1)] = true;
+            }
+        }
+        let (ep_loss, _cos_ep, d_p_ep) =
+            cosine_sst_fwd_bwd(&pred_roll_t, &tgt_roll_t, Some(&endpoint_mask), k_cos);
+        add_scaled(&mut d_p_rollout, &d_p_roll_sst.data, (1.0 - w_end) * loss_scale);
+        add_scaled(&mut d_p_rollout, &d_p_ep.data, w_end * loss_scale);
+        (ep_loss, (1.0 - w_end) * rollout_loss + w_end * ep_loss)
+    } else {
+        add_scaled(&mut d_p_rollout, &d_p_roll_sst.data, loss_scale);
+        (0.0, rollout_loss)
+    };
+
+    let mut vicreg_loss = 0.0f32;
+    if cfg.train.use_vicreg_reg {
+        let (vl, d_vl) = vicreg_unif_fwd_bwd(
+            &out.p_rollout,
+            roll_rows,
+            d_model,
+            Some(&rollout_mask),
+            cfg.train.lambda_var as f32,
+            cfg.train.lambda_cov as f32,
+            cfg.train.lambda_unif as f32,
+        );
+        vicreg_loss = vl;
+        add_scaled(&mut d_p_rollout, &d_vl, loss_scale);
+    }
+
+    let mut sigreg_loss = 0.0f32;
+    let mut d_rollout_l2_norm: Option<Vec<f32>> = None;
+    if let Some(reg_mode) = cfg.train.active_reg_mode() {
+        let lam = cfg.train.lambda_sigreg as f32;
+        let ns = cfg.train.sigreg_num_slices;
+        let s = lam * loss_scale;
+        match reg_mode {
+            RegMode::Sigreg => {
+                let sampled_dirs;
+                let (dirs, num_knots, t_max_s) = match fixed_dirs {
+                    Some((d, nk, tm)) => (d, nk, tm),
+                    None => {
+                        sampled_dirs = sample_sigreg_dirs(d_model, ns, rng);
+                        (sampled_dirs.as_slice(), SIGREG_NUM_KNOTS, SIGREG_T_MAX)
+                    }
+                };
+                let (sl, d_sl) = sigreg_fwd_bwd(
+                    &out.p_rollout,
+                    roll_rows,
+                    d_model,
+                    Some(&rollout_mask),
+                    dirs,
+                    ns,
+                    num_knots,
+                    t_max_s,
+                );
+                sigreg_loss = lam * sl;
+                add_scaled(&mut d_p_rollout, &d_sl, s);
+            }
+            RegMode::WeakSigreg => {
+                let sampled_dirs;
+                let dirs = match fixed_dirs {
+                    Some((d, _, _)) => d,
+                    None => {
+                        sampled_dirs = sample_sigreg_dirs(d_model, ns, rng);
+                        sampled_dirs.as_slice()
+                    }
+                };
+                let (sl, d_sl) = weak_sigreg_fwd_bwd(
+                    &out.p_rollout,
+                    roll_rows,
+                    d_model,
+                    Some(&rollout_mask),
+                    dirs,
+                    ns,
+                );
+                sigreg_loss = lam * sl;
+                add_scaled(&mut d_p_rollout, &d_sl, s);
+            }
+            RegMode::PolarReg => {
+                let (dp, d_dp) =
+                    polarreg_dir_fwd_bwd(&out.p_rollout, roll_rows, d_model, Some(&rollout_mask));
+                let rollout_l2 = cache.rollout_l2_norm();
+                let (rp, d_rp) =
+                    polarreg_radial_fwd_bwd(&rollout_l2, roll_rows, d_model, Some(&rollout_mask));
+                sigreg_loss = lam * (dp + rp);
+                add_scaled(&mut d_p_rollout, &d_dp, s);
+                d_rollout_l2_norm = Some(d_rp.into_iter().map(|v| v * s).collect());
+            }
+        }
+    }
+
+    // 4. HaltingHead (masked BCE; unscaled weighted loss, gradients scaled by loss_scale).
+    let mut halt_loss = 0.0f32;
+    let mut halt_logits_trace: Option<Vec<f32>> = None;
+    if cfg.train.lambda_halt > 0.0 {
+        let mut halt_targets = vec![0.0f32; roll_rows];
+        let mut halt_mask = vec![0u8; roll_rows];
+        for (bi, &rk) in rollout_ks.iter().enumerate() {
+            for s in 0..rk {
+                let idx = bi * max_steps + s;
+                halt_mask[idx] = 1;
+                if s + 1 == rk {
+                    halt_targets[idx] = 1.0;
+                }
+            }
+        }
+        let sh = online.step_heads.as_mut().ok_or_else(|| {
+            AppError::Config("lambda_halt > 0 requires step_heads (model.step_max_k > 0)".to_string())
+        })?;
+        let (halt_logits, _hc) = sh.halting_fwd(&out.p_rollout, roll_rows);
+        let (hl, mut d_halt_logits) = bce_with_logits_masked_fwd_bwd(
+            &halt_logits,
+            &halt_targets,
+            Some(&halt_mask),
+            cfg.train.lambda_halt as f32,
+        );
+        halt_loss = hl;
+        if loss_scale != 1.0 {
+            for g in &mut d_halt_logits {
+                *g *= loss_scale;
+            }
+        }
+        if loss_scale != 0.0 {
+            let d_p_halt = sh.halting_bwd(&out.p_rollout, &d_halt_logits, roll_rows);
+            add_scaled(&mut d_p_rollout, &d_p_halt, 1.0);
+        }
+        if trace {
+            halt_logits_trace = Some(halt_logits);
+        }
+    }
+
+    // 5. InverseDynamicsHead (masked CE; unscaled weighted loss, gradients scaled by loss_scale).
+    let mut inv_loss = 0.0f32;
+    let mut d_p_prefix: Option<Vec<f32>> = None;
+    let mut inv_cache_trace = None;
+    if cfg.train.lambda_inv > 0.0 && cfg.model.has_inv_dynamics() {
+        let mut z_q = Vec::with_capacity(b * d_model);
+        let mut p0 = Vec::with_capacity(b * d_model);
+        let mut dom_labels = Vec::with_capacity(b);
+        let mut con_labels = Vec::with_capacity(b);
+        let mut act_labels = Vec::with_capacity(b);
+        for (bi, rec) in chosen.iter().enumerate() {
+            let zq_off = (bi * q_max + (t0s[bi] - 1)) * d_model;
+            z_q.extend_from_slice(&out.p_prefix[zq_off..zq_off + d_model]);
+            let p0_off = (bi * max_steps) * d_model;
+            p0.extend_from_slice(&out.p_rollout[p0_off..p0_off + d_model]);
+            dom_labels.push(rec.domain_id);
+            con_labels.push(rec.constraint_id);
+            act_labels.push(rec.action_id);
+        }
+        let sh = online.step_heads.as_mut().ok_or_else(|| {
+            AppError::Config(
+                "lambda_inv > 0 requires step_heads (model.step_max_k > 0)".to_string(),
+            )
+        })?;
+        let (il, d_z_q, d_p0, ic) = sh.inv_dyn_fwd_bwd(
+            &z_q,
+            &p0,
+            InvDynLabels {
+                domain: &dom_labels,
+                constraint: &con_labels,
+                action: &act_labels,
+            },
+            b,
+            cfg.train.lambda_inv as f32,
+            loss_scale,
+            cfg.model.norm_eps as f32,
+        );
+        inv_loss = il;
+        let mut dp = vec![0.0f32; b * q_max * d_model];
+        for bi in 0..b {
+            let dst_zq = (bi * q_max + (t0s[bi] - 1)) * d_model;
+            let src_zq = bi * d_model;
+            add_scaled(
+                &mut dp[dst_zq..dst_zq + d_model],
+                &d_z_q[src_zq..src_zq + d_model],
+                1.0,
+            );
+            let dst_p0 = (bi * max_steps) * d_model;
+            add_scaled(
+                &mut d_p_rollout[dst_p0..dst_p0 + d_model],
+                &d_p0[src_zq..src_zq + d_model],
+                1.0,
+            );
+        }
+        d_p_prefix = Some(dp);
+        if trace {
+            inv_cache_trace = Some(ic);
+        }
+    }
+
+    // 6. Backward through prefill + rollout + step_boundary_emb.
+    online.prefill_and_rollout_bwd_with_radial(
+        backend,
+        &cache,
+        None,
+        d_p_prefix.as_deref(),
+        None,
+        Some(&d_p_rollout),
+        None,
+        None,
+        None,
+        d_rollout_l2_norm.as_deref(),
+    )?;
+
+    let total = (step_jepa_loss + inv_loss + halt_loss + vicreg_loss + sigreg_loss) as f64;
+    let trace_stages = if trace {
+        let mut stages: NamedTraceStages = Vec::new();
+        let (embed, blocks) = cache.extract_prefix_trace();
+        stages.push(("embed".to_string(), embed));
+        for (i, (pa, pm)) in blocks.into_iter().enumerate() {
+            stages.push((format!("blocks.{i}.post_attn"), pa));
+            stages.push((format!("blocks.{i}.post_mlp"), pm));
+        }
+        stages.push(("norm_f".to_string(), out.z_enc_prefix.clone()));
+        stages.push(("predictor".to_string(), out.p_prefix.clone()));
+        for s in 0..out.max_steps {
+            let mut step_vec = Vec::with_capacity(b * d_model);
+            for bi in 0..b {
+                let off = (bi * out.max_steps + s) * d_model;
+                step_vec.extend_from_slice(&out.p_rollout[off..off + d_model]);
+            }
+            stages.push((format!("rollout_step_{s}"), step_vec));
+        }
+        if let Some(hl) = halt_logits_trace {
+            stages.push(("halting_logits".to_string(), hl));
+        }
+        if let Some(ic) = inv_cache_trace {
+            stages.push(("inv_dynamics.norm".to_string(), ic.norm_h));
+            if let Some(lg) = ic.domain_logits {
+                stages.push(("inv_dynamics.domain_logits".to_string(), lg));
+            }
+            if let Some(lg) = ic.constraint_logits {
+                stages.push(("inv_dynamics.constraint_logits".to_string(), lg));
+            }
+            if let Some(lg) = ic.action_logits {
+                stages.push(("inv_dynamics.action_logits".to_string(), lg));
+            }
+        }
+        stages.push(("loss".to_string(), vec![total as f32]));
+        Some(stages)
+    } else {
+        None
+    };
+
+    Ok((
+        StepQaMetrics {
+            total,
+            step_jepa: step_jepa_loss as f64,
+            inv_loss: inv_loss as f64,
+            halt_loss: halt_loss as f64,
+            vicreg: vicreg_loss as f64,
+            sigreg: sigreg_loss as f64,
+            endpoint: endpoint_loss as f64,
+            cos_sim: cos_sim as f64,
+        },
+        trace_stages,
+    ))
+}
+
 pub fn run_phase2<B: Backend>(
     cfg: &ExperimentConfig,
     args: &Phase2Args,
     backend: &B,
 ) -> Result<PathBuf> {
     cfg.validate()?;
+    validate_phase2_step_qa_args(cfg, args.step_qa_path.as_deref())?;
     match DeviceSpec::parse(&args.device)? {
         DeviceSpec::Cpu => {}
         DeviceSpec::Cuda(_) => {
@@ -1160,6 +1606,7 @@ pub fn run_phase2<B: Backend>(
     std::fs::create_dir_all(&args.ckpt_dir)?;
     let qa_sst = load_filtered_qa_sst(args.qa_sst_path.as_deref(), cfg.model.ctx_len)?;
     let qa_align = load_filtered_qa_align(args.qa_align_path.as_deref(), cfg.model.ctx_len)?;
+    let step_qa = load_filtered_step_qa(args.step_qa_path.as_deref(), &cfg.model)?;
     let has_qa = !qa_sst.is_empty() || !qa_align.is_empty();
 
     let (p2a_steps, p2b_steps) = resolve_phase2_steps(
@@ -1180,7 +1627,7 @@ pub fn run_phase2<B: Backend>(
 
     let mut init_rng = ChaCha20Rng::new(cfg.train.seed);
     let mut online = JEPAReasoner::new_phase2_sst(&cfg.model, &mut init_rng)?;
-    let mut target = JEPAReasoner::new_phase2_sst(&cfg.model, &mut init_rng)?;
+    let mut target = JEPAReasoner::new_phase2_target(&cfg.model, &mut init_rng)?;
 
     let phase1_state = load_model_safetensors(&args.phase1_ckpt)?;
     online.load_phase1_state_dict(&phase1_state)?;
@@ -1252,9 +1699,9 @@ pub fn run_phase2<B: Backend>(
         let ckpt = load_checkpoint(&args.ckpt_dir, "latest")?;
         online.load_safetensors(&ckpt.model)?;
         if let Some(ref extra) = ckpt.extra {
-            target.load_safetensors(extra)?;
+            target.load_safetensors_ignore_v4_heads(extra)?;
         } else {
-            target.load_safetensors(&ckpt.model)?;
+            target.load_safetensors_ignore_v4_heads(&ckpt.model)?;
         }
         if let Some(ref opt_t) = ckpt.optimizer {
             opt_state = HybridOptimizerState::load_from_safetensors(
@@ -1271,11 +1718,17 @@ pub fn run_phase2<B: Backend>(
         best_loss = parse_state_f64(&ckpt.state, "best_val_loss", f64::INFINITY);
     } else if let Some(ref warm_dir) = args.warm_resume_weights {
         let warm = load_warm_resume_weights(warm_dir)?;
-        online.load_safetensors(&warm.model)?;
+        let missing_v4 = online.load_safetensors_warm_resume(&warm.model)?;
+        if !missing_v4.is_empty() {
+            eprintln!(
+                "[phase2] warm-resume: initialized {} missing V4 head tensor(s) from scratch",
+                missing_v4.len()
+            );
+        }
         if let Some(ref extra) = warm.extra {
-            target.load_safetensors(extra)?;
+            target.load_safetensors_ignore_v4_heads(extra)?;
         } else {
-            target.load_safetensors(&warm.model)?;
+            target.load_safetensors_ignore_v4_heads(&warm.model)?;
         }
         start_step = warm.step;
         best_loss = warm.best_val_loss;
@@ -1315,6 +1768,12 @@ pub fn run_phase2<B: Backend>(
     };
 
     let mut last_probe: Option<(Vec<u32>, usize, usize, Vec<usize>)> = None;
+    let use_step_qa = !step_qa.is_empty() && cfg.train.step_qa_frac > 0.0;
+    let mut sum_step_jepa = 0.0f64;
+    let mut sum_inv = 0.0f64;
+    let mut sum_halt = 0.0f64;
+    let mut step_qa_count = 0usize;
+    let mut steps_since_flush = 0usize;
 
     for step in (start_step + 1)..=total_steps {
         let lr_mult = if is_warm_resumed && args.rewarmup_steps > 0 {
@@ -1338,8 +1797,37 @@ pub fn run_phase2<B: Backend>(
         let mut sm = StepMetrics::default();
         let grad_accum = cfg.train.grad_accum_steps;
         let grad_scale = 1.0 / (grad_accum as f32);
+        steps_since_flush += 1;
 
         for _ in 0..grad_accum {
+            if use_step_qa && (rng.next_f32() as f64) < cfg.train.step_qa_frac {
+                let b = cfg.train.batch_size;
+                let chosen: Vec<&StepQaRecord> = (0..b)
+                    .map(|_| &step_qa[rng.gen_range(step_qa.len())])
+                    .collect();
+                let (m, _) = step_qa_step_traced(
+                    cfg,
+                    &mut online,
+                    &target,
+                    backend,
+                    &chosen,
+                    grad_scale,
+                    &mut rng,
+                    None,
+                    false,
+                )?;
+                let mf = grad_scale as f64;
+                // Keep step_jepa/inv/halt in window accumulators to avoid double-counting in train_loss.
+                accum_loss += (m.vicreg + m.sigreg) * mf;
+                sm.vicreg_loss += m.vicreg * mf;
+                sm.sigreg_loss += m.sigreg * mf;
+                sum_step_jepa += m.step_jepa * mf;
+                sum_inv += m.inv_loss * mf;
+                sum_halt += m.halt_loss * mf;
+                step_qa_count += 1;
+                continue;
+            }
+
             let replay_w = if is_phase2b && cfg.train.phase2b_replay_frac > 0.0 {
                 cfg.train.phase2b_replay_frac as f32
             } else {
@@ -1615,8 +2103,13 @@ pub fn run_phase2<B: Backend>(
         let save_now = timer.should_save(step, total_steps);
         let log_now = should_log_step(step, total_steps, args.log_every);
         if save_now {
-            let is_best = accum_loss < best_loss;
-            best_loss = best_loss.min(accum_loss);
+            let flush_train_loss = if cfg.train.step_qa_frac > 0.0 {
+                accum_loss + (sum_step_jepa + sum_inv + sum_halt) / (steps_since_flush.max(1) as f64)
+            } else {
+                accum_loss
+            };
+            let is_best = flush_train_loss < best_loss;
+            best_loss = best_loss.min(flush_train_loss);
 
             let mut state_map = BTreeMap::new();
             insert_str(&mut state_map, "phase", phase_tag);
@@ -1624,7 +2117,7 @@ pub fn run_phase2<B: Backend>(
             insert_usize(&mut state_map, "ema_step", step);
             insert_f64(&mut state_map, "ema_momentum", ema_m as f64);
             insert_f64(&mut state_map, "best_val_loss", best_loss);
-            insert_f64(&mut state_map, "train_loss", accum_loss);
+            insert_f64(&mut state_map, "train_loss", flush_train_loss);
             insert_f64(&mut state_map, "lr", cur_lr);
             insert_f64(&mut state_map, "lr_mult", lr_mult as f64);
             if sm.has_sst {
@@ -1640,6 +2133,17 @@ pub fn run_phase2<B: Backend>(
                 insert_f64(&mut state_map, "chunk_loss", sm.chunk_loss);
                 insert_f64(&mut state_map, "infonce_loss", sm.infonce_loss);
                 insert_f64(&mut state_map, "ans_cos_sim", sm.ans_cos_sim);
+            }
+            if cfg.train.step_qa_frac > 0.0 {
+                let denom = step_qa_count as f64;
+                let (sj, il, hl) = if step_qa_count > 0 {
+                    (sum_step_jepa / denom, sum_inv / denom, sum_halt / denom)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                insert_f64(&mut state_map, "step_jepa_loss", sj);
+                insert_f64(&mut state_map, "inv_loss", il);
+                insert_f64(&mut state_map, "halt_loss", hl);
             }
             insert_f64(&mut state_map, "vicreg_loss", sm.vicreg_loss);
             insert_f64(&mut state_map, "sigreg_loss", sm.sigreg_loss);
@@ -1706,6 +2210,11 @@ pub fn run_phase2<B: Backend>(
             )?;
             append_metrics_jsonl(&args.ckpt_dir, &state_json)?;
             timer.mark_saved();
+            sum_step_jepa = 0.0;
+            sum_inv = 0.0;
+            sum_halt = 0.0;
+            step_qa_count = 0;
+            steps_since_flush = 0;
         }
         if log_now {
             println!(
