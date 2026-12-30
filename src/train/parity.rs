@@ -396,7 +396,10 @@ fn run_parity_phase1(
                 let (mut cs, _) =
                     gpu_model.trace_forward_bwd(&mut gpu, &input_ids, &targets, b, t, 1.0)?;
                 append_cuda_grads(&mut cs, &gpu_model.params())?;
-                (format!("cuda:{ordinal}(bf16)"), cs)
+                (
+                    format!("cuda:{ordinal}({})", gpu.half_precision().name()),
+                    cs,
+                )
             }
             #[cfg(not(feature = "cuda"))]
             {
