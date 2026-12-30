@@ -1841,6 +1841,48 @@ pub fn run_cuda_self_test(
             TOL_FP32,
         ));
     }
+    // Real-scale d=640, n=512 parity check for coalesced FP32 vicreg_tiled + 1-pass unif_bwd.
+    {
+        let (n, d) = (512usize, 640usize);
+        let z = fill_uniform(&mut rng, n * d, 0.5);
+        let mask_b: Vec<bool> = (0..n).map(|i| i % 11 != 0).collect();
+        let mask_u: Vec<u8> = mask_b.iter().map(|&v| u8::from(v)).collect();
+        let (ref_vl, ref_vg) = vicreg_unif_fwd_bwd(&z, n, d, Some(&mask_b), 0.40, 0.02, 0.15);
+        let dz_in = upload_f32(&stream, &z)?;
+        let dm = upload_u8(&stream, &mask_u)?;
+        let ddz_v = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), n * d)?;
+        let dl_v = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), 1)?;
+        // SAFETY: Buffers match `[n, d]` FP32 and `[n]` u8 mask.
+        unsafe {
+            gpu.launch_vicreg_unif_fwd_bwd(
+                dz_in.ptr(),
+                Some(dm.ptr()),
+                n,
+                d,
+                0.40,
+                0.02,
+                0.15,
+                ddz_v.ptr(),
+                Some(dl_v.ptr()),
+                None,
+                None,
+            )?;
+        }
+        rows.push(SelfTestRow::from_slices(
+            "cuda_vicreg_d640_loss",
+            "loss",
+            &download_f32(&dl_v)?,
+            &[ref_vl],
+            TOL_FP32,
+        ));
+        rows.push(SelfTestRow::from_slices(
+            "cuda_vicreg_d640_grad",
+            "loss",
+            &download_f32(&ddz_v)?,
+            &ref_vg,
+            TOL_FP32,
+        ));
+    }
     {
         let (b, max_len, m, d) = (4usize, 7usize, 4usize, 16usize);
         let z_ans = fill_uniform(&mut rng, b * max_len * d, 0.8);

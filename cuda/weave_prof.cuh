@@ -51,6 +51,8 @@ struct __align__(16) WeaveEvent {
 #define WEAVE_PID_GRAD_WRITE 18u
 #define WEAVE_PID_STATS_REDUCE 19u
 #define WEAVE_PID_COV_UNIF 20u
+#define WEAVE_PID_UNIF_DOTS 21u
+#define WEAVE_PID_UNIF_BWD 22u
 
 #ifdef JEPA_WEAVE_PROFILE
 

@@ -49,6 +49,8 @@ pub const WEAVE_PID_COV_REDUCE: u8 = 17;
 pub const WEAVE_PID_GRAD_WRITE: u8 = 18;
 pub const WEAVE_PID_STATS_REDUCE: u8 = 19;
 pub const WEAVE_PID_COV_UNIF: u8 = 20;
+pub const WEAVE_PID_UNIF_DOTS: u8 = 21;
+pub const WEAVE_PID_UNIF_BWD: u8 = 22;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -161,6 +163,8 @@ pub fn phase_name(pid: u8) -> &'static str {
         WEAVE_PID_GRAD_WRITE => "grad_write",
         WEAVE_PID_STATS_REDUCE => "stats_reduce",
         WEAVE_PID_COV_UNIF => "cov_unif",
+        WEAVE_PID_UNIF_DOTS => "unif_dots",
+        WEAVE_PID_UNIF_BWD => "unif_bwd",
         _ => "unknown_phase",
     }
 }

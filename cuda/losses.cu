@@ -645,8 +645,10 @@ extern "C" __global__ void vicreg_prep_mask_kernel(
 }
 
 // 4b. Center scaled columns (writing optional `zc_out`) and compute variance term + grad.
-// Launch: grid=(dim, 1, 1), block=(256, 1, 1), smem=0 (static).
-// Each CTA uniquely owns column `j = blockIdx.x`, so no atomicAdd is needed on `d_z`.
+// Launch: grid=(ceil(dim/32), 1, 1), block=(256, 1, 1), smem=0 (1060 B static).
+// 1D block layout keeps `threadIdx.x >> 5` warp IDs unique for WeaveProfiler.
+// Each CTA owns a 32-column coalesced tile `[col_base .. col_base + 32)`, so no
+// atomicAdd is needed on `d_z` and memory accesses across each warp are 128B-coalesced.
 extern "C" __global__ void vicreg_center_and_var_kernel(
     const float* __restrict__ z,
     const uint8_t* __restrict__ valid_mask,
@@ -661,11 +663,9 @@ extern "C" __global__ void vicreg_center_and_var_kernel(
     int metric_loss_slot
     JEPA_WEAVE_PARAMS
 ) {
-    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
-    const int j = static_cast<int>(blockIdx.x);
-    if (j >= dim) {
-        return;
-    }
+    __shared__ float s_col[8][33];
+    __shared__ int s_any_active;
+
     const int nv = nv_m_u[0];
     if (nv <= 0) {
         return;
@@ -674,63 +674,107 @@ extern "C" __global__ void vicreg_center_and_var_kernel(
     JEPA_WEAVE_BEGIN(t_vic_stats);
 
     const int tid = static_cast<int>(threadIdx.x);
-    const int bdim = static_cast<int>(blockDim.x);
+    const int tx = tid & 31;
+    const int ty = tid >> 5;
+    const int col = static_cast<int>(blockIdx.x) * 32 + tx;
+    const bool active_col = (col < dim);
     const size_t u_dim = static_cast<size_t>(dim);
-    const double dim_d = static_cast<double>(dim);
-    const double nv_d = static_cast<double>(nv);
-    const double inv_nv = 1.0 / nv_d;
-    const double scale = sqrt(dim_d);
-    const double lv = static_cast<double>(lambda_var);
-    const double var_eps = 1e-4;
+    const float dim_f = static_cast<float>(dim);
+    const float nv_f = static_cast<float>(nv);
+    const float inv_nv = __fdiv_rn(1.0f, nv_f);
+    const float scale = __fsqrt_rn(dim_f);
+    const float var_eps = 1e-4f;
 
-    // Pass 1: column mean of sqrt(d) * z over valid rows.
-    double local_sum = 0.0;
-    for (int r = tid; r < n_samples; r += bdim) {
-        if (valid_mask != nullptr && valid_mask[r] == 0u) {
-            continue;
+    // Pass 1: column mean of sqrt(d) * z over valid rows (coalesced across 32 columns).
+    float local_sum = 0.0f;
+    if (active_col) {
+        for (int r = ty; r < n_samples; r += 8) {
+            if (valid_mask != nullptr && valid_mask[r] == 0u) {
+                continue;
+            }
+            local_sum += z[static_cast<size_t>(r) * u_dim + static_cast<size_t>(col)] * scale;
         }
-        local_sum += static_cast<double>(z[static_cast<size_t>(r) * u_dim + static_cast<size_t>(j)]) * scale;
     }
-    const double mean_j = block_sum_f64(local_sum, s_red) * inv_nv;
+    s_col[ty][tx] = local_sum;
+    __syncthreads();
+
+    if (ty == 0) {
+        float col_sum = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            col_sum += s_col[w][tx];
+        }
+        s_col[0][tx] = col_sum * inv_nv;
+    }
+    __syncthreads();
+    const float mean_j = s_col[0][tx];
 
     // Pass 2: optionally write centered scaled matrix `zc_out` (0 on masked rows) and sum squares.
-    double local_sq = 0.0;
-    for (int r = tid; r < n_samples; r += bdim) {
-        const size_t idx = static_cast<size_t>(r) * u_dim + static_cast<size_t>(j);
-        if (valid_mask != nullptr && valid_mask[r] == 0u) {
-            if (zc_out != nullptr) {
-                zc_out[idx] = 0.0f;
+    float local_sq = 0.0f;
+    if (active_col) {
+        for (int r = ty; r < n_samples; r += 8) {
+            const size_t idx = static_cast<size_t>(r) * u_dim + static_cast<size_t>(col);
+            if (valid_mask != nullptr && valid_mask[r] == 0u) {
+                if (zc_out != nullptr) {
+                    zc_out[idx] = 0.0f;
+                }
+                continue;
             }
-            continue;
+            const float xc = z[idx] * scale - mean_j;
+            if (zc_out != nullptr) {
+                zc_out[idx] = xc;
+            }
+            local_sq += xc * xc;
         }
-        const double xc = static_cast<double>(z[idx]) * scale - mean_j;
-        if (zc_out != nullptr) {
-            zc_out[idx] = static_cast<float>(xc);
-        }
-        local_sq += xc * xc;
     }
 
     // Pass 3: variance hinge loss and gradient accumulation.
     if (lambda_var != 0.0f) {
-        const double sq_sum = block_sum_f64(local_sq, s_red);
-        const double std_j = sqrt(sq_sum * inv_nv + var_eps);
-        const double hinge = 1.0 - std_j;
-        if (hinge > 0.0) {
-            if (tid == 0) {
-                const float loss_f = static_cast<float>(lv * (hinge / dim_d));
-                if (loss_out != nullptr) {
-                    atomicAdd(loss_out, loss_f);
-                }
-                accumulate_metric(metrics, metric_loss_slot, loss_f);
+        s_col[ty][tx] = local_sq;
+        __syncthreads();
+
+        if (ty == 0) {
+            float sq_sum = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                sq_sum += s_col[w][tx];
             }
-            const double coeff = -lv * scale / (dim_d * nv_d * std_j);
-            for (int r = tid; r < n_samples; r += bdim) {
-                if (valid_mask != nullptr && valid_mask[r] == 0u) {
-                    continue;
+            const float std_j = __fsqrt_rn(sq_sum * inv_nv + var_eps);
+            const float hinge = 1.0f - std_j;
+            const bool col_has_hinge = active_col && (hinge > 0.0f);
+            s_col[0][tx] = col_has_hinge
+                ? __fdiv_rn(-lambda_var * scale, dim_f * nv_f * std_j)
+                : 0.0f;
+            // Must execute across all 32 lanes of warp 0 (outside `if (tx == 0)`).
+            const unsigned active_mask = __ballot_sync(JEPA_FULL_WARP_MASK, col_has_hinge);
+            const float tile_loss = warp_sum(
+                col_has_hinge ? (lambda_var * __fdiv_rn(hinge, dim_f)) : 0.0f
+            );
+            if (tx == 0) {
+                s_any_active = (active_mask != 0u) ? 1 : 0;
+                if (tile_loss > 0.0f) {
+                    if (loss_out != nullptr) {
+                        atomicAdd(loss_out, tile_loss);
+                    }
+                    accumulate_metric(metrics, metric_loss_slot, tile_loss);
                 }
-                const size_t idx = static_cast<size_t>(r) * u_dim + static_cast<size_t>(j);
-                const double xc = static_cast<double>(z[idx]) * scale - mean_j;
-                d_z[idx] += static_cast<float>(coeff * xc);
+            }
+        }
+        __syncthreads();
+
+        if (s_any_active != 0) {
+            const float coeff = s_col[0][tx];
+            if (active_col && coeff != 0.0f) {
+                for (int r = ty; r < n_samples; r += 8) {
+                    if (valid_mask != nullptr && valid_mask[r] == 0u) {
+                        continue;
+                    }
+                    const size_t idx = static_cast<size_t>(r) * u_dim + static_cast<size_t>(col);
+                    const float xc = (zc_out != nullptr)
+                        ? zc_out[idx]
+                        : (z[idx] * scale - mean_j);
+                    d_z[idx] += coeff * xc;
+                }
             }
         }
     }
@@ -738,20 +782,20 @@ extern "C" __global__ void vicreg_center_and_var_kernel(
 }
 
 // 4c. Tiled [dim, n_samples] x [n_samples, dim] covariance Gram matrix (zero diagonal)
-// with per-tile off-diagonal squared sum reduction.
-// Launch: grid=(ceil(dim/32), ceil(dim/32), 1), block=(256, 1, 1), smem=0 (8704 B static).
+// with per-tile off-diagonal squared sum reduction in pure FP32.
+// Launch: grid=(ceil(dim/32), ceil(dim/32), 1), block=(256, 1, 1), smem=0 (8576 B static).
 extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
     const float* __restrict__ zc,
     const int* __restrict__ nv_m_u,
     int n_samples,
     int dim,
     float* __restrict__ cov_out,
-    double* __restrict__ tile_off_sq_out
+    float* __restrict__ tile_off_sq_out
     JEPA_WEAVE_PARAMS
 ) {
     __shared__ float s_a[32][33];
     __shared__ float s_b[32][33];
-    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+    __shared__ float s_red[JEPA_MAX_WARPS_PER_BLOCK];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int tx = tid & 15;
@@ -764,7 +808,7 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
     const int nv = nv_m_u[0];
     if (nv <= 1) {
         if (tid == 0) {
-            tile_off_sq_out[tile_idx] = 0.0;
+            tile_off_sq_out[tile_idx] = 0.0f;
         }
         return;
     }
@@ -772,7 +816,7 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
     JEPA_WEAVE_BEGIN(t_vic_cov);
 
     const size_t u_dim = static_cast<size_t>(dim);
-    double acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
 
     for (int k_base = 0; k_base < n_samples; k_base += 32) {
         #pragma unroll
@@ -792,32 +836,27 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
         }
         __syncthreads();
 
-        float t00 = 0.0f, t01 = 0.0f, t10 = 0.0f, t11 = 0.0f;
         #pragma unroll
         for (int kk = 0; kk < 32; ++kk) {
             const float a0 = s_a[kk][ty * 2];
             const float a1 = s_a[kk][ty * 2 + 1];
             const float b0 = s_b[kk][tx * 2];
             const float b1 = s_b[kk][tx * 2 + 1];
-            t00 += a0 * b0;
-            t01 += a0 * b1;
-            t10 += a1 * b0;
-            t11 += a1 * b1;
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
         }
-        acc00 += static_cast<double>(t00);
-        acc01 += static_cast<double>(t01);
-        acc10 += static_cast<double>(t10);
-        acc11 += static_cast<double>(t11);
         __syncthreads();
     }
 
-    const double inv_nm1 = 1.0 / static_cast<double>(nv - 1);
+    const float inv_nm1 = __fdiv_rn(1.0f, static_cast<float>(nv - 1));
     const int r0 = row_base + ty * 2;
     const int c0 = col_base + tx * 2;
-    const double accs[4] = {acc00, acc01, acc10, acc11};
+    const float accs[4] = {acc00, acc01, acc10, acc11};
     const int rs[4] = {r0, r0, r0 + 1, r0 + 1};
     const int cs[4] = {c0, c0 + 1, c0, c0 + 1};
-    double local_off_sq = 0.0;
+    float local_off_sq = 0.0f;
 
     #pragma unroll
     for (int idx = 0; idx < 4; ++idx) {
@@ -828,14 +867,14 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
             if (ro == co) {
                 cov_out[out_idx] = 0.0f;
             } else {
-                const double c = accs[idx] * inv_nm1;
-                cov_out[out_idx] = static_cast<float>(c);
+                const float c = accs[idx] * inv_nm1;
+                cov_out[out_idx] = c;
                 local_off_sq += c * c;
             }
         }
     }
 
-    const double tile_sq = block_sum_f64(local_off_sq, s_red);
+    const float tile_sq = block_sum(local_off_sq, s_red);
     if (tid == 0) {
         tile_off_sq_out[tile_idx] = tile_sq;
     }
@@ -843,9 +882,11 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
 }
 
 // 4d. Deterministic reduction of Wishart-debiased covariance loss and backward gate scalar.
+// Keeps FP64 internally inside this single CTA (<= 400 tiles, < 1 us) to avoid cancellation
+// in `raw_cov - bias`.
 // Launch: grid=(1, 1, 1), block=(256, 1, 1), smem=0 (static).
 extern "C" __global__ void vicreg_cov_loss_gate_kernel(
-    const double* __restrict__ tile_off_sq,
+    const float* __restrict__ tile_off_sq,
     const int* __restrict__ nv_m_u,
     int num_tiles,
     int dim,
@@ -869,7 +910,7 @@ extern "C" __global__ void vicreg_cov_loss_gate_kernel(
 
     double local_sq = 0.0;
     for (int i = tid; i < num_tiles; i += bdim) {
-        local_sq += tile_off_sq[i];
+        local_sq += static_cast<double>(tile_off_sq[i]);
     }
     const double off_diag_sq = block_sum_f64(local_sq, s_red);
 
@@ -893,7 +934,7 @@ extern "C" __global__ void vicreg_cov_loss_gate_kernel(
     }
 }
 
-// 4e. Tiled [n_samples, dim] x [dim, dim] covariance backward GEMM into `d_z`.
+// 4e. Tiled [n_samples, dim] x [dim, dim] covariance backward GEMM into `d_z` (pure FP32).
 // Launch: grid=(ceil(n_samples/32), ceil(dim/32), 1), block=(256, 1, 1), smem=0 (8448 B static).
 extern "C" __global__ void vicreg_cov_bwd_tiled_kernel(
     const float* __restrict__ zc,
@@ -922,7 +963,7 @@ extern "C" __global__ void vicreg_cov_bwd_tiled_kernel(
     const int col_base = static_cast<int>(blockIdx.y) * 32;
     const size_t u_dim = static_cast<size_t>(dim);
 
-    double acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
 
     for (int k_base = 0; k_base < dim; k_base += 32) {
         #pragma unroll
@@ -943,29 +984,23 @@ extern "C" __global__ void vicreg_cov_bwd_tiled_kernel(
         }
         __syncthreads();
 
-        float t00 = 0.0f, t01 = 0.0f, t10 = 0.0f, t11 = 0.0f;
         #pragma unroll
         for (int kk = 0; kk < 32; ++kk) {
             const float a0 = s_zc[ty * 2][kk];
             const float a1 = s_zc[ty * 2 + 1][kk];
             const float b0 = s_cov[kk][tx * 2];
             const float b1 = s_cov[kk][tx * 2 + 1];
-            t00 += a0 * b0;
-            t01 += a0 * b1;
-            t10 += a1 * b0;
-            t11 += a1 * b1;
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
         }
-        acc00 += static_cast<double>(t00);
-        acc01 += static_cast<double>(t01);
-        acc10 += static_cast<double>(t10);
-        acc11 += static_cast<double>(t11);
         __syncthreads();
     }
 
     const int r0 = row_base + ty * 2;
     const int c0 = col_base + tx * 2;
-    const double scale_d = static_cast<double>(scale);
-    const double accs[4] = {acc00, acc01, acc10, acc11};
+    const float accs[4] = {acc00, acc01, acc10, acc11};
     const int rs[4] = {r0, r0, r0 + 1, r0 + 1};
     const int cs[4] = {c0, c0 + 1, c0, c0 + 1};
 
@@ -974,24 +1009,23 @@ extern "C" __global__ void vicreg_cov_bwd_tiled_kernel(
         const int ro = rs[idx];
         const int co = cs[idx];
         if (ro < n_samples && co < dim && (valid_mask == nullptr || valid_mask[ro] != 0u)) {
-            d_z[static_cast<size_t>(ro) * u_dim + static_cast<size_t>(co)] +=
-                static_cast<float>(scale_d * accs[idx]);
+            d_z[static_cast<size_t>(ro) * u_dim + static_cast<size_t>(co)] += scale * accs[idx];
         }
     }
     JEPA_WEAVE_END(WEAVE_KID_VICREG_TILED, WEAVE_PID_GRAD_WRITE, t_vic_bwd);
 }
 
-// 4f. Gather and L2-normalize up to 512 subsampled rows in FP64.
+// 4f. Gather and L2-normalize up to 512 subsampled rows in pure FP32.
 // Launch: grid=(512, 1, 1), block=(256, 1, 1), smem=0 (static).
 extern "C" __global__ void vicreg_unif_norm_gather_kernel(
     const float* __restrict__ z,
     const int* __restrict__ nv_m_u,
     const int* __restrict__ sub_orig,
     int dim,
-    double* __restrict__ z_u_out,
-    double* __restrict__ norms_out
+    float* __restrict__ z_u_out,
+    float* __restrict__ norms_out
 ) {
-    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+    __shared__ float s_red[JEPA_MAX_WARPS_PER_BLOCK];
     const int m_u = nv_m_u[1];
     const int p = static_cast<int>(blockIdx.x);
     if (m_u <= 1 || p >= m_u) {
@@ -1004,30 +1038,31 @@ extern "C" __global__ void vicreg_unif_norm_gather_kernel(
     const size_t src_off = static_cast<size_t>(sub_orig[p]) * u_dim;
     const size_t dst_off = static_cast<size_t>(p) * u_dim;
 
-    double local_sq = 0.0;
+    float local_sq = 0.0f;
     for (int j = tid; j < dim; j += bdim) {
-        const double v = static_cast<double>(z[src_off + static_cast<size_t>(j)]);
+        const float v = z[src_off + static_cast<size_t>(j)];
         local_sq += v * v;
     }
-    const double sq_sum = block_sum_f64(local_sq, s_red);
-    const double norm = (sq_sum > 0.0) ? sqrt(sq_sum) : 0.0;
+    const float sq_sum = block_sum(local_sq, s_red);
+    const float norm = (sq_sum > 0.0f) ? __fsqrt_rn(sq_sum) : 0.0f;
     if (tid == 0) {
         norms_out[p] = norm;
     }
-    const double inv_denom = 1.0 / fmax(norm, 1e-12);
+    const float inv_denom = __fdiv_rn(1.0f, fmaxf(norm, 1e-12f));
     for (int j = tid; j < dim; j += bdim) {
         z_u_out[dst_off + static_cast<size_t>(j)] =
-            static_cast<double>(z[src_off + static_cast<size_t>(j)]) * inv_denom;
+            z[src_off + static_cast<size_t>(j)] * inv_denom;
     }
 }
 
-// 4g. Tiled FP64 pairwise dot products [m_u, dim] x [dim, m_u] into [512, 512] stride buffer.
-// Launch: grid=(16, 16, 1), block=(256, 1, 1), smem=0 (16896 B static).
+// 4g. Tiled FP32 pairwise dot products [m_u, dim] x [dim, m_u] into [512, 512] stride buffer.
+// Launch: grid=(16, 16, 1), block=(256, 1, 1), smem=0 (8448 B static).
 extern "C" __global__ void vicreg_unif_dots_tiled_kernel(
-    const double* __restrict__ z_u,
+    const float* __restrict__ z_u,
     const int* __restrict__ nv_m_u,
     int dim,
-    double* __restrict__ dots_out
+    float* __restrict__ dots_out
+    JEPA_WEAVE_PARAMS
 ) {
     const int m_u = nv_m_u[1];
     const int tile_p = static_cast<int>(blockIdx.y) * 32;
@@ -1035,16 +1070,18 @@ extern "C" __global__ void vicreg_unif_dots_tiled_kernel(
     if (m_u <= 1 || tile_p >= m_u || tile_q >= m_u) {
         return;
     }
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_unif_dots);
 
-    __shared__ double s_p[32][33];
-    __shared__ double s_q[32][33];
+    __shared__ float s_p[32][33];
+    __shared__ float s_q[32][33];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int tx = tid & 15;
     const int ty = tid >> 4;
     const size_t u_dim = static_cast<size_t>(dim);
 
-    double acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
 
     for (int k_base = 0; k_base < dim; k_base += 32) {
         #pragma unroll
@@ -1057,19 +1094,19 @@ extern "C" __global__ void vicreg_unif_dots_tiled_kernel(
             const int j_idx = k_base + kc;
             s_p[kr][kc] = (p_idx < m_u && j_idx < dim)
                 ? z_u[static_cast<size_t>(p_idx) * u_dim + static_cast<size_t>(j_idx)]
-                : 0.0;
+                : 0.0f;
             s_q[kr][kc] = (q_idx < m_u && j_idx < dim)
                 ? z_u[static_cast<size_t>(q_idx) * u_dim + static_cast<size_t>(j_idx)]
-                : 0.0;
+                : 0.0f;
         }
         __syncthreads();
 
         #pragma unroll
         for (int kk = 0; kk < 32; ++kk) {
-            const double a0 = s_p[ty * 2][kk];
-            const double a1 = s_p[ty * 2 + 1][kk];
-            const double b0 = s_q[tx * 2][kk];
-            const double b1 = s_q[tx * 2 + 1][kk];
+            const float a0 = s_p[ty * 2][kk];
+            const float a1 = s_p[ty * 2 + 1][kk];
+            const float b0 = s_q[tx * 2][kk];
+            const float b1 = s_q[tx * 2 + 1][kk];
             acc00 += a0 * b0;
             acc01 += a0 * b1;
             acc10 += a1 * b0;
@@ -1080,7 +1117,7 @@ extern "C" __global__ void vicreg_unif_dots_tiled_kernel(
 
     const int p0 = tile_p + ty * 2;
     const int q0 = tile_q + tx * 2;
-    const double accs[4] = {acc00, acc01, acc10, acc11};
+    const float accs[4] = {acc00, acc01, acc10, acc11};
     const int ps[4] = {p0, p0, p0 + 1, p0 + 1};
     const int qs[4] = {q0, q0 + 1, q0, q0 + 1};
 
@@ -1092,153 +1129,210 @@ extern "C" __global__ void vicreg_unif_dots_tiled_kernel(
             dots_out[static_cast<size_t>(pi) * 512 + static_cast<size_t>(qi)] = accs[idx];
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_VICREG_TILED, WEAVE_PID_UNIF_DOTS, t_unif_dots);
 }
 
-// 4h. Numerically stable log-sum-exp uniformity loss over unordered off-diagonal pairs.
+// 4h. Numerically stable log-sum-exp uniformity loss over unordered off-diagonal pairs (pure FP32).
 // Launch: grid=(1, 1, 1), block=(256, 1, 1), smem=0 (static).
 extern "C" __global__ void vicreg_unif_lse_kernel(
-    const double* __restrict__ dots,
+    const float* __restrict__ dots,
     const int* __restrict__ nv_m_u,
     float lambda_unif,
-    double* __restrict__ unif_meta_out,
+    float* __restrict__ unif_meta_out,
     float* loss_out,
     float* metrics,
     int metric_loss_slot
 ) {
-    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+    __shared__ float s_red[JEPA_MAX_WARPS_PER_BLOCK];
     const int tid = static_cast<int>(threadIdx.x);
     const int bdim = static_cast<int>(blockDim.x);
     const int m_u = nv_m_u[1];
 
     if (m_u <= 1) {
         if (tid == 0) {
-            unif_meta_out[0] = 0.0;
-            unif_meta_out[1] = 0.0;
-            unif_meta_out[2] = 0.0;
+            unif_meta_out[0] = 0.0f;
+            unif_meta_out[1] = 0.0f;
+            unif_meta_out[2] = 0.0f;
         }
         return;
     }
 
-    double local_max_logit = -static_cast<double>(INFINITY);
+    float local_max_logit = JEPA_NEG_INF;
     for (int p = 0; p < m_u; ++p) {
         const size_t row_off = static_cast<size_t>(p) * 512;
         for (int q = p + 1 + tid; q < m_u; q += bdim) {
-            const double dot = dots[row_off + static_cast<size_t>(q)];
-            const double sq_dist = fmax(2.0 - 2.0 * dot, 0.0);
-            const double logit = -2.0 * sq_dist;
+            const float dot = dots[row_off + static_cast<size_t>(q)];
+            const float sq_dist = fmaxf(2.0f - 2.0f * dot, 0.0f);
+            const float logit = -2.0f * sq_dist;
             if (logit > local_max_logit) {
                 local_max_logit = logit;
             }
         }
     }
-    const double max_logit = block_max_f64(local_max_logit, s_red);
+    const float max_logit = block_max(local_max_logit, s_red);
 
-    double local_sum_exp = 0.0;
+    float local_sum_exp = 0.0f;
     for (int p = 0; p < m_u; ++p) {
         const size_t row_off = static_cast<size_t>(p) * 512;
         for (int q = p + 1 + tid; q < m_u; q += bdim) {
-            const double dot = dots[row_off + static_cast<size_t>(q)];
-            const double sq_dist = fmax(2.0 - 2.0 * dot, 0.0);
-            const double logit = -2.0 * sq_dist;
-            local_sum_exp += 2.0 * exp(logit - max_logit);
+            const float dot = dots[row_off + static_cast<size_t>(q)];
+            const float sq_dist = fmaxf(2.0f - 2.0f * dot, 0.0f);
+            const float logit = -2.0f * sq_dist;
+            local_sum_exp += 2.0f * expf(logit - max_logit);
         }
     }
-    const double sum_exp = block_sum_f64(local_sum_exp, s_red);
+    const float sum_exp = block_sum(local_sum_exp, s_red);
 
     if (tid == 0) {
-        const double lse = max_logit + log(sum_exp);
-        const double n_pairs = static_cast<double>(m_u) * static_cast<double>(m_u - 1);
-        const double unif_loss = lse - log(n_pairs) + 4.0;
-        if (unif_loss > 0.0) {
-            const float loss_f = static_cast<float>(static_cast<double>(lambda_unif) * unif_loss);
+        const float lse = max_logit + logf(sum_exp);
+        const float n_pairs = static_cast<float>(m_u) * static_cast<float>(m_u - 1);
+        const float unif_loss = lse - logf(n_pairs) + 4.0f;
+        if (unif_loss > 0.0f) {
+            const float loss_f = lambda_unif * unif_loss;
             if (loss_out != nullptr) {
                 atomicAdd(loss_out, loss_f);
             }
             accumulate_metric(metrics, metric_loss_slot, loss_f);
             unif_meta_out[0] = max_logit;
-            unif_meta_out[1] = 1.0 / sum_exp;
-            unif_meta_out[2] = 1.0;
+            unif_meta_out[1] = __fdiv_rn(1.0f, sum_exp);
+            unif_meta_out[2] = 1.0f;
         } else {
-            unif_meta_out[0] = 0.0;
-            unif_meta_out[1] = 0.0;
-            unif_meta_out[2] = 0.0;
+            unif_meta_out[0] = 0.0f;
+            unif_meta_out[1] = 0.0f;
+            unif_meta_out[2] = 0.0f;
         }
     }
 }
 
-// 4i. Uniformity backward pass across 512 CTAs (distinct `sub_orig[p]` -> zero atomics).
-// Launch: grid=(512, 1, 1), block=(256, 1, 1), smem=0 (4352 B static).
+// 4i. Uniformity backward pass across 512 CTAs in pure FP32 (distinct `sub_orig[p]` -> zero atomics).
+// Uses a single-pass register-cached loop (`reg_g[8]`) for `dim <= 2048` (covers d=640..2048),
+// falling back to 2-pass FP32 for `dim > 2048`.
+// Launch: grid=(512, 1, 1), block=(256, 1, 1), smem=0 (2176 B static).
 extern "C" __global__ void vicreg_unif_bwd_kernel(
-    const double* __restrict__ z_u,
-    const double* __restrict__ norms,
-    const double* __restrict__ dots,
+    const float* __restrict__ z_u,
+    const float* __restrict__ norms,
+    const float* __restrict__ dots,
     const int* __restrict__ nv_m_u,
     const int* __restrict__ sub_orig,
-    const double* __restrict__ unif_meta,
+    const float* __restrict__ unif_meta,
     int dim,
     float lambda_unif,
     float* __restrict__ d_z
+    JEPA_WEAVE_PARAMS
 ) {
     const int m_u = nv_m_u[1];
     const int p = static_cast<int>(blockIdx.x);
-    if (m_u <= 1 || p >= m_u || unif_meta[2] == 0.0) {
+    if (m_u <= 1 || p >= m_u || unif_meta[2] == 0.0f) {
         return;
     }
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_unif_bwd);
 
-    __shared__ double s_w[512];
-    __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
+    __shared__ float s_w[512];
+    __shared__ float s_red[JEPA_MAX_WARPS_PER_BLOCK];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int bdim = static_cast<int>(blockDim.x);
     const size_t u_dim = static_cast<size_t>(dim);
     const size_t dot_row = static_cast<size_t>(p) * 512;
-    const double max_logit = unif_meta[0];
-    const double inv_sum_exp = unif_meta[1];
-    const double lu = static_cast<double>(lambda_unif);
-    const double unif_eps = 1e-12;
+    const float max_logit = unif_meta[0];
+    const float inv_sum_exp = unif_meta[1];
+    const float lu = lambda_unif;
+    const float unif_eps = 1e-12f;
 
     for (int q = tid; q < m_u; q += bdim) {
         if (q == p) {
-            s_w[q] = 0.0;
+            s_w[q] = 0.0f;
         } else {
-            const double dot = dots[dot_row + static_cast<size_t>(q)];
-            const double raw_sq = 2.0 - 2.0 * dot;
-            s_w[q] = (raw_sq > 0.0)
-                ? (8.0 * lu * exp(-2.0 * raw_sq - max_logit) * inv_sum_exp)
-                : 0.0;
+            const float dot = dots[dot_row + static_cast<size_t>(q)];
+            const float raw_sq = 2.0f - 2.0f * dot;
+            s_w[q] = (raw_sq > 0.0f)
+                ? (8.0f * lu * expf(-2.0f * raw_sq - max_logit) * inv_sum_exp)
+                : 0.0f;
         }
     }
     __syncthreads();
 
     const size_t p_u_off = static_cast<size_t>(p) * u_dim;
-    double local_dot_gz = 0.0;
-    for (int j = tid; j < dim; j += bdim) {
-        double d_zu_pj = 0.0;
-        for (int q = 0; q < m_u; ++q) {
-            const double wq = s_w[q];
-            if (wq != 0.0) {
-                d_zu_pj += wq * z_u[static_cast<size_t>(q) * u_dim + static_cast<size_t>(j)];
-            }
-        }
-        local_dot_gz += d_zu_pj * z_u[p_u_off + static_cast<size_t>(j)];
-    }
-    const double dot_gz = block_sum_f64(local_dot_gz, s_red);
-
-    const double norm_p = norms[p];
+    const float norm_p = norms[p];
     const size_t dst_off = static_cast<size_t>(sub_orig[p]) * u_dim;
-    for (int j = tid; j < dim; j += bdim) {
-        double d_zu_pj = 0.0;
+
+    if (dim <= 2048) {
+        float reg_g[8];
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            reg_g[it] = 0.0f;
+        }
+        const int n_iters = (dim + bdim - 1) / bdim;
         for (int q = 0; q < m_u; ++q) {
-            const double wq = s_w[q];
-            if (wq != 0.0) {
-                d_zu_pj += wq * z_u[static_cast<size_t>(q) * u_dim + static_cast<size_t>(j)];
+            const float wq = s_w[q];
+            if (wq == 0.0f) {
+                continue;
+            }
+            const size_t q_u_off = static_cast<size_t>(q) * u_dim;
+            #pragma unroll
+            for (int it = 0; it < 8; ++it) {
+                if (it < n_iters) {
+                    const int j = tid + it * bdim;
+                    if (j < dim) {
+                        reg_g[it] += wq * z_u[q_u_off + static_cast<size_t>(j)];
+                    }
+                }
             }
         }
-        const double g_z = (norm_p > unif_eps)
-            ? ((d_zu_pj - dot_gz * z_u[p_u_off + static_cast<size_t>(j)]) / norm_p)
-            : (d_zu_pj / unif_eps);
-        d_z[dst_off + static_cast<size_t>(j)] += static_cast<float>(g_z);
+        float local_dot_gz = 0.0f;
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            if (it < n_iters) {
+                const int j = tid + it * bdim;
+                if (j < dim) {
+                    local_dot_gz += reg_g[it] * z_u[p_u_off + static_cast<size_t>(j)];
+                }
+            }
+        }
+        const float dot_gz = block_sum(local_dot_gz, s_red);
+
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            if (it < n_iters) {
+                const int j = tid + it * bdim;
+                if (j < dim) {
+                    const float g_z = (norm_p > unif_eps)
+                        ? __fdiv_rn(reg_g[it] - dot_gz * z_u[p_u_off + static_cast<size_t>(j)], norm_p)
+                        : __fdiv_rn(reg_g[it], unif_eps);
+                    d_z[dst_off + static_cast<size_t>(j)] += g_z;
+                }
+            }
+        }
+    } else {
+        float local_dot_gz = 0.0f;
+        for (int j = tid; j < dim; j += bdim) {
+            float d_zu_pj = 0.0f;
+            for (int q = 0; q < m_u; ++q) {
+                const float wq = s_w[q];
+                if (wq != 0.0f) {
+                    d_zu_pj += wq * z_u[static_cast<size_t>(q) * u_dim + static_cast<size_t>(j)];
+                }
+            }
+            local_dot_gz += d_zu_pj * z_u[p_u_off + static_cast<size_t>(j)];
+        }
+        const float dot_gz = block_sum(local_dot_gz, s_red);
+
+        for (int j = tid; j < dim; j += bdim) {
+            float d_zu_pj = 0.0f;
+            for (int q = 0; q < m_u; ++q) {
+                const float wq = s_w[q];
+                if (wq != 0.0f) {
+                    d_zu_pj += wq * z_u[static_cast<size_t>(q) * u_dim + static_cast<size_t>(j)];
+                }
+            }
+            const float g_z = (norm_p > unif_eps)
+                ? __fdiv_rn(d_zu_pj - dot_gz * z_u[p_u_off + static_cast<size_t>(j)], norm_p)
+                : __fdiv_rn(d_zu_pj, unif_eps);
+            d_z[dst_off + static_cast<size_t>(j)] += g_z;
+        }
     }
+    JEPA_WEAVE_END(WEAVE_KID_VICREG_TILED, WEAVE_PID_UNIF_BWD, t_unif_bwd);
 }
 
 // ---------------------------------------------------------------------------

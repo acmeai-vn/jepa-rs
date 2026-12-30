@@ -2,7 +2,7 @@
 
 # Lịch sử phiên bản & Công nghệ — `jepa-rs`
 
-Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản **`v0.3.0`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản **`v0.3.1`**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm liên kết bài báo gốc, đặc tả chuẩn & mã nguồn nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
 3. **Kết quả kiểm chứng & đo thực tế**.
@@ -11,7 +11,7 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.3.0`)
+## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.3.1`)
 
 | Phiên bản | Phạm vi / Kiến trúc | Kết quả kiểm chứng / Hiệu năng | Cột mốc chính |
 |---|---|---|---|
@@ -21,7 +21,8 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 | **`v0.1.0`** *(Mã nguồn mở `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · CI Linux + Windows | Đa kiến trúc `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic opt-in shared memory (`plan_sigreg_smem`), block gradient checkpointing cho `CudaDualTalker` (GPU 16–24 GB), lệnh **`jepa-rs phase1`** trọn vẹn 4 giai đoạn, cấu hình trung lập & tài liệu song ngữ |
 | **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · 6 `.fatbin` `nvcc` | Bộ tối ưu lai **`ASM-Muon` + `AdamW`** (giảm 50% VRAM trạng thái 2D), **`Weak-SIGReg`** thuần `FP32` & **`PolarReg`** không Thrust, đo độ trôi đa chân trời **`LS-JEPA`** (`K=1,4,8,16`) & neo điểm cuối, cùng CLI đối chiếu số học từng tầng **`jepa-rs parity`** (lệnh thứ 6) |
 | **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`57.9s`** (`0` cảnh báo) | Hỗ trợ gốc **Turing `sm_75` (`Tesla T4`, RTX 20xx)** qua dual fatbin `-DJEPA_USE_FP16=1`, `cuBLASLt` `CUDA_R_16F`→`FP32`, `scale_f32_inplace_kernel`, và **`DynamicGradScaler`** (tắt / 0-sync trên Ampere+ BF16) |
-| **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | **Hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`56–58s`** (`0` cảnh báo) | Bộ tối ưu 0-AdamW **`AF-Muon`** (`optimizer_kind=2`, **-20.4% VRAM so với `ASM-Muon`**, **-50% so với `AdamW`**) + **`WeaveProfiler`** bật lúc compile (`--features cuda,weave-profile`, 1 thanh ghi/warp, 0 smem, xuất Perfetto JSON) |
+| **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`56–58s`** (`0` cảnh báo) | Bộ tối ưu 0-AdamW **`AF-Muon`** (`optimizer_kind=2`, **-20.4% VRAM so với `ASM-Muon`**, **-50% so với `AdamW`**) + **`WeaveProfiler`** bật lúc compile (`--features cuda,weave-profile`, 1 thanh ghi/warp, 0 smem, xuất Perfetto JSON) |
+| **`v0.3.1`** *(`vicreg_tiled` coalesced `FP32`)* | **Nhánh hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Chờ kiểm chứng T4 thật (test host + clippy `cuda` / `cuda,weave-profile` `0` cảnh báo) | `vicreg_center_and_var` 32 cột coalesced `FP32` + `vicreg_cov_*`/`vicreg_unif_*` thuần `FP32` + `vicreg_unif_bwd` 1 lượt + `WeaveProfiler` `unif_dots`/`unif_bwd` + self-test `d=640` |
 
 ---
 
@@ -137,6 +138,16 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
   - `AF-Muon + Weak-SIGReg + Endpoint + DynamicGradScaler` E2E + `--resume`: `step=4`, `fp16_scale=1024`, `skip=0`, `__meta__.optimizer_kind=2`, **0** key `.m`/`.v` của AdamW, file `optimizer.safetensors` **nhỏ hơn `AdamW` 50.0%** (`364,040 B` vs `727,440 B`) và nhỏ hơn `ASM-Muon` `8.7%` (`398,584 B`) trên mô hình tiny `V=128` (`~20.4%` so với `ASM-Muon` ở `V=32768`).
   - Bản `WeaveProfiler` (`JEPA_WEAVE_PROFILE=1`, biên dịch PTX thật `nvcc -DJEPA_WEAVE_PROFILE=1`): biên dịch trong **`56.17s`** (`0` cảnh báo), **`107/107` PASS** (`cuda_weave_profile_capture` = `96` events, `overflow_slices=0`), trace live `phase2` (2 bước) thu được **`1,152` events** trên **`8` stages** (`overflow_slices=0`, file Perfetto JSON `145,343 B`).
   - Kiểm tra trên host: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda,weave-profile --all-targets -- -D warnings` (`0` cảnh báo) và `cargo test` (`97/97` PASS).
+
+---
+
+### `v0.3.1` — Tối ưu `vicreg_tiled` Coalesced Thuần `FP32` & Mở rộng `WeaveProfiler`
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **`vicreg_center_and_var_kernel` coalesced 32 cột `FP32` ([`cuda/losses.cu`](../cuda/losses.cu), [`src/backend/cuda.rs`](../src/backend/cuda.rs)):** Đổi grid từ `(dim, 1, 1)` sang `(ceil(dim/32), 1, 1)`, giữ block 1D `(256, 1, 1)` (`tx = tid & 31`, `ty = tid >> 5`, bảo toàn warp ID cho `WeaveProfiler`), `__shared__ float s_col[8][33]` (`1.056 B`), `__fsqrt_rn`/`__fdiv_rn`, `__ballot_sync` bỏ qua Pass 3 toàn CTA, gom `atomicAdd(loss_out, tile_loss)` còn **1 lần/CTA**, và tái dùng `zc_out`.
+  - **Nhánh Covariance & Uniformity thuần `FP32` + `vicreg_unif_bwd` 1 lượt:** Chuyển `tile_off_sq`, `z_u`, `norms`, `dots`, `unif_meta` từ `f64` → `f32` (giảm 2× VRAM trong pool `CudaStream` và giảm smem của `dots_tiled` từ `16.896 B` → `8.448 B`, gỡ điểm nghẽn `FP64` `1:32` T4 / `1:64` L4). Giữ `double` duy nhất ở 1-CTA `vicreg_cov_loss_gate_kernel` (`<= 400` ô) để chống triệt tiêu số học ở `raw_cov - bias`. Thay 2 lượt quét của `vicreg_unif_bwd_kernel` bằng 1 lượt register-cache `reg_g[8]` cho `dim <= 2048`.
+  - **Mở rộng `WeaveProfiler` & self-test kích thước thật:** Thêm `WEAVE_PID_UNIF_DOTS = 21` (`losses.vicreg_tiled.unif_dots`), `WEAVE_PID_UNIF_BWD = 22` (`losses.vicreg_tiled.unif_bwd`), và bài test `cuda_vicreg_d640_loss` / `cuda_vicreg_d640_grad` (`n=512, d=640`, có mask) đối chiếu CPU `f64` oracle (`TOL_FP32 = 1e-4`).
+- **Tương thích ngược:** Tương thích 100% CLI, YAML và checkpoint `.safetensors` `v0.1.0`–`v0.3.0`. Không thêm crate ngoài, không dùng `<thrust/...>`.
+- **Lưu ý kiểm chứng:** Chờ biên dịch `nvcc` và đo trực tiếp trên Tesla T4 (`sm_75`, `108/108` CUDA self-test + trace `WeaveProfiler` trước/sau) trên nhánh `feat/jepa-rs-v0-3-1` trước khi merge về `main` và gắn tag `v0.3.1`.
 
 ---
 

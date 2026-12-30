@@ -3439,9 +3439,9 @@ impl CudaBackend {
             None
         };
 
-        // 4b. Center scaled columns and compute variance loss + grad.
+        // 4b. Center scaled columns (32-column coalesced FP32 tiles) and compute variance loss + grad.
         if need_var || need_cov {
-            let grid_d = u32::try_from(dim)
+            let grid_d = u32::try_from(dim.div_ceil(32))
                 .map_err(|_| AppError::InvalidInput(format!("vicreg dim={dim} exceeds u32")))?;
             let mut zc_ptr: CUdeviceptr = zc_buf.as_ref().map(DeviceBuf::ptr).unwrap_or(0);
             #[cfg(feature = "weave-profile")]
@@ -3493,7 +3493,7 @@ impl CudaBackend {
                 .checked_mul(dim)
                 .ok_or_else(|| AppError::InvalidInput("vicreg cov size overflow".to_string()))?;
             let cov = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), cov_elems)?;
-            let tile_off_sq = DeviceBuf::<f64>::alloc(Rc::clone(&self.stream), num_tiles_usize)?;
+            let tile_off_sq = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), num_tiles_usize)?;
             let cov_bwd_scale = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), 1)?;
 
             let mut zc_ptr = zc.ptr();
@@ -3586,16 +3586,16 @@ impl CudaBackend {
             }
         }
 
-        // 4f-4i. Capped-512 hypersphere uniformity forward and backward.
+        // 4f-4i. Capped-512 hypersphere uniformity forward and backward (pure FP32).
         if lambda_unif > 0.0 && n_samples > 1 {
             let z_u_elems = VICREG_UNIF_MAX_SAMPLES
                 .checked_mul(dim)
                 .ok_or_else(|| AppError::InvalidInput("vicreg z_u size overflow".to_string()))?;
             let dots_elems = VICREG_UNIF_MAX_SAMPLES * VICREG_UNIF_MAX_SAMPLES;
-            let z_u = DeviceBuf::<f64>::alloc(Rc::clone(&self.stream), z_u_elems)?;
-            let norms = DeviceBuf::<f64>::alloc(Rc::clone(&self.stream), VICREG_UNIF_MAX_SAMPLES)?;
-            let dots = DeviceBuf::<f64>::alloc(Rc::clone(&self.stream), dots_elems)?;
-            let unif_meta = DeviceBuf::<f64>::alloc(Rc::clone(&self.stream), 3)?;
+            let z_u = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), z_u_elems)?;
+            let norms = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), VICREG_UNIF_MAX_SAMPLES)?;
+            let dots = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), dots_elems)?;
+            let unif_meta = DeviceBuf::<f32>::alloc(Rc::clone(&self.stream), 3)?;
 
             let mut z_u_ptr = z_u.ptr();
             let mut norms_ptr = norms.ptr();
@@ -3624,11 +3624,19 @@ impl CudaBackend {
                 }?;
             }
             {
+                #[cfg(feature = "weave-profile")]
+                let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
                 let mut params = [
                     param_ptr(&mut z_u_ptr),
                     param_ptr(&mut nv_m_u_ptr),
                     param_ptr(&mut dim_i),
                     param_ptr(&mut dots_ptr),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_ptr),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_slices),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_cap),
                 ];
                 // SAFETY: Parameter order/types match `vicreg_unif_dots_tiled_kernel`.
                 unsafe {
@@ -3665,6 +3673,8 @@ impl CudaBackend {
                 }?;
             }
             {
+                #[cfg(feature = "weave-profile")]
+                let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
                 let mut params = [
                     param_ptr(&mut z_u_ptr),
                     param_ptr(&mut norms_ptr),
@@ -3675,6 +3685,12 @@ impl CudaBackend {
                     param_ptr(&mut dim_i),
                     param_ptr(&mut lambda_unif),
                     param_ptr(&mut d_z),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_ptr),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_slices),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_cap),
                 ];
                 // SAFETY: Parameter order/types match `vicreg_unif_bwd_kernel`.
                 unsafe {

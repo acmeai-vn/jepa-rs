@@ -2,7 +2,7 @@
 
 # Version & Technology History — `jepa-rs`
 
-This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to **`v0.3.0`**. Each milestone records:
+This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to **`v0.3.1`**. Each milestone records:
 1. **Technologies & techniques applied** (with links to primary papers, standards, and internal modules).
 2. **Problems & bottlenecks solved**.
 3. **Verification results & real-world measurements**.
@@ -11,7 +11,7 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Evolution Summary (`v0.0.1` → `v0.3.0`)
+## Evolution Summary (`v0.0.1` → `v0.3.1`)
 
 | Version | Scope / Architecture | Verification / Performance | Key Milestone |
 |---|---|---|---|
@@ -21,7 +21,8 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 | **`v0.1.0`** *(Open-Source `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · Linux + Windows CI | Multi-arch `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic per-GPU opt-in shared memory (`plan_sigreg_smem`), `CudaDualTalker` block gradient checkpointing (16–24 GB GPUs), native **`jepa-rs phase1`** completing the 4-stage CLI, domain-agnostic presets & bilingual docs |
 | **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · `nvcc` 6 `.fatbin` verified | Opt-in Hybrid **`ASM-Muon` + `AdamW`** optimizer (50% less 2D state VRAM), pure-`FP32` **`Weak-SIGReg`** & Thrust-free **`PolarReg`**, **`LS-JEPA`** multi-horizon rollout drift telemetry (`K=1,4,8,16`) & convex endpoint anchor, and **`NumericBridge`** per-layer **`jepa-rs parity`** CLI (6th subcommand) |
 | **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`57.9s`** build (`0` warnings) | Native **Turing `sm_75` (`Tesla T4`, RTX 20xx)** support via `-DJEPA_USE_FP16=1` dual fatbins, `cuBLASLt` `CUDA_R_16F`→`FP32` accumulate, single-pass `scale_f32_inplace_kernel`, and **`DynamicGradScaler`** (disabled / 0-sync on Ampere+ BF16) |
-| **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | **Current** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`56–58s`** build (`0` warnings) | AdamW-Free **`AF-Muon`** optimizer (`optimizer_kind=2`, **-20.4% VRAM vs `ASM-Muon`**, **-50% vs `AdamW`**) + compile-time gated **`WeaveProfiler`** (`--features cuda,weave-profile`, 1 reg/warp, 0 smem, Perfetto JSON export) |
+| **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`56–58s`** build (`0` warnings) | AdamW-Free **`AF-Muon`** optimizer (`optimizer_kind=2`, **-20.4% VRAM vs `ASM-Muon`**, **-50% vs `AdamW`**) + compile-time gated **`WeaveProfiler`** (`--features cuda,weave-profile`, 1 reg/warp, 0 smem, Perfetto JSON export) |
+| **`v0.3.1`** *(Coalesced `FP32` `vicreg_tiled`)* | **Current branch** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Pending live T4 verification (`97+` host tests · `cuda` / `cuda,weave-profile` clippy `0` warnings) | Coalesced 32-col `FP32` `vicreg_center_and_var` + pure-`FP32` `vicreg_cov_*`/`vicreg_unif_*` + 1-pass `vicreg_unif_bwd` + `WeaveProfiler` `unif_dots`/`unif_bwd` + `d=640` parity self-test |
 
 ---
 
@@ -137,6 +138,16 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
   - `AF-Muon + Weak-SIGReg + Endpoint + DynamicGradScaler` E2E + `--resume`: `step=4`, `fp16_scale=1024`, `skip=0`, `__meta__.optimizer_kind=2`, **0** AdamW `.m`/`.v` keys, `optimizer.safetensors` **50.0% smaller than `AdamW`** (`364,040 B` vs `727,440 B`) and `8.7%` smaller than `ASM-Muon` (`398,584 B`) on tiny `V=128` (`~20.4%` vs `ASM-Muon` at `V=32768`).
   - `WeaveProfiler` build (`JEPA_WEAVE_PROFILE=1`, real `nvcc -DJEPA_WEAVE_PROFILE=1` PTX): built in **`56.17s`** (`0` warnings), **`107/107` PASS** (`cuda_weave_profile_capture` = `96` events, `overflow_slices=0`), live 2-step `phase2` trace captured **`1,152` events** across **`8` stages** (`overflow_slices=0`, `145,343 B` Perfetto JSON).
   - Host verification: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda,weave-profile --all-targets -- -D warnings` (`0` warnings), and `cargo test` (`97/97` PASS).
+
+---
+
+### `v0.3.1` — Coalesced Pure-`FP32` `vicreg_tiled` Pipeline & Expanded `WeaveProfiler`
+- **Technologies & techniques applied:**
+  - **Coalesced 32-column `FP32` `vicreg_center_and_var_kernel` ([`cuda/losses.cu`](../cuda/losses.cu), [`src/backend/cuda.rs`](../src/backend/cuda.rs)):** Changes grid from `(dim, 1, 1)` to `(ceil(dim/32), 1, 1)` with a 1D `block=(256, 1, 1)` layout (`tx = tid & 31`, `ty = tid >> 5`, preserving `WeaveProfiler` warp IDs). Uses `__shared__ float s_col[8][33]` (`1,056 B`), IEEE `__fsqrt_rn`/`__fdiv_rn` scalar math, `__ballot_sync` CTA-wide Pass 3 skip, a single `atomicAdd(loss_out, tile_loss)` per CTA, and `zc_out` reuse.
+  - **Pure-`FP32` Covariance & Uniformity + 1-Pass `vicreg_unif_bwd_kernel`:** Converts `tile_off_sq`, `z_u`, `norms`, `dots`, and `unif_meta` from `f64` to `f32` (halving `CudaStream`-pooled VRAM and `dots_tiled` shared memory from `16,896 B` to `8,448 B`, and removing `1:32` T4 / `1:64` L4 `FP64` throttling). Keeps `double` solely inside the 1-CTA `vicreg_cov_loss_gate_kernel` (`<= 400` tiles) to guard `raw_cov - bias`. Replaces `vicreg_unif_bwd_kernel`'s 2-pass `q=0..511` scan with a 1-pass `reg_g[8]` register-cached loop for `dim <= 2048`.
+  - **Expanded `WeaveProfiler` & real-scale self-test:** Adds `WEAVE_PID_UNIF_DOTS = 21` (`losses.vicreg_tiled.unif_dots`) and `WEAVE_PID_UNIF_BWD = 22` (`losses.vicreg_tiled.unif_bwd`), plus `cuda_vicreg_d640_loss` / `cuda_vicreg_d640_grad` (`n=512, d=640`, masked) parity checks against the CPU `f64` oracle (`TOL_FP32 = 1e-4`).
+- **Backward compatibility:** 100% compatible with `v0.1.0`–`v0.3.0` CLI flags, YAML configs, and `.safetensors` checkpoints. Zero new external crates and zero `<thrust/...>` headers.
+- **Verification note:** Pending live Tesla T4 (`sm_75`) build, `108/108` CUDA self-test, and before/after `WeaveProfiler` trace on branch `feat/jepa-rs-v0-3-1` before merging to `main` and tagging `v0.3.1`.
 
 ---
 

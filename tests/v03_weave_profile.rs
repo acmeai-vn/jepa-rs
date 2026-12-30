@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use jepa_rs::io::json::parse_json;
 use jepa_rs::train::weave_profile::{
-    WEAVE_KID_CA_FWD, WEAVE_KID_FA_PREFILL_FWD, WEAVE_PID_KV_TILE_LOAD_SYNC, WEAVE_PID_QK_DOT,
+    WEAVE_KID_CA_FWD, WEAVE_KID_FA_PREFILL_FWD, WEAVE_KID_VICREG_TILED,
+    WEAVE_PID_KV_TILE_LOAD_SYNC, WEAVE_PID_QK_DOT, WEAVE_PID_UNIF_BWD, WEAVE_PID_UNIF_DOTS,
     WeaveEvent, WeaveReport, stage_name,
 };
 
@@ -30,6 +31,14 @@ fn test_weave_event_16b_roundtrip_and_bit_unpacking() {
     assert_eq!(
         stage_name(decoded.stage_id),
         "flash_attn.prefill_fwd.qk_dot"
+    );
+    assert_eq!(
+        stage_name(((WEAVE_KID_VICREG_TILED as u16) << 8) | (WEAVE_PID_UNIF_DOTS as u16)),
+        "losses.vicreg_tiled.unif_dots"
+    );
+    assert_eq!(
+        stage_name(((WEAVE_KID_VICREG_TILED as u16) << 8) | (WEAVE_PID_UNIF_BWD as u16)),
+        "losses.vicreg_tiled.unif_bwd"
     );
 }
 
