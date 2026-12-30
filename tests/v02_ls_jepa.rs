@@ -61,6 +61,7 @@ fn tiny_config() -> ExperimentConfig {
             rope_theta: 10000.0,
             norm_eps: 1e-6,
             tie_embeddings: true,
+            ..ModelConfig::default()
         },
         train: TrainConfig {
             cosine_k: 4.0,

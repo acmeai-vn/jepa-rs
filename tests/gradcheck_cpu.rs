@@ -1207,6 +1207,7 @@ fn test_reasoner_phase1_tied_and_untied_gradcheck() {
             rope_theta: 10000.0,
             norm_eps: 1e-6,
             tie_embeddings,
+            ..ModelConfig::default()
         };
         let mut rng = ChaCha20Rng::new(if tie_embeddings { 501 } else { 502 });
         let mut model = ReasonerPhase1::new(&cfg, &mut rng).unwrap();

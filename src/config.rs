@@ -30,6 +30,10 @@ pub struct ModelConfig {
     pub rope_theta: f64,
     pub norm_eps: f64,
     pub tie_embeddings: bool,
+    pub step_max_k: usize,
+    pub domain_classes: usize,
+    pub constraint_classes: usize,
+    pub action_classes: usize,
 }
 
 impl Default for ModelConfig {
@@ -48,11 +52,23 @@ impl Default for ModelConfig {
             rope_theta: 10000.0,
             norm_eps: 1e-6,
             tie_embeddings: true,
+            step_max_k: 0,
+            domain_classes: 0,
+            constraint_classes: 0,
+            action_classes: 0,
         }
     }
 }
 
 impl ModelConfig {
+    pub fn has_step_jepa(&self) -> bool {
+        self.step_max_k > 0
+    }
+
+    pub fn has_inv_dynamics(&self) -> bool {
+        self.domain_classes > 0 || self.constraint_classes > 0 || self.action_classes > 0
+    }
+
     pub fn validate(&self) -> Result<()> {
         let positive_ints = [
             ("vocab_size", self.vocab_size),
@@ -109,6 +125,29 @@ impl ModelConfig {
                 "model.norm_eps must be finite and > 0, got {}",
                 self.norm_eps
             )));
+        }
+        if self.step_max_k > 64 {
+            return Err(AppError::Config(format!(
+                "model.step_max_k must be in 0..=64, got {}",
+                self.step_max_k
+            )));
+        }
+        for (name, count) in [
+            ("domain_classes", self.domain_classes),
+            ("constraint_classes", self.constraint_classes),
+            ("action_classes", self.action_classes),
+        ] {
+            if count != 0 && !(2..=1024).contains(&count) {
+                return Err(AppError::Config(format!(
+                    "model.{name} must be 0 or in 2..=1024, got {count}"
+                )));
+            }
+        }
+        if self.has_inv_dynamics() && !self.has_step_jepa() {
+            return Err(AppError::Config(
+                "model.step_max_k must be > 0 when any inverse-dynamics head (*_classes) is enabled"
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -240,6 +279,9 @@ pub struct TrainConfig {
     pub grad_checkpointing: bool,
     pub checkpoint_every_steps: usize,
     pub checkpoint_every_minutes: usize,
+    pub step_qa_frac: f64,
+    pub lambda_inv: f64,
+    pub lambda_halt: f64,
 }
 
 impl Default for TrainConfig {
@@ -292,6 +334,9 @@ impl Default for TrainConfig {
             grad_checkpointing: true,
             checkpoint_every_steps: 1000,
             checkpoint_every_minutes: 25,
+            step_qa_frac: 0.0,
+            lambda_inv: 0.0,
+            lambda_halt: 0.0,
         }
     }
 }
@@ -386,6 +431,7 @@ impl TrainConfig {
             ("qa_align_frac", self.qa_align_frac),
             ("answer_align_weight", self.answer_align_weight),
             ("stage3a_freeze_frac", self.stage3a_freeze_frac),
+            ("step_qa_frac", self.step_qa_frac),
         ] {
             if !val.is_finite() || !(0.0..=1.0).contains(&val) {
                 return Err(AppError::Config(format!(
@@ -425,6 +471,8 @@ impl TrainConfig {
             ("lambda_cov", self.lambda_cov),
             ("lambda_unif", self.lambda_unif),
             ("lambda_sigreg", self.lambda_sigreg),
+            ("lambda_inv", self.lambda_inv),
+            ("lambda_halt", self.lambda_halt),
             ("latent_anchor_weight", self.latent_anchor_weight),
             ("weight_decay", self.weight_decay),
         ] {
@@ -566,6 +614,18 @@ impl ExperimentConfig {
         }
         self.model.validate()?;
         self.train.validate()?;
+        if self.train.lambda_halt > 0.0 && !self.model.has_step_jepa() {
+            return Err(AppError::Config(format!(
+                "train.lambda_halt ({}) must be 0 when model.step_max_k == 0",
+                self.train.lambda_halt
+            )));
+        }
+        if self.train.lambda_inv > 0.0 && !self.model.has_inv_dynamics() {
+            return Err(AppError::Config(format!(
+                "train.lambda_inv ({}) must be 0 when all inverse-dynamics heads (*_classes) are 0",
+                self.train.lambda_inv
+            )));
+        }
         if let Some(data) = &self.data {
             data.validate()?;
         }
@@ -1114,6 +1174,10 @@ fn apply_model(cfg: &mut ModelConfig, value: &YamlValue) -> Result<()> {
             "rope_theta" => cfg.rope_theta = expect_f64(&field, v)?,
             "norm_eps" => cfg.norm_eps = expect_f64(&field, v)?,
             "tie_embeddings" => cfg.tie_embeddings = expect_bool(&field, v)?,
+            "step_max_k" => cfg.step_max_k = expect_usize(&field, v)?,
+            "domain_classes" => cfg.domain_classes = expect_usize(&field, v)?,
+            "constraint_classes" => cfg.constraint_classes = expect_usize(&field, v)?,
+            "action_classes" => cfg.action_classes = expect_usize(&field, v)?,
             other => {
                 return Err(AppError::Config(format!(
                     "Unknown key in 'model': '{other}'"
@@ -1189,6 +1253,9 @@ fn apply_train(cfg: &mut TrainConfig, value: &YamlValue) -> Result<()> {
             "grad_checkpointing" => cfg.grad_checkpointing = expect_bool(&field, v)?,
             "checkpoint_every_steps" => cfg.checkpoint_every_steps = expect_usize(&field, v)?,
             "checkpoint_every_minutes" => cfg.checkpoint_every_minutes = expect_usize(&field, v)?,
+            "step_qa_frac" => cfg.step_qa_frac = expect_f64(&field, v)?,
+            "lambda_inv" => cfg.lambda_inv = expect_f64(&field, v)?,
+            "lambda_halt" => cfg.lambda_halt = expect_f64(&field, v)?,
             other => {
                 return Err(AppError::Config(format!(
                     "Unknown key in 'train': '{other}'"

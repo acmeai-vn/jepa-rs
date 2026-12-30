@@ -45,6 +45,7 @@ fn tiny_config(
             rope_theta: 10000.0,
             norm_eps: 1e-6,
             tie_embeddings: true,
+            ..ModelConfig::default()
         },
         train: TrainConfig {
             use_vicreg_reg: true,

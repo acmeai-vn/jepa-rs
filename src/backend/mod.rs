@@ -1277,6 +1277,7 @@ mod tests {
             rope_theta: 10000.0,
             norm_eps: 1e-6,
             tie_embeddings: true,
+            ..ModelConfig::default()
         }
     }
 
@@ -1295,6 +1296,7 @@ mod tests {
             rope_theta: 50000.0,
             norm_eps: 1e-6,
             tie_embeddings: true,
+            ..ModelConfig::default()
         }
     }
 

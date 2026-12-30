@@ -104,7 +104,57 @@ Used by Mono-Talker latent-to-token probing.
 
 ---
 
-## 4. Reference Python Packing Snippet
+## 4. Step-Level QA Format (`.jbin` / `JEPQ` v2, `v0.4.0`)
+
+`JEPQ` v2 extends the same 16-byte little-endian container header for opt-in step-level JEPA training (`KIND_STEP_QA = 5`). Existing `JEPQ` v1 files (`version = 1`, `kind = 1..=4`) remain 100% unchanged and continue to use strict v1 version checking.
+
+### File Header (16 bytes)
+
+| Offset | Size | Type | Value / Meaning |
+|-------:|-----:|------|-----------------|
+| `0` | `4` | `[u8; 4]` | Magic bytes `b"JEPQ"` |
+| `4` | `4` | `u32` LE | Format version (`2` for `kind = 5`) |
+| `8` | `4` | `u32` LE | Record kind (`5` = `KIND_STEP_QA`) |
+| `12` | `4` | `u32` LE | `num_records` |
+
+Immediately after the 16-byte header follow `num_records` records packed back-to-back with **zero** trailing bytes.
+
+### Record Kind `5`: `KIND_STEP_QA`
+
+Fixed 16-byte record header followed by variable payload arrays:
+
+| Offset | Field | Type | Description |
+|-------:|-------|------|-------------|
+| `0` | `q_len` | `u16` LE | Prompt/question token length (must be `>= 1`) |
+| `2` | `domain_id` | `u16` LE | Class label `0..domain_classes-1`, or `0xFFFF` ignore sentinel |
+| `4` | `constraint_id` | `u16` LE | Class label `0..constraint_classes-1`, or `0xFFFF` ignore sentinel |
+| `6` | `action_id` | `u16` LE | Class label `0..action_classes-1`, or `0xFFFF` ignore sentinel |
+| `8` | `step_count` | `u8` | Number of reasoning steps (must be `>= 1`) |
+| `9` | `reserved` | `u8` | Reserved, must be `0` |
+| `10` | `step_tok_len` | `u16` LE | Total packed token count across all steps |
+| `12` | `ans_len` | `u16` LE | Answer token count (may be `0`) |
+| `14` | `reserved2` | `u16` LE | Reserved, must be `0` |
+
+Variable payload (in exact order):
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `step_spans` | `(u16 offset, u16 len)[step_count]` LE | Each span must satisfy `len >= 1` and `offset + len <= step_tok_len` |
+| `q_ids` | `u16[q_len]` LE | Prompt token IDs |
+| `step_tok_ids` | `u16[step_tok_len]` LE | Concatenated step token IDs |
+| `ans_ids` | `u16[ans_len]` LE | Optional answer token IDs |
+
+### Validation & Filtering Rules (`validate_and_filter_step_qa`)
+
+- **Ignore sentinel (`0xFFFF`)**: Always valid on any head (enabled or disabled).
+- **Disabled head (`*_classes == 0`)**: Non-`0xFFFF` labels are silently ignored so one `.jbin` file can be shared across different head configurations.
+- **Enabled head (`*_classes > 0`)**: Any label with `label != 0xFFFF && label >= *_classes` fails hard with `AppError::Format`.
+- **Sequence bounds**: Records with `step_count > step_max_k` or `q_len + step_count > ctx_len` are skipped (never truncated) and counted in `skipped_count`.
+- **Long individual step span**: Spans with `len > ctx_len` are clamped to `len = ctx_len`.
+
+---
+
+## 5. Reference Python Packing Snippet
 
 ```python
 import struct

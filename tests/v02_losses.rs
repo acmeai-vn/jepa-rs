@@ -64,6 +64,7 @@ fn tiny_config(reg_mode: RegMode) -> ExperimentConfig {
             rope_theta: 10000.0,
             norm_eps: 1e-6,
             tie_embeddings: true,
+            ..ModelConfig::default()
         },
         train: TrainConfig {
             reg_mode,

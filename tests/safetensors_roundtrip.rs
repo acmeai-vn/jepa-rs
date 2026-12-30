@@ -53,6 +53,7 @@ fn tiny_cfg(tie_embeddings: bool) -> ModelConfig {
         rope_theta: 10000.0,
         norm_eps: 1e-6,
         tie_embeddings,
+        ..ModelConfig::default()
     }
 }
 
