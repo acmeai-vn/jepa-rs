@@ -74,6 +74,9 @@ Standard LLM pretraining is mostly large parallel matrix multiplications where P
   - **Hybrid `ASM-Muon` + `AdamW` optimizer** (`train.optimizer: asm_muon`, `muon_momentum`, `muon_nesterov`, `muon_ns_steps`, `muon_theta_peak`): cuts 2D optimizer state VRAM in half (`4 B/param` vs `8 B/param`) with zero inner-loop D2H syncs.
   - **`Weak-SIGReg` & `PolarReg`** (`train.reg_mode: sigreg | weak_sigreg | polarreg`): replaces `FP64` `sin`/`cos` Epps–Pulley loops with pure-`FP32` sketched covariance matching (`Weak-SIGReg`) or Thrust-free directional + pre-L2 radial quantile matching (`PolarReg`).
   - **`LS-JEPA` multi-horizon drift telemetry & endpoint anchor** (`train.endpoint_loss_weight: 0.0..1.0`): logs `drift_loss_k{1,4,8,16}` and `rel_drift_pct` on Phase 2 checkpoints and stabilizes deep rollouts with a convex endpoint anchor.
+- **`v0.3.0` AdamW-Free `AF-Muon` & Compile-Time `WeaveProfiler`**:
+  - **`AF-Muon` (`train.optimizer: af_muon`, `optimizer_kind = 2`)**: Eliminates all `AdamW` second-moment buffers across vocab (`tok_emb.weight`, `lm_head.weight` via support-aware finite-cap LMO), 1D norms/scalars/`lora_*` (RMS-normalized updates), and 2D hidden matrices (`ASM-Muon`). On 12L `d=640, V=32768, d_ff=1792`, optimizer state VRAM drops **`~656 MB` (`AdamW`) → `~412 MB` (`ASM-Muon`) → `~328 MB` (`AF-Muon`, -20.4% vs `ASM-Muon`, -50.0% vs `AdamW`)**. Configurable via `af_muon_cap` (`4.0`), `af_muon_eps` (`1e-8`), `af_muon_aux_lr_scale` (`1.0`).
+  - **`WeaveProfiler` (`--features cuda,weave-profile` / `JEPA_WEAVE_PROFILE=1`)**: Intra-kernel per-warp timeline profiler using 1 × 32-bit register/warp, `0` shared memory, `0` cross-warp atomics, and cache-streaming 16-byte stores (`0%` overhead in default release builds). Pass `--weave-profile-out <trace.json> [--weave-profile-steps N]` to print a warp-stall table (`p50`/`p95`/`imbal`) and export Perfetto/`chrome://tracing` JSON.
 
 ---
 

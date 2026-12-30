@@ -1,6 +1,6 @@
 [package]
 name = "jepa-rs"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 license = "AGPL-3.0-only"
@@ -22,6 +22,7 @@ path = "src/main.rs"
 [features]
 default = []
 cuda = []
+weave-profile = ["cuda"]
 
 [dependencies]
 memmap2 = "=0.9.5"

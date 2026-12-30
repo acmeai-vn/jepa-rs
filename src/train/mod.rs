@@ -7,6 +7,7 @@ pub mod parity;
 pub mod phase1;
 pub mod phase2;
 pub mod self_test;
+pub mod weave_profile;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};

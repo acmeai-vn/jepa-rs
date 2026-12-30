@@ -388,6 +388,7 @@ fn test_asm_muon_angular_step_ratio_and_ns_orthogonality() {
         nesterov: true,
         ns_steps: 5,
         theta_peak: 0.016,
+        ..MuonHyperparams::default()
     };
     let lr_scale = 1.5f32;
     let lr_mult = 0.7f32;
@@ -446,6 +447,7 @@ fn test_asm_muon_zero_weight_floor_and_mismatch_resume_rejected() {
         nesterov: true,
         ns_steps: 5,
         theta_peak: 0.016,
+        ..MuonHyperparams::default()
     };
     let meta = vec![ParamGroupMeta {
         lr_scale: 1.0,
@@ -549,6 +551,7 @@ fn test_hybrid_masked_unfreeze_roundtrip() {
         nesterov: true,
         ns_steps: 5,
         theta_peak: 0.016,
+        ..MuonHyperparams::default()
     };
     let meta = vec![
         ParamGroupMeta {
@@ -707,6 +710,8 @@ fn test_phase1_phase2_mono_dual_cpu_smoke_with_asm_muon() {
         log_every: 0,
         max_steps: Some(2),
         resume: false,
+        weave_profile_out: None,
+        weave_profile_steps: 1,
     };
     let _ = run_phase1(&cfg, &p1_args_2, &backend).unwrap();
     check_ckpt(&p1_dir, 2);
@@ -735,6 +740,8 @@ fn test_phase1_phase2_mono_dual_cpu_smoke_with_asm_muon() {
         max_steps: Some(2),
         phase2a_steps: Some(2),
         phase2b_steps: Some(0),
+        weave_profile_out: None,
+        weave_profile_steps: 1,
     };
     let _ = run_phase2(&cfg, &p2_args_2, &backend).unwrap();
     check_ckpt(&p2_dir, 2);
@@ -758,6 +765,8 @@ fn test_phase1_phase2_mono_dual_cpu_smoke_with_asm_muon() {
         log_every: 0,
         resume: false,
         max_steps: Some(2),
+        weave_profile_out: None,
+        weave_profile_steps: 1,
     };
     let _ = run_mono(&cfg, &mono_args_2, &backend).unwrap();
     check_ckpt(&mono_dir, 2);
@@ -786,6 +795,8 @@ fn test_phase1_phase2_mono_dual_cpu_smoke_with_asm_muon() {
         device: "cpu".to_string(),
         log_every: 0,
         resume: false,
+        weave_profile_out: None,
+        weave_profile_steps: 1,
     };
     let _ = run_dual(&cfg, &dual_args_2, &backend).unwrap();
     check_ckpt(&dual_dir, 2);

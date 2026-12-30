@@ -32,6 +32,8 @@ pub struct Phase1Args {
     pub log_every: usize,
     pub max_steps: Option<usize>,
     pub resume: bool,
+    pub weave_profile_out: Option<PathBuf>,
+    pub weave_profile_steps: usize,
 }
 
 fn evaluate_phase1_val_loss<B: Backend>(

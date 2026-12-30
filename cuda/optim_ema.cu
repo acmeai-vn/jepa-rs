@@ -66,6 +66,40 @@ __device__ __forceinline__ double block_sum_f64(double val, double* smem) {
     return out;
 }
 
+__device__ __forceinline__ double warp_max_f64(double val) {
+    #pragma unroll
+    for (int offset = JEPA_WARP_SIZE / 2; offset > 0; offset >>= 1) {
+        val = fmax(val, __shfl_xor_sync(JEPA_FULL_WARP_MASK, val, offset));
+    }
+    return val;
+}
+
+__device__ __forceinline__ double block_max_f64(double val, double* smem) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & (JEPA_WARP_SIZE - 1);
+    const int warp = tid >> 5;
+    const int num_warps = (static_cast<int>(blockDim.x) + JEPA_WARP_SIZE - 1) >> 5;
+
+    val = warp_max_f64(val);
+    if (lane == 0) {
+        smem[warp] = val;
+    }
+    __syncthreads();
+
+    double out = 0.0;
+    if (warp == 0) {
+        out = (lane < num_warps) ? smem[lane] : 0.0;
+        out = warp_max_f64(out);
+        if (lane == 0) {
+            smem[0] = out;
+        }
+    }
+    __syncthreads();
+    out = smem[0];
+    __syncthreads();
+    return out;
+}
+
 // Standard Philox-4x32-10 counter-based PRNG matching swiglu.cu.
 __device__ __forceinline__ uint4 philox4x32_10(
     uint32_t c0,
@@ -1215,5 +1249,226 @@ extern "C" __global__ void scale_f32_inplace_kernel(
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
     for (uint64_t i = tid; i < n; i += stride) {
         data[i] *= scale;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AF-Muon AdamW-Free optimizer kernels (arXiv:2610.01395)
+// ---------------------------------------------------------------------------
+
+// Dynamic smem required: JEPA_MAX_WARPS_PER_BLOCK * sizeof(double) (256 bytes).
+// Launch geometry: gridDim.x = rows, blockDim.x = 128 (1 CTA per vocabulary row).
+// Solves support-aware finite-cap LMO per row with 28-step KKT bisection in f64.
+extern "C" __global__ void af_muon_vocab_lmo_step_and_cast_bf16_kernel(
+    float* __restrict__ param_f32,
+    jepa_f16_t* __restrict__ param_bf16,
+    const float* __restrict__ grad_f32,
+    float* __restrict__ m_f32,
+    int rows,
+    int cols,
+    float momentum,
+    int nesterov,
+    float cap,
+    float eps,
+    float lr_eff,
+    float decay_lr_wd,
+    int write_bf16
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= rows || cols <= 0) {
+        return;
+    }
+    extern __shared__ double s_red[];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int bdim = static_cast<int>(blockDim.x);
+    const size_t row_base = static_cast<size_t>(row) * static_cast<size_t>(cols);
+
+    const float one_minus_mu = 1.0f - momentum;
+    const bool use_nesterov = (nesterov != 0);
+    const bool do_bf16 = (write_bf16 != 0) && (param_bf16 != nullptr);
+    const double decay_factor = 1.0 - static_cast<double>(decay_lr_wd);
+    const double lr_d = static_cast<double>(lr_eff);
+    const double cap_d = static_cast<double>(cap);
+    const double cols_d = static_cast<double>(cols);
+
+    // Pass 1: update momentum m_f32 and accumulate support count, sum_sq, and amax of h.
+    double local_support = 0.0;
+    double local_sq = 0.0;
+    double local_max = 0.0;
+    for (int j = tid; j < cols; j += bdim) {
+        const size_t idx = row_base + static_cast<size_t>(j);
+        const float g = grad_f32[idx];
+        const float mj = momentum * m_f32[idx] + one_minus_mu * g;
+        m_f32[idx] = mj;
+        const float hj = use_nesterov ? (momentum * mj + one_minus_mu * g) : mj;
+        const double ah = fabs(static_cast<double>(hj));
+        if (ah > 0.0) {
+            local_support += 1.0;
+            local_sq += ah * ah;
+            local_max = fmax(local_max, ah);
+        }
+    }
+
+    const double support_cnt = block_sum_f64(local_support, s_red);
+    const double sum_sq = block_sum_f64(local_sq, s_red);
+    const double amax = block_max_f64(local_max, s_red);
+    const double rms = sqrt(sum_sq / cols_d);
+
+    // Branch 0: inactive row -> only apply decoupled weight decay.
+    if (support_cnt <= 0.0 || !isfinite(rms) || rms <= 1e-30) {
+        for (int j = tid; j < cols; j += bdim) {
+            const size_t idx = row_base + static_cast<size_t>(j);
+            const float p_new = static_cast<float>(static_cast<double>(param_f32[idx]) * decay_factor);
+            param_f32[idx] = p_new;
+            if (do_bf16) {
+                param_bf16[idx] = jepa_f32_to_bf16(p_new);
+            }
+        }
+        return;
+    }
+
+    // Branch 1: Sign endpoint (cap <= 1.0).
+    if (cap <= 1.0f) {
+        for (int j = tid; j < cols; j += bdim) {
+            const size_t idx = row_base + static_cast<size_t>(j);
+            const float hj = use_nesterov ? (momentum * m_f32[idx] + one_minus_mu * grad_f32[idx]) : m_f32[idx];
+            const double u = (hj > 0.0f) ? 1.0 : ((hj < 0.0f) ? -1.0 : 0.0);
+            const float p_new = static_cast<float>(static_cast<double>(param_f32[idx]) * decay_factor - lr_d * u);
+            param_f32[idx] = p_new;
+            if (do_bf16) {
+                param_bf16[idx] = jepa_f32_to_bf16(p_new);
+            }
+        }
+        return;
+    }
+
+    // Branch 2: Uncapped RMS fast path.
+    const double tau0 = 1.0 / fmax(rms, static_cast<double>(eps));
+    if (tau0 * amax <= cap_d) {
+        for (int j = tid; j < cols; j += bdim) {
+            const size_t idx = row_base + static_cast<size_t>(j);
+            const float hj = use_nesterov ? (momentum * m_f32[idx] + one_minus_mu * grad_f32[idx]) : m_f32[idx];
+            const double u = static_cast<double>(hj) * tau0;
+            const float p_new = static_cast<float>(static_cast<double>(param_f32[idx]) * decay_factor - lr_d * u);
+            param_f32[idx] = p_new;
+            if (do_bf16) {
+                param_bf16[idx] = jepa_f32_to_bf16(p_new);
+            }
+        }
+        return;
+    }
+
+    // Branch 3: Sparse saturated support (s * cap^2 <= d).
+    if (support_cnt * cap_d * cap_d <= cols_d) {
+        for (int j = tid; j < cols; j += bdim) {
+            const size_t idx = row_base + static_cast<size_t>(j);
+            const float hj = use_nesterov ? (momentum * m_f32[idx] + one_minus_mu * grad_f32[idx]) : m_f32[idx];
+            const double u = (hj > 0.0f) ? cap_d : ((hj < 0.0f) ? -cap_d : 0.0);
+            const float p_new = static_cast<float>(static_cast<double>(param_f32[idx]) * decay_factor - lr_d * u);
+            param_f32[idx] = p_new;
+            if (do_bf16) {
+                param_bf16[idx] = jepa_f32_to_bf16(p_new);
+            }
+        }
+        return;
+    }
+
+    // Branch 4: Interior finite-cap KKT bisection (28 steps in f64).
+    double lo = tau0;
+    double hi = fmax(tau0 * 2.0, (cap_d / fmax(amax, 1e-30)) * 2.0);
+    for (int iter = 0; iter < 64; ++iter) {
+        double local_f = 0.0;
+        for (int j = tid; j < cols; j += bdim) {
+            const size_t idx = row_base + static_cast<size_t>(j);
+            const float hj = use_nesterov ? (momentum * m_f32[idx] + one_minus_mu * grad_f32[idx]) : m_f32[idx];
+            const double ah = fabs(static_cast<double>(hj));
+            if (ah > 0.0) {
+                const double c = fmin(hi * ah, cap_d);
+                local_f += c * c;
+            }
+        }
+        const double f_hi = block_sum_f64(local_f, s_red);
+        if (f_hi >= cols_d) {
+            break;
+        }
+        hi *= 2.0;
+    }
+
+    for (int iter = 0; iter < 28; ++iter) {
+        const double mid = 0.5 * (lo + hi);
+        double local_f = 0.0;
+        for (int j = tid; j < cols; j += bdim) {
+            const size_t idx = row_base + static_cast<size_t>(j);
+            const float hj = use_nesterov ? (momentum * m_f32[idx] + one_minus_mu * grad_f32[idx]) : m_f32[idx];
+            const double ah = fabs(static_cast<double>(hj));
+            if (ah > 0.0) {
+                const double c = fmin(mid * ah, cap_d);
+                local_f += c * c;
+            }
+        }
+        const double f_mid = block_sum_f64(local_f, s_red);
+        if (f_mid < cols_d) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+
+    const double tau = 0.5 * (lo + hi);
+    for (int j = tid; j < cols; j += bdim) {
+        const size_t idx = row_base + static_cast<size_t>(j);
+        const float hj = use_nesterov ? (momentum * m_f32[idx] + one_minus_mu * grad_f32[idx]) : m_f32[idx];
+        double u = 0.0;
+        if (hj != 0.0f) {
+            const double mag = fmin(tau * fabs(static_cast<double>(hj)), cap_d);
+            u = (hj > 0.0f) ? mag : -mag;
+        }
+        const float p_new = static_cast<float>(static_cast<double>(param_f32[idx]) * decay_factor - lr_d * u);
+        param_f32[idx] = p_new;
+        if (do_bf16) {
+            param_bf16[idx] = jepa_f32_to_bf16(p_new);
+        }
+    }
+}
+
+// AF-Muon 1D / scalar / LoRA RMS-normalized update + decoupled weight decay + shadow sync.
+// Caller populates `h_f32` and `h_norm_sq_ptr` via `muon_momentum_and_norm_sq_kernel` (0 D2H syncs).
+extern "C" __global__ void af_muon_rms1d_update_and_cast_bf16_kernel(
+    float* __restrict__ param_f32,
+    jepa_f16_t* __restrict__ param_bf16,
+    const float* __restrict__ h_f32,
+    const float* __restrict__ h_norm_sq_ptr,
+    uint64_t n,
+    float eps,
+    float lr_eff,
+    float decay_lr_wd,
+    int write_bf16
+) {
+    if (n == 0u) {
+        return;
+    }
+    const double raw_sq = static_cast<double>(*h_norm_sq_ptr);
+    const double rms = (raw_sq > 0.0 && isfinite(raw_sq))
+        ? sqrt(raw_sq / static_cast<double>(n))
+        : 0.0;
+    const bool apply_step = (rms > 0.0) && isfinite(rms);
+    const double inv_denom = apply_step ? (1.0 / fmax(rms, static_cast<double>(eps))) : 0.0;
+    const double lr_scale = static_cast<double>(lr_eff) * inv_denom;
+    const double decay_factor = 1.0 - static_cast<double>(decay_lr_wd);
+    const bool do_bf16 = (write_bf16 != 0) && (param_bf16 != nullptr);
+
+    const uint64_t tid = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) +
+                         static_cast<uint64_t>(threadIdx.x);
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    for (uint64_t i = tid; i < n; i += stride) {
+        const double p_old = static_cast<double>(param_f32[i]);
+        const float p_new = apply_step
+            ? static_cast<float>(p_old * decay_factor - lr_scale * static_cast<double>(h_f32[i]))
+            : static_cast<float>(p_old * decay_factor);
+        param_f32[i] = p_new;
+        if (do_bf16) {
+            param_bf16[i] = jepa_f32_to_bf16(p_new);
+        }
     }
 }

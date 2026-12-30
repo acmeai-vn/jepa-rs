@@ -22,6 +22,8 @@ const W_NORM_FLOOR_COEF: f64 = 1e-4;
 pub enum ParamOptimKind {
     AdamW,
     AsmMuon,
+    AfVocabLmo,
+    AfRms1d,
 }
 
 pub fn classify_param_optimizer(name: &str, shape: &[usize]) -> ParamOptimKind {
@@ -35,12 +37,26 @@ pub fn classify_param_optimizer(name: &str, shape: &[usize]) -> ParamOptimKind {
     }
 }
 
+pub fn classify_param_af_muon(name: &str, shape: &[usize]) -> ParamOptimKind {
+    let is_vocab = name == "tok_emb.weight" || name == "lm_head.weight";
+    if is_vocab && shape.len() == 2 && shape[0] >= 1 && shape[1] >= 1 {
+        ParamOptimKind::AfVocabLmo
+    } else if shape.len() == 2 && shape[0] >= 2 && shape[1] >= 2 && !name.contains("lora_") {
+        ParamOptimKind::AsmMuon
+    } else {
+        ParamOptimKind::AfRms1d
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MuonHyperparams {
     pub momentum: f32,
     pub nesterov: bool,
     pub ns_steps: usize,
     pub theta_peak: f32,
+    pub af_cap: f32,
+    pub af_eps: f32,
+    pub af_aux_lr_scale: f32,
 }
 
 impl Default for MuonHyperparams {
@@ -57,6 +73,122 @@ impl MuonHyperparams {
             nesterov: cfg.muon_nesterov,
             ns_steps: cfg.muon_ns_steps,
             theta_peak: cfg.muon_theta_peak as f32,
+            af_cap: cfg.af_muon_cap as f32,
+            af_eps: cfg.af_muon_eps as f32,
+            af_aux_lr_scale: cfg.af_muon_aux_lr_scale as f32,
+        }
+    }
+}
+
+/// Support-aware finite-cap Linear Minimization Oracle (AF-Muon, arXiv:2610.01395).
+///
+/// Solves `argmax_{||u||_2 <= sqrt(d), ||u||_inf <= cap} <h, u>` on the active support of `h`
+/// using exact 28-step KKT bisection in `f64` for the interior finite-cap regime.
+pub fn finite_cap_lmo_row_cpu(h: &[f32], cap: f32, eps: f32, out: &mut [f32]) {
+    assert_eq!(
+        h.len(),
+        out.len(),
+        "finite_cap_lmo_row_cpu: h.len() {} != out.len() {}",
+        h.len(),
+        out.len()
+    );
+    let d = h.len();
+    if d == 0 {
+        return;
+    }
+
+    let mut support = 0usize;
+    let mut sum_sq = 0.0f64;
+    let mut amax = 0.0f64;
+    for &v in h {
+        let av = (v as f64).abs();
+        if av > 0.0 {
+            support += 1;
+            sum_sq += av * av;
+            if av > amax {
+                amax = av;
+            }
+        }
+    }
+
+    let d_f64 = d as f64;
+    let rms = (sum_sq / d_f64).sqrt();
+    if support == 0 || !rms.is_finite() || rms <= 1e-30 {
+        out.fill(0.0);
+        return;
+    }
+
+    if cap <= 1.0 {
+        for (o, &v) in out.iter_mut().zip(h.iter()) {
+            *o = if v > 0.0 {
+                1.0
+            } else if v < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+        }
+        return;
+    }
+
+    let cap_d = cap as f64;
+    let tau0 = 1.0 / rms.max(eps as f64);
+    if tau0 * amax <= cap_d {
+        for (o, &v) in out.iter_mut().zip(h.iter()) {
+            *o = ((v as f64) * tau0) as f32;
+        }
+        return;
+    }
+
+    if (support as f64) * cap_d * cap_d <= d_f64 {
+        for (o, &v) in out.iter_mut().zip(h.iter()) {
+            *o = if v > 0.0 {
+                cap
+            } else if v < 0.0 {
+                -cap
+            } else {
+                0.0
+            };
+        }
+        return;
+    }
+
+    let eval_f = |tau: f64| -> f64 {
+        let mut s = 0.0f64;
+        for &v in h {
+            let av = (v as f64).abs();
+            if av > 0.0 {
+                let c = (tau * av).min(cap_d);
+                s += c * c;
+            }
+        }
+        s
+    };
+
+    let mut lo = tau0;
+    let mut hi = (tau0 * 2.0).max((cap_d / amax.max(1e-30)) * 2.0);
+    for _ in 0..64 {
+        if eval_f(hi) >= d_f64 {
+            break;
+        }
+        hi *= 2.0;
+    }
+
+    for _ in 0..28 {
+        let mid = 0.5 * (lo + hi);
+        if eval_f(mid) < d_f64 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let tau = 0.5 * (lo + hi);
+    for (o, &v) in out.iter_mut().zip(h.iter()) {
+        if v == 0.0 {
+            *o = 0.0;
+        } else {
+            let mag = (tau * (v as f64).abs()).min(cap_d) as f32;
+            *o = if v > 0.0 { mag } else { -mag };
         }
     }
 }
@@ -193,6 +325,10 @@ fn resolve_param_kinds(
             .iter()
             .map(|&(name, shape)| classify_param_optimizer(name, shape))
             .collect(),
+        OptimizerKind::AfMuon => named_shapes
+            .iter()
+            .map(|&(name, shape)| classify_param_af_muon(name, shape))
+            .collect(),
     }
 }
 
@@ -211,6 +347,8 @@ pub struct HybridOptimizerState {
     pub adamw_v: Vec<Vec<f32>>,
     /// Non-empty iff `param_kinds[i] == ParamOptimKind::AsmMuon`.
     pub muon_m: Vec<Vec<f32>>,
+    /// Non-empty iff `param_kinds[i]` is `AfVocabLmo` or `AfRms1d`.
+    pub af_m: Vec<Vec<f32>>,
 }
 
 impl HybridOptimizerState {
@@ -240,17 +378,26 @@ impl HybridOptimizerState {
         let mut adamw_m = Vec::with_capacity(n);
         let mut adamw_v = Vec::with_capacity(n);
         let mut muon_m = Vec::with_capacity(n);
+        let mut af_m = Vec::with_capacity(n);
         for (i, p) in params.iter().enumerate() {
             match param_kinds[i] {
                 ParamOptimKind::AdamW => {
                     adamw_m.push(vec![0.0f32; p.len()]);
                     adamw_v.push(vec![0.0f32; p.len()]);
                     muon_m.push(Vec::new());
+                    af_m.push(Vec::new());
                 }
                 ParamOptimKind::AsmMuon => {
                     adamw_m.push(Vec::new());
                     adamw_v.push(Vec::new());
                     muon_m.push(vec![0.0f32; p.len()]);
+                    af_m.push(Vec::new());
+                }
+                ParamOptimKind::AfVocabLmo | ParamOptimKind::AfRms1d => {
+                    adamw_m.push(Vec::new());
+                    adamw_v.push(Vec::new());
+                    muon_m.push(Vec::new());
+                    af_m.push(vec![0.0f32; p.len()]);
                 }
             }
         }
@@ -266,6 +413,7 @@ impl HybridOptimizerState {
             adamw_m,
             adamw_v,
             muon_m,
+            af_m,
         }
     }
 
@@ -332,13 +480,17 @@ impl HybridOptimizerState {
             params.iter_mut().map(|s| Some(&mut **s)).collect();
         let mut g_slots: Vec<Option<&[f32]>> = grads.iter().map(|s| Some(&**s)).collect();
 
-        // Partition active indices for AdamW vs ASM-Muon updates.
+        // Partition active indices for AdamW vs ASM-Muon vs AF-Muon auxiliary updates.
         let mut adamw_indices = Vec::new();
         let mut muon_indices = Vec::new();
+        let mut af_vocab_indices = Vec::new();
+        let mut af_rms1d_indices = Vec::new();
         for &i in &active_indices {
             match self.param_kinds[i] {
                 ParamOptimKind::AdamW => adamw_indices.push(i),
                 ParamOptimKind::AsmMuon => muon_indices.push(i),
+                ParamOptimKind::AfVocabLmo => af_vocab_indices.push(i),
+                ParamOptimKind::AfRms1d => af_rms1d_indices.push(i),
             }
         }
 
@@ -467,6 +619,119 @@ impl HybridOptimizerState {
             }
         }
 
+        let af_cap = self.muon_hp.af_cap;
+        let af_eps = self.muon_hp.af_eps;
+        let af_aux_lr_scale = self.muon_hp.af_aux_lr_scale as f64;
+
+        for i in af_vocab_indices {
+            let p = p_slots[i].take().ok_or_else(|| {
+                AppError::InvalidInput("missing param slice for AfVocabLmo update".to_string())
+            })?;
+            let g = g_slots[i].take().ok_or_else(|| {
+                AppError::InvalidInput("missing grad slice for AfVocabLmo update".to_string())
+            })?;
+            let shape = &self.shapes[i];
+            if shape.len() != 2 || shape[0] * shape[1] != p.len() || p.len() != g.len() {
+                return Err(AppError::ShapeMismatch {
+                    name: format!("af_vocab_param[{i}]"),
+                    expected: shape.clone(),
+                    got: vec![p.len()],
+                });
+            }
+            let (rows, cols) = (shape[0], shape[1]);
+            let m_buf = &mut self.af_m[i];
+            if m_buf.len() != p.len() {
+                return Err(AppError::InvalidInput(format!(
+                    "af_m[{i}] length {} != param length {}",
+                    m_buf.len(),
+                    p.len()
+                )));
+            }
+
+            self.steps[i] += 1;
+            let meta = self.meta[i];
+            let lr_eff = base_lr_f64 * lr_mult_f64 * (meta.lr_scale as f64) * af_aux_lr_scale;
+            let decay_factor = 1.0 - lr_eff * (meta.weight_decay as f64);
+
+            let mut h_row = vec![0.0f32; cols];
+            let mut u_row = vec![0.0f32; cols];
+            for r in 0..rows {
+                let start = r * cols;
+                for j in 0..cols {
+                    let gj = g[start + j];
+                    let mj = mu * m_buf[start + j] + one_minus_mu * gj;
+                    m_buf[start + j] = mj;
+                    h_row[j] = if nesterov {
+                        mu * mj + one_minus_mu * gj
+                    } else {
+                        mj
+                    };
+                }
+                finite_cap_lmo_row_cpu(&h_row, af_cap, af_eps, &mut u_row);
+                for j in 0..cols {
+                    let p_old = p[start + j] as f64;
+                    p[start + j] = (p_old * decay_factor - lr_eff * (u_row[j] as f64)) as f32;
+                }
+            }
+        }
+
+        for i in af_rms1d_indices {
+            let p = p_slots[i].take().ok_or_else(|| {
+                AppError::InvalidInput("missing param slice for AfRms1d update".to_string())
+            })?;
+            let g = g_slots[i].take().ok_or_else(|| {
+                AppError::InvalidInput("missing grad slice for AfRms1d update".to_string())
+            })?;
+            if p.len() != g.len() {
+                return Err(AppError::ShapeMismatch {
+                    name: format!("af_rms1d_param[{i}]"),
+                    expected: vec![p.len()],
+                    got: vec![g.len()],
+                });
+            }
+            let m_buf = &mut self.af_m[i];
+            if m_buf.len() != p.len() {
+                return Err(AppError::InvalidInput(format!(
+                    "af_m[{i}] length {} != param length {}",
+                    m_buf.len(),
+                    p.len()
+                )));
+            }
+
+            self.steps[i] += 1;
+            if p.is_empty() {
+                continue;
+            }
+            let mut h = Vec::with_capacity(p.len());
+            let mut sum_sq = 0.0f64;
+            for j in 0..p.len() {
+                let gj = g[j];
+                let mj = mu * m_buf[j] + one_minus_mu * gj;
+                m_buf[j] = mj;
+                let hj = if nesterov {
+                    mu * mj + one_minus_mu * gj
+                } else {
+                    mj
+                };
+                h.push(hj);
+                sum_sq += (hj as f64) * (hj as f64);
+            }
+            let rms = (sum_sq / (p.len() as f64)).sqrt();
+            let meta = self.meta[i];
+            let lr_eff = base_lr_f64 * lr_mult_f64 * (meta.lr_scale as f64) * af_aux_lr_scale;
+            let decay_factor = 1.0 - lr_eff * (meta.weight_decay as f64);
+            if rms > 0.0 && rms.is_finite() {
+                let inv_denom = 1.0 / rms.max(af_eps as f64);
+                for (pj, &hj) in p.iter_mut().zip(h.iter()) {
+                    *pj = ((*pj as f64) * decay_factor - lr_eff * (hj as f64) * inv_denom) as f32;
+                }
+            } else {
+                for pj in p.iter_mut() {
+                    *pj = ((*pj as f64) * decay_factor) as f32;
+                }
+            }
+        }
+
         self.step = self.steps.iter().copied().max().unwrap_or(0);
         Ok(norm)
     }
@@ -478,6 +743,7 @@ impl HybridOptimizerState {
             || self.adamw_m.len() != n
             || self.adamw_v.len() != n
             || self.muon_m.len() != n
+            || self.af_m.len() != n
         {
             return Err(AppError::InvalidInput(format!(
                 "hybrid optimizer state length mismatch: {n} names vs {} steps / {} kinds",
@@ -514,7 +780,7 @@ impl HybridOptimizerState {
             },
         );
         // Omit __meta__.optimizer_kind in AdamW mode for v0.1.0 byte-level compatibility.
-        if self.kind == OptimizerKind::AsmMuon {
+        if self.kind != OptimizerKind::AdamW {
             out.insert(
                 OPT_META_KIND_KEY.to_string(),
                 TensorData {
@@ -553,6 +819,12 @@ impl HybridOptimizerState {
                             &self.muon_m[i],
                             DType::F32,
                         )?,
+                    );
+                }
+                ParamOptimKind::AfVocabLmo | ParamOptimKind::AfRms1d => {
+                    out.insert(
+                        format!("{name}.af_m"),
+                        TensorData::from_f32(vec![self.af_m[i].len()], &self.af_m[i], DType::F32)?,
                     );
                 }
             }
@@ -646,6 +918,7 @@ impl HybridOptimizerState {
         let mut adamw_m = Vec::with_capacity(n);
         let mut adamw_v = Vec::with_capacity(n);
         let mut muon_m = Vec::with_capacity(n);
+        let mut af_m = Vec::with_capacity(n);
 
         for (i, &name) in param_names.iter().enumerate() {
             match param_kinds[i] {
@@ -681,6 +954,7 @@ impl HybridOptimizerState {
                     adamw_m.push(m_vec);
                     adamw_v.push(v_vec);
                     muon_m.push(Vec::new());
+                    af_m.push(Vec::new());
                 }
                 ParamOptimKind::AsmMuon => {
                     let mm_key = format!("{name}.muon_m");
@@ -700,6 +974,27 @@ impl HybridOptimizerState {
                     adamw_m.push(Vec::new());
                     adamw_v.push(Vec::new());
                     muon_m.push(mm_vec);
+                    af_m.push(Vec::new());
+                }
+                ParamOptimKind::AfVocabLmo | ParamOptimKind::AfRms1d => {
+                    let af_key = format!("{name}.af_m");
+                    let af_vec = tensors
+                        .get(&af_key)
+                        .ok_or_else(|| {
+                            AppError::Format(format!("optimizer.safetensors missing '{af_key}'"))
+                        })?
+                        .to_f32_vec()?;
+                    if af_vec.len() != expected_lens[i] {
+                        return Err(AppError::ShapeMismatch {
+                            name: af_key,
+                            expected: vec![expected_lens[i]],
+                            got: vec![af_vec.len()],
+                        });
+                    }
+                    adamw_m.push(Vec::new());
+                    adamw_v.push(Vec::new());
+                    muon_m.push(Vec::new());
+                    af_m.push(af_vec);
                 }
             }
         }
@@ -749,6 +1044,7 @@ impl HybridOptimizerState {
             adamw_m,
             adamw_v,
             muon_m,
+            af_m,
         })
     }
 }

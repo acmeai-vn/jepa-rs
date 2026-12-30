@@ -269,6 +269,8 @@ fn test_phase2_mixed_rollout_k0_and_answer_align_decreases_loss() {
         max_steps: None,
         phase2a_steps: Some(4),
         phase2b_steps: Some(4),
+        weave_profile_out: None,
+        weave_profile_steps: 1,
     };
 
     let out_path = run_phase2(&cfg_run, &args, &backend).unwrap();
@@ -455,6 +457,8 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
             log_every: 2,
             resume: false,
             max_steps: Some(4),
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -534,6 +538,8 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
             device: "cpu".to_string(),
             log_every: 2,
             resume: false,
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -563,6 +569,8 @@ fn test_mono_and_dual_with_lora_and_val_early_stop() {
             device: "cpu".to_string(),
             log_every: 2,
             resume: true,
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -812,6 +820,8 @@ fn test_checkpoint_rotation_stale_tmp_and_warm_resume() {
             max_steps: None,
             phase2a_steps: Some(43),
             phase2b_steps: Some(0),
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -898,6 +908,8 @@ fn test_phase2_resume_guard_rejects_latest_without_optimizer() {
             max_steps: Some(2),
             phase2a_steps: Some(2),
             phase2b_steps: Some(0),
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1048,6 +1060,8 @@ fn test_v3_1_configs_param_groups_freeze_and_cpu_loops() {
             max_steps: Some(4),
             phase2a_steps: Some(2),
             phase2b_steps: Some(2),
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1094,6 +1108,8 @@ fn test_v3_1_configs_param_groups_freeze_and_cpu_loops() {
             device: "cpu".to_string(),
             log_every: 1,
             resume: false,
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1167,6 +1183,8 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
             log_every: 1,
             max_steps: Some(2),
             resume: false,
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1219,6 +1237,8 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
             log_every: 1,
             max_steps: Some(4),
             resume: true,
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1260,6 +1280,8 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
             log_every: 1,
             max_steps: Some(4),
             resume: true,
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1300,6 +1322,8 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
             max_steps: Some(2),
             phase2a_steps: Some(1),
             phase2b_steps: Some(1),
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1328,6 +1352,8 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
             log_every: 1,
             resume: false,
             max_steps: Some(2),
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )
@@ -1379,6 +1405,8 @@ fn test_full_4stage_pipeline_phase1_to_dual_and_partial_val_resume() {
             device: "cpu".to_string(),
             log_every: 1,
             resume: false,
+            weave_profile_out: None,
+            weave_profile_steps: 1,
         },
         &backend,
     )

@@ -33,6 +33,7 @@ __device__ void flash_attn_prefill_fwd_tiled(
     jepa_f16_t* __restrict__ out,
     float* __restrict__ lse,
     float* smem
+    JEPA_WEAVE_STATE_PARAM
 ) {
     enum { HD_CHUNKS = MAX_HD / JEPA_WARP_SIZE };
     float* s_K = smem;
@@ -71,6 +72,7 @@ __device__ void flash_attn_prefill_fwd_tiled(
     bool valid_row[JEPA_FA_ROWS_PER_WARP];
     int key_end[JEPA_FA_ROWS_PER_WARP];
 
+    JEPA_WEAVE_BEGIN(t_q_load);
     #pragma unroll
     for (int r = 0; r < JEPA_FA_ROWS_PER_WARP; ++r) {
         const int gq = q_block_start + warp_id * JEPA_FA_ROWS_PER_WARP + r;
@@ -87,6 +89,7 @@ __device__ void flash_attn_prefill_fwd_tiled(
             o_acc[r][c] = 0.0f;
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_FWD, WEAVE_PID_Q_LOAD, t_q_load);
 
     const int q_block_end_valid = min(q_block_start + JEPA_FA_BLOCK_M, vlen);
     const int k_limit = is_causal ? min(vlen, q_block_end_valid) : vlen;
@@ -95,6 +98,7 @@ __device__ void flash_attn_prefill_fwd_tiled(
         const int tile_keys = min(BLOCK_N, k_limit - k_start);
         const int tile_elems = tile_keys * hd;
 
+        JEPA_WEAVE_BEGIN(t_kv_load);
         for (int idx = tid; idx < tile_elems; idx += bdim) {
             const int j = idx / hd;
             const int d = idx - j * hd;
@@ -104,7 +108,9 @@ __device__ void flash_attn_prefill_fwd_tiled(
             s_V[j * MAX_HD + d] = jepa_bf16_to_f32(v[kv_off]);
         }
         __syncthreads();
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_FWD, WEAVE_PID_KV_TILE_LOAD_SYNC, t_kv_load);
 
+        JEPA_WEAVE_BEGIN(t_qk);
         float s_row[JEPA_FA_ROWS_PER_WARP];
         #pragma unroll
         for (int r = 0; r < JEPA_FA_ROWS_PER_WARP; ++r) {
@@ -132,7 +138,9 @@ __device__ void flash_attn_prefill_fwd_tiled(
                 }
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_FWD, WEAVE_PID_QK_DOT, t_qk);
 
+        JEPA_WEAVE_BEGIN(t_sm);
         float p_val[JEPA_FA_ROWS_PER_WARP];
         #pragma unroll
         for (int r = 0; r < JEPA_FA_ROWS_PER_WARP; ++r) {
@@ -152,7 +160,9 @@ __device__ void flash_attn_prefill_fwd_tiled(
             }
             p_val[r] = p_r;
         }
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_FWD, WEAVE_PID_SOFTMAX_ONLINE, t_sm);
 
+        JEPA_WEAVE_BEGIN(t_pv);
         for (int j = 0; j < tile_keys; ++j) {
             float v_val[HD_CHUNKS];
             #pragma unroll
@@ -169,9 +179,11 @@ __device__ void flash_attn_prefill_fwd_tiled(
                 }
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_FWD, WEAVE_PID_PV_ACCUM, t_pv);
         __syncthreads();
     }
 
+    JEPA_WEAVE_BEGIN(t_out);
     #pragma unroll
     for (int r = 0; r < JEPA_FA_ROWS_PER_WARP; ++r) {
         const int gq = q_block_start + warp_id * JEPA_FA_ROWS_PER_WARP + r;
@@ -205,6 +217,7 @@ __device__ void flash_attn_prefill_fwd_tiled(
             lse[lse_bh_base + static_cast<size_t>(gq)] = m_row[r] + logf(l_row[r]);
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_FWD, WEAVE_PID_OUT_STORE, t_out);
 }
 
 __device__ void flash_attn_prefill_fwd_fallback(
@@ -310,6 +323,7 @@ __device__ void flash_attn_prefill_bwd_tiled(
     float* __restrict__ d_k,
     float* __restrict__ d_v,
     float* smem
+    JEPA_WEAVE_STATE_PARAM
 ) {
     enum { HD_CHUNKS = MAX_HD / JEPA_WARP_SIZE };
     float* s_K = smem;
@@ -383,6 +397,7 @@ __device__ void flash_attn_prefill_bwd_tiled(
         const int tile_keys = min(BLOCK_N, k_limit - k_start);
         const int tile_elems = tile_keys * hd;
 
+        JEPA_WEAVE_BEGIN(t_bwd_kv);
         for (int idx = tid; idx < tile_elems; idx += bdim) {
             const int j = idx / hd;
             const int d = idx - j * hd;
@@ -394,7 +409,9 @@ __device__ void flash_attn_prefill_bwd_tiled(
             s_dV[j * MAX_HD + d] = 0.0f;
         }
         __syncthreads();
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_BWD, WEAVE_PID_KV_LOAD_SYNC, t_bwd_kv);
 
+        JEPA_WEAVE_BEGIN(t_bwd_ds);
         float p_val[JEPA_FA_ROWS_PER_WARP];
         float ds_val[JEPA_FA_ROWS_PER_WARP];
         #pragma unroll
@@ -431,7 +448,9 @@ __device__ void flash_attn_prefill_bwd_tiled(
                 }
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_BWD, WEAVE_PID_DS_COMPUTE, t_bwd_ds);
 
+        JEPA_WEAVE_BEGIN(t_bwd_dq);
         for (int j = 0; j < tile_keys; ++j) {
             float p_j[JEPA_FA_ROWS_PER_WARP];
             float ds_j[JEPA_FA_ROWS_PER_WARP];
@@ -462,8 +481,10 @@ __device__ void flash_attn_prefill_bwd_tiled(
                 }
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_BWD, WEAVE_PID_DQ_ACCUM, t_bwd_dq);
         __syncthreads();
 
+        JEPA_WEAVE_BEGIN(t_bwd_dkv);
         for (int idx = tid; idx < tile_elems; idx += bdim) {
             const int j = idx / hd;
             const int d = idx - j * hd;
@@ -479,6 +500,7 @@ __device__ void flash_attn_prefill_bwd_tiled(
                 atomicAdd(&d_v[g_off], dv_val);
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_FA_PREFILL_BWD, WEAVE_PID_DKV_ACCUM, t_bwd_dkv);
         __syncthreads();
     }
 
@@ -628,6 +650,7 @@ extern "C" __global__ void flash_attn_prefill_fwd_kernel(
     float scale,
     jepa_f16_t* __restrict__ out,
     float* __restrict__ lse
+    JEPA_WEAVE_PARAMS
 ) {
     if (b <= 0 || t <= 0 || h <= 0 || hd <= 0) {
         return;
@@ -637,6 +660,7 @@ extern "C" __global__ void flash_attn_prefill_fwd_kernel(
     if (bi >= b || hi >= h) {
         return;
     }
+    JEPA_WEAVE_INIT();
     const int raw_vlen = (valid_lens != nullptr) ? valid_lens[bi] : t;
     const int vlen = min(max(raw_vlen, 0), t);
 
@@ -673,9 +697,9 @@ extern "C" __global__ void flash_attn_prefill_fwd_kernel(
 
     extern __shared__ float smem[];
     if (hd <= 64) {
-        flash_attn_prefill_fwd_tiled<32, 64>(q, k, v, bi, hi, t, h, hd, vlen, is_causal, scale, out, lse, smem);
+        flash_attn_prefill_fwd_tiled<32, 64>(q, k, v, bi, hi, t, h, hd, vlen, is_causal, scale, out, lse, smem JEPA_WEAVE_STATE_ARG);
     } else if (hd <= 128) {
-        flash_attn_prefill_fwd_tiled<32, 128>(q, k, v, bi, hi, t, h, hd, vlen, is_causal, scale, out, lse, smem);
+        flash_attn_prefill_fwd_tiled<32, 128>(q, k, v, bi, hi, t, h, hd, vlen, is_causal, scale, out, lse, smem JEPA_WEAVE_STATE_ARG);
     } else {
         flash_attn_prefill_fwd_fallback(q, k, v, bi, hi, t, h, hd, vlen, is_causal, scale, out, lse);
     }
@@ -707,6 +731,7 @@ extern "C" __global__ void flash_attn_prefill_bwd_kernel(
     jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v
+    JEPA_WEAVE_PARAMS
 ) {
     if (b <= 0 || t <= 0 || h <= 0 || hd <= 0 || dk_dv_seq_stride < t) {
         return;
@@ -716,17 +741,18 @@ extern "C" __global__ void flash_attn_prefill_bwd_kernel(
     if (bi >= b || hi >= h) {
         return;
     }
+    JEPA_WEAVE_INIT();
     const int raw_vlen = (valid_lens != nullptr) ? valid_lens[bi] : t;
     const int vlen = min(max(raw_vlen, 0), t);
 
     extern __shared__ float smem[];
     if (hd <= 64) {
         flash_attn_prefill_bwd_tiled<32, 64>(
-            d_out, q, k, v, out, lse, bi, hi, t, h, hd, vlen, is_causal, dk_dv_seq_stride, scale, d_q, d_k, d_v, smem
+            d_out, q, k, v, out, lse, bi, hi, t, h, hd, vlen, is_causal, dk_dv_seq_stride, scale, d_q, d_k, d_v, smem JEPA_WEAVE_STATE_ARG
         );
     } else if (hd <= 128) {
         flash_attn_prefill_bwd_tiled<16, 128>(
-            d_out, q, k, v, out, lse, bi, hi, t, h, hd, vlen, is_causal, dk_dv_seq_stride, scale, d_q, d_k, d_v, smem
+            d_out, q, k, v, out, lse, bi, hi, t, h, hd, vlen, is_causal, dk_dv_seq_stride, scale, d_q, d_k, d_v, smem JEPA_WEAVE_STATE_ARG
         );
     } else {
         flash_attn_prefill_bwd_fallback(
@@ -762,6 +788,7 @@ extern "C" __global__ void flash_attn_step_fwd_kernel(
     float* __restrict__ lse_step,
     float* __restrict__ partial_out,
     float* __restrict__ partial_lse
+    JEPA_WEAVE_PARAMS
 ) {
     if (b <= 0 || cache_cap <= 0 || h <= 0 || hd <= 0 || num_splits <= 0) {
         return;
@@ -772,6 +799,7 @@ extern "C" __global__ void flash_attn_step_fwd_kernel(
     if (split_idx >= num_splits || hi >= h || bi >= b) {
         return;
     }
+    JEPA_WEAVE_INIT();
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -843,6 +871,7 @@ extern "C" __global__ void flash_attn_step_fwd_kernel(
 
     float m_w = JEPA_NEG_INF;
     float l_w = 0.0f;
+    JEPA_WEAVE_BEGIN(t_sf_scan);
 
     if (hd <= 128) {
         float q_reg[4];
@@ -915,7 +944,9 @@ extern "C" __global__ void flash_attn_step_fwd_kernel(
         s_l[warp_id] = l_w;
     }
     __syncthreads();
+    JEPA_WEAVE_END(WEAVE_KID_FA_STEP_SPLITK, WEAVE_PID_SPLITK_SCAN, t_sf_scan);
 
+    JEPA_WEAVE_BEGIN(t_sf_red);
     float m_block = JEPA_NEG_INF;
     float w_scale[JEPA_FA_NUM_WARPS];
     float l_block = 0.0f;
@@ -980,6 +1011,7 @@ extern "C" __global__ void flash_attn_step_fwd_kernel(
             partial_lse[bh * static_cast<size_t>(num_splits) + static_cast<size_t>(split_idx)] = lse_val;
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_FA_STEP_SPLITK, WEAVE_PID_SPLITK_REDUCE, t_sf_red);
 }
 
 // Split-K LSE merge for flash_attn_step_fwd_kernel when num_splits > 1.
@@ -1089,6 +1121,7 @@ extern "C" __global__ void flash_attn_step_bwd_kernel(
     float* __restrict__ d_q_partial,
     float* __restrict__ d_k_cache,
     float* __restrict__ d_v_cache
+    JEPA_WEAVE_PARAMS
 ) {
     if (b <= 0 || cache_cap <= 0 || h <= 0 || hd <= 0 || num_splits <= 0) {
         return;
@@ -1099,6 +1132,7 @@ extern "C" __global__ void flash_attn_step_bwd_kernel(
     if (split_idx >= num_splits || hi >= h || bi >= b) {
         return;
     }
+    JEPA_WEAVE_INIT();
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp_id = tid >> 5;
@@ -1157,6 +1191,7 @@ extern "C" __global__ void flash_attn_step_bwd_kernel(
     const float d_i = block_sum(d_local, s_red);
 
     const size_t c_base = JEPA_IDX_BHSD(bi, hi, 0, 0, h, cache_cap, hd);
+    JEPA_WEAVE_BEGIN(t_sb_scan);
 
     if (hd <= 128) {
         float q_reg[4];
@@ -1232,7 +1267,9 @@ extern "C" __global__ void flash_attn_step_bwd_kernel(
         }
     }
     __syncthreads();
+    JEPA_WEAVE_END(WEAVE_KID_FA_STEP_SPLITK, WEAVE_PID_SPLITK_SCAN, t_sb_scan);
 
+    JEPA_WEAVE_BEGIN(t_sb_red);
     if (num_splits == 1) {
         for (int d = tid; d < hd; d += static_cast<int>(blockDim.x)) {
             float acc = 0.0f;
@@ -1254,6 +1291,7 @@ extern "C" __global__ void flash_attn_step_bwd_kernel(
             d_q_partial[p_off + static_cast<size_t>(d)] = acc;
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_FA_STEP_SPLITK, WEAVE_PID_SPLITK_REDUCE, t_sb_red);
 }
 
 // Split-K d_q_step reduction for flash_attn_step_bwd_kernel when num_splits > 1.

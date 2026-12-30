@@ -2,7 +2,7 @@
 
 # Lịch sử phiên bản & Công nghệ — `jepa-rs`
 
-Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản phát hành **`v0.2.1`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản **`v0.3.0`**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm liên kết bài báo gốc, đặc tả chuẩn & mã nguồn nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
 3. **Kết quả kiểm chứng & đo thực tế**.
@@ -11,7 +11,7 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.2.1`)
+## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.3.0`)
 
 | Phiên bản | Phạm vi / Kiến trúc | Kết quả kiểm chứng / Hiệu năng | Cột mốc chính |
 |---|---|---|---|
@@ -20,7 +20,8 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 | **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | Decoder `DualTalker` 12 tầng (`dual_decoder_lr_scale`), LS-JEPA replay Phase 2B (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, `__meta__.steps` AdamW), 9 kernel multi-CTA tiled `VICReg`/`Uniformity` |
 | **`v0.1.0`** *(Mã nguồn mở `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · CI Linux + Windows | Đa kiến trúc `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic opt-in shared memory (`plan_sigreg_smem`), block gradient checkpointing cho `CudaDualTalker` (GPU 16–24 GB), lệnh **`jepa-rs phase1`** trọn vẹn 4 giai đoạn, cấu hình trung lập & tài liệu song ngữ |
 | **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · 6 `.fatbin` `nvcc` | Bộ tối ưu lai **`ASM-Muon` + `AdamW`** (giảm 50% VRAM trạng thái 2D), **`Weak-SIGReg`** thuần `FP32` & **`PolarReg`** không Thrust, đo độ trôi đa chân trời **`LS-JEPA`** (`K=1,4,8,16`) & neo điểm cuối, cùng CLI đối chiếu số học từng tầng **`jepa-rs parity`** (lệnh thứ 6) |
-| **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | **Bản hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`57.9s`** (`0` cảnh báo) | Hỗ trợ gốc **Turing `sm_75` (`Tesla T4`, RTX 20xx)** qua dual fatbin `-DJEPA_USE_FP16=1`, `cuBLASLt` `CUDA_R_16F`→`FP32`, `scale_f32_inplace_kernel`, và **`DynamicGradScaler`** (tắt / 0-sync trên Ampere+ BF16) |
+| **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`57.9s`** (`0` cảnh báo) | Hỗ trợ gốc **Turing `sm_75` (`Tesla T4`, RTX 20xx)** qua dual fatbin `-DJEPA_USE_FP16=1`, `cuBLASLt` `CUDA_R_16F`→`FP32`, `scale_f32_inplace_kernel`, và **`DynamicGradScaler`** (tắt / 0-sync trên Ampere+ BF16) |
+| **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | **Nhánh hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Test CPU + clippy `cuda` / `cuda,weave-profile` `0` cảnh báo · `0` crate mới | Bộ tối ưu 0-AdamW **`AF-Muon`** (`optimizer_kind=2`, **-20.4% VRAM so với `ASM-Muon`**, **-50% so với `AdamW`**) + **`WeaveProfiler`** bật lúc compile (`--features cuda,weave-profile`, 1 thanh ghi/warp, 0 smem, xuất Perfetto JSON) |
 
 ---
 
@@ -125,9 +126,17 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Định hướng tiếp theo (Roadmap `v0.3.0+`)
+### `v0.3.0` — Bộ tối ưu `AF-Muon` (0-AdamW) & `WeaveProfiler` nội kernel
+- **Công nghệ / kỹ thuật áp dụng:**
+  - **Bộ tối ưu `AF-Muon` ([`arXiv:2610.01395`](https://arxiv.org/abs/2610.01395), [`src/optim/muon.rs`](../src/optim/muon.rs), [`cuda/optim_ema.cu`](../cuda/optim_ema.cu)):** Bật tùy chọn qua `train.optimizer: af_muon` (`optimizer_kind = 2`, `af_muon_cap = 4.0`, `af_muon_eps = 1e-8`, `af_muon_aux_lr_scale = 1.0`). Loại bỏ hoàn toàn bộ đệm bậc hai `v` của `AdamW` trên toàn bộ model: ma trận 2D ẩn tái dùng Newton–Schulz bậc 5 (`AsmMuon`), bảng từ vựng (`tok_emb.weight`, `lm_head.weight`) dùng **support-aware finite-cap LMO** với bisection KKT 28 bước `f64` (`af_muon_vocab_lmo_step_and_cast_bf16_kernel`, 1 CTA/hàng, `256 B` smem), và norm 1D/scalar/`lora_*` dùng chuẩn hóa RMS (`af_muon_rms1d_update_and_cast_bf16_kernel`, tái dùng `muon_momentum_and_norm_sq_kernel`, 0 D2H sync). Giảm VRAM optimizer trên model 12L (`d=640, V=32768, d_ff=1792`) từ `~656 MB` (`AdamW`) → `~412 MB` (`ASM-Muon`) → **`~328 MB` (`AF-Muon`, -20.4% so với `ASM-Muon`, -50.0% so với `AdamW`)**.
+  - **`WeaveProfiler` đo timeline nội kernel theo warp ([`arXiv:2612.06990`](https://arxiv.org/abs/2612.06990), [`cuda/weave_prof.cuh`](../cuda/weave_prof.cuh), [`src/train/weave_profile.rs`](../src/train/weave_profile.rs)):** Bật lúc compile qua `--features cuda,weave-profile` (hoặc `JEPA_WEAVE_PROFILE=1` với `scripts/build_cuda.sh`), đảm bảo **0% overhead** trên bản release mặc định. Chỉ dùng 1 thanh ghi 32-bit/warp, `0` shared memory, `0` atomic liên warp, đồng hồ `%globaltimer` ns và ghi bypass cache `st.global.cs.v4.u32` (16 byte) trên `flash_attn.cu`, `cross_attn.cu` và `losses.cu`. Hỗ trợ cờ `--weave-profile-out <path.json>` và `--weave-profile-steps <N>`, in bảng thống kê warp stall (`p50`/`p95`/`imbal`) và xuất JSON tương thích Perfetto / `chrome://tracing`.
+- **Tương thích ngược:** Mặc định `optimizer: adamw`, cấu hình `v0.1.0`–`v0.2.1`, CLI và `optimizer.safetensors` (`id=0`, `id=1`) giữ nguyên 100%. Không thêm crate ngoài, không dùng `<thrust/...>`.
+- **Lưu ý kiểm chứng:** Bộ test CPU (`tests/v03_af_muon.rs`, `tests/v03_weave_profile.rs`), `cargo clippy --all-targets -- -D warnings`, `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings` và `--features cuda,weave-profile` đều đạt `0` cảnh báo. Biên dịch `nvcc` và kiểm chứng phần cứng thật (`cuda_af_muon_*`, `cuda_weave_profile_capture`) sẽ chạy trên Colab T4 (`sm_75`) / A100 (`sm_80`) trước khi gắn tag `v0.3.0`.
+
+---
+
+## Định hướng tiếp theo (Roadmap `v0.4.0+`)
 
 | Phiên bản dự kiến | Hạng mục chính | Mục tiêu |
 |---|---|---|
-| **`v0.3.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + shard `uint32` cho từ vựng lớn (`128k–256k`), công cụ đóng gói `.bin`/`.jbin` thuần Rust, và mở rộng **`LR-JEPA`** ([`arXiv:2612.35332`](https://arxiv.org/abs/2612.35332)) / **`S²-JEPA`** ([`arXiv:2612.29447`](https://arxiv.org/abs/2612.29447)) sau kiểm chứng thực nghiệm | Xóa bỏ bộ đệm logit toàn cục cho từ điển lớn, bỏ phụ thuộc Python khi đóng gói dữ liệu và hỗ trợ lập kế hoạch latent / biểu diễn thưa |
-| **`v0.4.0`** | Huấn luyện **`FP8` độ mịn lai trên Tensor Core `sm_89+`** ([`arXiv:2509.22536`](https://arxiv.org/abs/2509.22536)), huấn luyện đa GPU (DDP / NCCL) và cầu xuất trọng số GGUF | Mở khóa thông lượng FP8 trên Ada/Hopper/Blackwell, mở rộng cụm nhiều GPU và tích hợp trực tiếp với engine suy luận |
+| **`v0.4.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + shard `uint32` (`128k–256k` vocab), packer `.bin`/`.jbin` thuần Rust, mở rộng **`StepJEPA`** / **`A²-JEPA`** và tùy chọn `FP8` (`sm_89+`) / Multi-GPU DDP | Xóa bỏ bộ đệm logit toàn cục cho từ điển lớn, mở rộng suy luận theo bước latent và tăng tốc huấn luyện đa GPU |

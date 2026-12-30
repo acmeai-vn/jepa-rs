@@ -385,4 +385,21 @@ fn test_cli_help_and_rejection_of_removed_or_bad_device_flags() {
         .output()
         .unwrap();
     assert!(!bad_dev.status.success());
+
+    let weave_no_feat = Command::new(exe)
+        .args([
+            "self-test",
+            "--device",
+            "cuda",
+            "--weave-profile-out",
+            "trace.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!weave_no_feat.status.success());
+    let stderr = String::from_utf8_lossy(&weave_no_feat.stderr);
+    assert!(
+        stderr.contains("--features cuda,weave-profile"),
+        "expected rebuild hint, got: {stderr}"
+    );
 }

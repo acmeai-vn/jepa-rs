@@ -47,6 +47,8 @@ pub struct DualArgs {
     pub device: String,
     pub log_every: usize,
     pub resume: bool,
+    pub weave_profile_out: Option<PathBuf>,
+    pub weave_profile_steps: usize,
 }
 
 pub(crate) fn resolve_dual_steps(

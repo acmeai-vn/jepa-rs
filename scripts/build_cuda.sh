@@ -15,13 +15,18 @@ if ! command -v cargo >/dev/null 2>&1; then
   source "$HOME/.cargo/env"
 fi
 
-if [ -n "${JEPA_CUDA_ARCHS:-}" ]; then
-  echo "[build_cuda] Building jepa-rs (--features cuda) with JEPA_CUDA_ARCHS=${JEPA_CUDA_ARCHS}..."
-else
-  echo "[build_cuda] Building jepa-rs (--features cuda) with auto-detected sm_75+ (Turing FP16 / Ampere+ BF16) targets..."
+FEATURES="cuda"
+if [ "${JEPA_WEAVE_PROFILE:-0}" = "1" ]; then
+  FEATURES="cuda,weave-profile"
 fi
 
-cargo build --release --features cuda
+if [ -n "${JEPA_CUDA_ARCHS:-}" ]; then
+  echo "[build_cuda] Building jepa-rs (--features ${FEATURES}) with JEPA_CUDA_ARCHS=${JEPA_CUDA_ARCHS}..."
+else
+  echo "[build_cuda] Building jepa-rs (--features ${FEATURES}) with auto-detected sm_75+ (Turing FP16 / Ampere+ BF16) targets..."
+fi
+
+cargo build --release --features "${FEATURES}"
 
 SELF_TEST_DEV="${SELF_TEST_DEVICE:-cuda}"
 echo "[build_cuda] Running parity & stress self-test (--device ${SELF_TEST_DEV})..."

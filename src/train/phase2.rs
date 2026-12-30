@@ -56,6 +56,8 @@ pub struct Phase2Args {
     pub max_steps: Option<usize>,
     pub phase2a_steps: Option<usize>,
     pub phase2b_steps: Option<usize>,
+    pub weave_profile_out: Option<PathBuf>,
+    pub weave_profile_steps: usize,
 }
 
 #[derive(Default)]

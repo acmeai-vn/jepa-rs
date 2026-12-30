@@ -13,31 +13,35 @@ use jepa_rs::train::mono::{MonoArgs, run_mono};
 use jepa_rs::train::parity::{ParityArgs, ParityMode, run_parity};
 use jepa_rs::train::phase1::{Phase1Args, run_phase1};
 use jepa_rs::train::phase2::{Phase2Args, run_phase2};
-use jepa_rs::train::self_test::run_self_test;
+use jepa_rs::train::self_test::run_self_test_with_weave;
 
 const USAGE: &str = "\
 Usage:
-  jepa-rs self-test [--device cpu|cuda|cuda:<N>]
+  jepa-rs self-test [--device cpu|cuda|cuda:<N>] [--weave-profile-out <path.json>]
 
   jepa-rs phase1 --config <yaml> --shards <dir> --ckpt-dir <dir> \\
       [--val-shards <dir>] [--device cpu|cuda|cuda:<N>] \\
       [--grad-checkpointing auto|on|off] [--val-batches 16] \\
-      [--log-every 50] [--max-steps N] [--resume]
+      [--log-every 50] [--max-steps N] [--resume] \\
+      [--weave-profile-out <path.json>] [--weave-profile-steps N]
 
   jepa-rs phase2 --config <yaml> --shards <dir> --phase1-ckpt <safetensors> \\
       --ckpt-dir <dir> [--qa-sst <jbin>] [--qa-align <jbin>] \\
       [--device cpu|cuda|cuda:<N>] [--grad-checkpointing auto|on|off] \\
       [--log-every 50] [--resume] [--warm-resume-weights <ckpt_dir>] \\
-      [--rewarmup-steps N] [--max-steps N] [--phase2a-steps N] [--phase2b-steps N]
+      [--rewarmup-steps N] [--max-steps N] [--phase2a-steps N] [--phase2b-steps N] \\
+      [--weave-profile-out <path.json>] [--weave-profile-steps N]
 
   jepa-rs mono --config <yaml> --reasoner-ckpt <safetensors> --mono-probe <jbin> \\
-      --ckpt-dir <dir> [--device cpu|cuda|cuda:<N>] [--log-every 50] [--resume] [--max-steps N]
+      --ckpt-dir <dir> [--device cpu|cuda|cuda:<N>] [--log-every 50] [--resume] [--max-steps N] \\
+      [--weave-profile-out <path.json>] [--weave-profile-steps N]
 
   jepa-rs dual --config <yaml> --shards <dir> --qa-train <jbin> --qa-val <jbin> \\
       --phase1-ckpt <safetensors> --reasoner-ckpt <safetensors> --ckpt-dir <dir> \\
       [--stage3a-steps N] [--stage3b-steps N] [--eval-every 100] \\
       [--label-smoothing 0.05] [--grad-checkpointing auto|on|off] \\
-      [--device cpu|cuda|cuda:<N>] [--log-every 50] [--resume]
+      [--device cpu|cuda|cuda:<N>] [--log-every 50] [--resume] \\
+      [--weave-profile-out <path.json>] [--weave-profile-steps N]
 
   jepa-rs parity --config <yaml> [--ckpt <safetensors>] [--target-ckpt <safetensors>] \\
       [--mode phase1|phase2|mono|dual] [--device cuda|cuda:<N>|cpu] \\
@@ -165,6 +169,33 @@ fn parse_grad_checkpointing(flags: &ParsedFlags) -> Result<String> {
     Ok(mode.to_string())
 }
 
+fn parse_weave_profile_flags(
+    flags: &ParsedFlags,
+    is_cuda: bool,
+) -> Result<(Option<PathBuf>, usize)> {
+    let out = flags.values.get("--weave-profile-out").map(PathBuf::from);
+    let steps = opt_usize(flags, "--weave-profile-steps")?.unwrap_or(1);
+    if steps == 0 {
+        return Err(AppError::InvalidInput(
+            "--weave-profile-steps must be >= 1".to_string(),
+        ));
+    }
+    if out.is_some() {
+        if !is_cuda {
+            return Err(AppError::InvalidInput(
+                "--weave-profile-out requires --device cuda".to_string(),
+            ));
+        }
+        if !cfg!(feature = "weave-profile") {
+            return Err(AppError::InvalidInput(
+                "--weave-profile-out requires building with --features cuda,weave-profile"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok((out, steps))
+}
+
 fn run_cli(args: &[String]) -> Result<()> {
     let Some(cmd) = args.first() else {
         eprint!("{USAGE}");
@@ -197,12 +228,16 @@ fn run_cli(args: &[String]) -> Result<()> {
                     "--val-batches",
                     "--log-every",
                     "--max-steps",
+                    "--weave-profile-out",
+                    "--weave-profile-steps",
                 ],
                 &["--resume"],
             )?;
             let cfg_path = req_path(&flags, "--config")?;
             let cfg = load_config(&cfg_path)?;
             let (device, is_cuda) = parse_device(&flags)?;
+            let (weave_profile_out, weave_profile_steps) =
+                parse_weave_profile_flags(&flags, is_cuda)?;
             let p1_args = Phase1Args {
                 shards_dir: req_path(&flags, "--shards")?,
                 val_shards_dir: flags.values.get("--val-shards").map(PathBuf::from),
@@ -213,6 +248,8 @@ fn run_cli(args: &[String]) -> Result<()> {
                 log_every: opt_usize(&flags, "--log-every")?.unwrap_or(50),
                 max_steps: opt_usize(&flags, "--max-steps")?,
                 resume: *flags.bools.get("--resume").unwrap_or(&false),
+                weave_profile_out,
+                weave_profile_steps,
             };
             let out = if is_cuda {
                 #[cfg(feature = "cuda")]
@@ -249,12 +286,16 @@ fn run_cli(args: &[String]) -> Result<()> {
                     "--max-steps",
                     "--phase2a-steps",
                     "--phase2b-steps",
+                    "--weave-profile-out",
+                    "--weave-profile-steps",
                 ],
                 &["--resume"],
             )?;
             let cfg_path = req_path(&flags, "--config")?;
             let cfg = load_config(&cfg_path)?;
             let (device, is_cuda) = parse_device(&flags)?;
+            let (weave_profile_out, weave_profile_steps) =
+                parse_weave_profile_flags(&flags, is_cuda)?;
             let warm_resume_weights = flags.values.get("--warm-resume-weights").map(PathBuf::from);
             let default_rewarmup = if warm_resume_weights.is_some() { 50 } else { 0 };
             let rewarmup_steps = opt_usize(&flags, "--rewarmup-steps")?.unwrap_or(default_rewarmup);
@@ -273,6 +314,8 @@ fn run_cli(args: &[String]) -> Result<()> {
                 max_steps: opt_usize(&flags, "--max-steps")?,
                 phase2a_steps: opt_usize(&flags, "--phase2a-steps")?,
                 phase2b_steps: opt_usize(&flags, "--phase2b-steps")?,
+                weave_profile_out,
+                weave_profile_steps,
             };
             let out = if is_cuda {
                 #[cfg(feature = "cuda")]
@@ -302,12 +345,16 @@ fn run_cli(args: &[String]) -> Result<()> {
                     "--device",
                     "--log-every",
                     "--max-steps",
+                    "--weave-profile-out",
+                    "--weave-profile-steps",
                 ],
                 &["--resume"],
             )?;
             let cfg_path = req_path(&flags, "--config")?;
             let cfg = load_config(&cfg_path)?;
             let (device, is_cuda) = parse_device(&flags)?;
+            let (weave_profile_out, weave_profile_steps) =
+                parse_weave_profile_flags(&flags, is_cuda)?;
             let m_args = MonoArgs {
                 reasoner_ckpt: req_path(&flags, "--reasoner-ckpt")?,
                 mono_probe_path: req_path(&flags, "--mono-probe")?,
@@ -316,6 +363,8 @@ fn run_cli(args: &[String]) -> Result<()> {
                 log_every: opt_usize(&flags, "--log-every")?.unwrap_or(50),
                 resume: *flags.bools.get("--resume").unwrap_or(&false),
                 max_steps: opt_usize(&flags, "--max-steps")?,
+                weave_profile_out,
+                weave_profile_steps,
             };
             let out = if is_cuda {
                 #[cfg(feature = "cuda")]
@@ -352,12 +401,16 @@ fn run_cli(args: &[String]) -> Result<()> {
                     "--grad-checkpointing",
                     "--device",
                     "--log-every",
+                    "--weave-profile-out",
+                    "--weave-profile-steps",
                 ],
                 &["--resume"],
             )?;
             let cfg_path = req_path(&flags, "--config")?;
             let cfg = load_config(&cfg_path)?;
             let (device, is_cuda) = parse_device(&flags)?;
+            let (weave_profile_out, weave_profile_steps) =
+                parse_weave_profile_flags(&flags, is_cuda)?;
             let d_args = DualArgs {
                 shards_dir: req_path(&flags, "--shards")?,
                 qa_train_path: req_path(&flags, "--qa-train")?,
@@ -373,6 +426,8 @@ fn run_cli(args: &[String]) -> Result<()> {
                 device,
                 log_every: opt_usize(&flags, "--log-every")?.unwrap_or(50),
                 resume: *flags.bools.get("--resume").unwrap_or(&false),
+                weave_profile_out,
+                weave_profile_steps,
             };
             let out = if is_cuda {
                 #[cfg(feature = "cuda")]
@@ -392,9 +447,10 @@ fn run_cli(args: &[String]) -> Result<()> {
             Ok(())
         }
         "self-test" => {
-            let flags = parse_flags(rest, &["--device"], &[])?;
-            let (device, _) = parse_device(&flags)?;
-            run_self_test(&device)
+            let flags = parse_flags(rest, &["--device", "--weave-profile-out"], &[])?;
+            let (device, is_cuda) = parse_device(&flags)?;
+            let (weave_out, _) = parse_weave_profile_flags(&flags, is_cuda)?;
+            run_self_test_with_weave(&device, weave_out.as_deref())
         }
         "parity" => {
             let flags = parse_flags(

@@ -24,7 +24,8 @@ use crate::model::lora::{LoRAAdapter, LoRALinear};
 use crate::model::{DualTalker, JEPAReasoner, MonoTalker, Param, ReasonerPhase1, TransformerBlock};
 use crate::optim::adamw::{AdamWState, ParamGroupMeta};
 use crate::optim::muon::{
-    HybridOptimizerState, MuonHyperparams, ParamOptimKind, classify_param_optimizer,
+    HybridOptimizerState, MuonHyperparams, ParamOptimKind, classify_param_af_muon,
+    classify_param_optimizer,
 };
 
 const ADAMW_BETA1: f32 = 0.9;
@@ -439,6 +440,7 @@ pub struct CudaHybridOptimizer {
     pub adamw_m: Vec<Option<DeviceBuf<f32>>>,
     pub adamw_v: Vec<Option<DeviceBuf<f32>>>,
     pub muon_m: Vec<Option<DeviceBuf<f32>>>,
+    pub af_m: Vec<Option<DeviceBuf<f32>>>,
     pub norm_sq_buf: DeviceBuf<f32>,
     muon_ws: Option<MuonWorkspace>,
 }
@@ -465,13 +467,19 @@ impl CudaHybridOptimizer {
                 .iter()
                 .map(|&(name, shape)| classify_param_optimizer(name, shape))
                 .collect(),
+            OptimizerKind::AfMuon => named_shapes
+                .iter()
+                .map(|&(name, shape)| classify_param_af_muon(name, shape))
+                .collect(),
         };
         let shapes: Vec<Vec<usize>> = named_shapes.iter().map(|&(_, s)| s.to_vec()).collect();
 
         let mut adamw_m = Vec::with_capacity(n);
         let mut adamw_v = Vec::with_capacity(n);
         let mut muon_m = Vec::with_capacity(n);
+        let mut af_m = Vec::with_capacity(n);
         let mut max_muon_elems = 0usize;
+        let mut max_rms1d_elems = 0usize;
         let mut max_min_dim = 0usize;
 
         for (i, shape) in shapes.iter().enumerate() {
@@ -481,6 +489,7 @@ impl CudaHybridOptimizer {
                     adamw_m.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
                     adamw_v.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
                     muon_m.push(None);
+                    af_m.push(None);
                 }
                 ParamOptimKind::AsmMuon => {
                     if shape.len() != 2 {
@@ -495,19 +504,44 @@ impl CudaHybridOptimizer {
                     adamw_m.push(None);
                     adamw_v.push(None);
                     muon_m.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
+                    af_m.push(None);
+                }
+                ParamOptimKind::AfVocabLmo => {
+                    if shape.len() != 2 {
+                        return Err(AppError::InvalidInput(format!(
+                            "CudaHybridOptimizer: AfVocabLmo param '{}' must be 2D, got {shape:?}",
+                            named_shapes[i].0
+                        )));
+                    }
+                    adamw_m.push(None);
+                    adamw_v.push(None);
+                    muon_m.push(None);
+                    af_m.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
+                }
+                ParamOptimKind::AfRms1d => {
+                    max_rms1d_elems = max_rms1d_elems.max(numel);
+                    adamw_m.push(None);
+                    adamw_v.push(None);
+                    muon_m.push(None);
+                    af_m.push(Some(DeviceBuf::alloc_zeroed(Rc::clone(stream), numel)?));
                 }
             }
         }
 
         let norm_sq_buf = DeviceBuf::alloc_zeroed(Rc::clone(stream), 1)?;
-        let muon_ws = if max_muon_elems > 0 {
-            let gram_elems = max_min_dim.checked_mul(max_min_dim).ok_or_else(|| {
-                AppError::InvalidInput("MuonWorkspace gram buffer overflow".to_string())
-            })?;
+        let max_h_elems = max_muon_elems.max(max_rms1d_elems);
+        let muon_ws = if max_h_elems > 0 {
+            let gram_elems = max_min_dim
+                .checked_mul(max_min_dim)
+                .ok_or_else(|| {
+                    AppError::InvalidInput("MuonWorkspace gram buffer overflow".to_string())
+                })?
+                .max(1);
+            let mat_elems = max_muon_elems.max(1);
             Some(MuonWorkspace {
-                h_f32: DeviceBuf::alloc(Rc::clone(stream), max_muon_elems)?,
-                x_cur_bf16: DeviceBuf::alloc(Rc::clone(stream), max_muon_elems)?,
-                x_next_bf16: DeviceBuf::alloc(Rc::clone(stream), max_muon_elems)?,
+                h_f32: DeviceBuf::alloc(Rc::clone(stream), max_h_elems)?,
+                x_cur_bf16: DeviceBuf::alloc(Rc::clone(stream), mat_elems)?,
+                x_next_bf16: DeviceBuf::alloc(Rc::clone(stream), mat_elems)?,
                 gram_a_bf16: DeviceBuf::alloc(Rc::clone(stream), gram_elems)?,
                 gram_b_bf16: DeviceBuf::alloc(Rc::clone(stream), gram_elems)?,
                 h_norm_sq: DeviceBuf::alloc_zeroed(Rc::clone(stream), 1)?,
@@ -529,6 +563,7 @@ impl CudaHybridOptimizer {
             adamw_m,
             adamw_v,
             muon_m,
+            af_m,
             norm_sq_buf,
             muon_ws,
         })
@@ -548,6 +583,7 @@ impl CudaHybridOptimizer {
             || state.adamw_m.len() != n
             || state.adamw_v.len() != n
             || state.muon_m.len() != n
+            || state.af_m.len() != n
             || state.param_kinds != self.param_kinds
         {
             return Err(AppError::InvalidInput(
@@ -576,6 +612,12 @@ impl CudaHybridOptimizer {
                     })?;
                     mm.upload(&state.muon_m[i])?;
                 }
+                ParamOptimKind::AfVocabLmo | ParamOptimKind::AfRms1d => {
+                    let am = self.af_m[i].as_mut().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing af_m[{i}] buffer"))
+                    })?;
+                    am.upload(&state.af_m[i])?;
+                }
             }
         }
         Ok(())
@@ -586,6 +628,7 @@ impl CudaHybridOptimizer {
         let mut adamw_m = Vec::with_capacity(n);
         let mut adamw_v = Vec::with_capacity(n);
         let mut muon_m = Vec::with_capacity(n);
+        let mut af_m = Vec::with_capacity(n);
         for i in 0..n {
             match self.param_kinds[i] {
                 ParamOptimKind::AdamW => {
@@ -602,6 +645,7 @@ impl CudaHybridOptimizer {
                     adamw_m.push(mb);
                     adamw_v.push(vb);
                     muon_m.push(Vec::new());
+                    af_m.push(Vec::new());
                 }
                 ParamOptimKind::AsmMuon => {
                     let mm_dev = self.muon_m[i].as_ref().ok_or_else(|| {
@@ -612,6 +656,18 @@ impl CudaHybridOptimizer {
                     adamw_m.push(Vec::new());
                     adamw_v.push(Vec::new());
                     muon_m.push(mm);
+                    af_m.push(Vec::new());
+                }
+                ParamOptimKind::AfVocabLmo | ParamOptimKind::AfRms1d => {
+                    let am_dev = self.af_m[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing af_m[{i}] buffer"))
+                    })?;
+                    let mut am = vec![0.0f32; am_dev.len()];
+                    am_dev.download(&mut am)?;
+                    adamw_m.push(Vec::new());
+                    adamw_v.push(Vec::new());
+                    muon_m.push(Vec::new());
+                    af_m.push(am);
                 }
             }
         }
@@ -626,6 +682,7 @@ impl CudaHybridOptimizer {
             adamw_m,
             adamw_v,
             muon_m,
+            af_m,
         })
     }
 
@@ -979,6 +1036,77 @@ impl CudaHybridOptimizer {
                             ws.w_norm_sq.ptr(),
                             ws.y_norm_sq.ptr(),
                             theta,
+                            decay_lr_wd,
+                        )?;
+                    }
+                }
+                ParamOptimKind::AfVocabLmo => {
+                    let shape = &self.shapes[i];
+                    if shape.len() != 2 || shape[0] * shape[1] != p.numel {
+                        return Err(AppError::ShapeMismatch {
+                            name: p.name.clone(),
+                            expected: shape.clone(),
+                            got: vec![p.numel],
+                        });
+                    }
+                    let m_buf = self.af_m[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing af_m[{i}] buffer"))
+                    })?;
+                    let lr_eff_f64 = base_lr_f64
+                        * lr_mult_f64
+                        * (meta.lr_scale as f64)
+                        * (self.muon_hp.af_aux_lr_scale as f64);
+                    let decay_lr_wd = (lr_eff_f64 * (meta.weight_decay as f64)) as f32;
+                    // SAFETY: All FP32 buffers hold `shape[0] * shape[1]` elems; optional shadow matches.
+                    unsafe {
+                        gpu.launch_af_muon_vocab_lmo_step_and_cast_bf16(
+                            p.f32_master.ptr(),
+                            p.bf16_ptr_opt(),
+                            g_ptr,
+                            m_buf.ptr(),
+                            shape[0],
+                            shape[1],
+                            mu,
+                            nesterov,
+                            self.muon_hp.af_cap,
+                            self.muon_hp.af_eps,
+                            lr_eff_f64 as f32,
+                            decay_lr_wd,
+                        )?;
+                    }
+                }
+                ParamOptimKind::AfRms1d => {
+                    let m_buf = self.af_m[i].as_ref().ok_or_else(|| {
+                        AppError::InvalidInput(format!("missing af_m[{i}] buffer"))
+                    })?;
+                    let ws = self.muon_ws.as_ref().ok_or_else(|| {
+                        AppError::InvalidInput("missing MuonWorkspace for AfRms1d param".into())
+                    })?;
+                    let lr_eff_f64 = base_lr_f64
+                        * lr_mult_f64
+                        * (meta.lr_scale as f64)
+                        * (self.muon_hp.af_aux_lr_scale as f64);
+                    let decay_lr_wd = (lr_eff_f64 * (meta.weight_decay as f64)) as f32;
+                    ws.h_norm_sq.zero_async()?;
+                    // SAFETY: Workspace `h_f32` is sized >= `p.numel`; `h_norm_sq` holds 1 scalar.
+                    unsafe {
+                        gpu.launch_muon_momentum_and_norm_sq(
+                            g_ptr,
+                            m_buf.ptr(),
+                            ws.h_f32.ptr(),
+                            p.numel,
+                            mu,
+                            nesterov,
+                            ws.h_norm_sq.ptr(),
+                        )?;
+                        gpu.launch_af_muon_rms1d_update_and_cast_bf16(
+                            p.f32_master.ptr(),
+                            p.bf16_ptr_opt(),
+                            ws.h_f32.ptr(),
+                            ws.h_norm_sq.ptr(),
+                            p.numel,
+                            self.muon_hp.af_eps,
+                            lr_eff_f64 as f32,
                             decay_lr_wd,
                         )?;
                     }

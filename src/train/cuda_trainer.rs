@@ -72,6 +72,78 @@ fn parse_cuda_ordinal(device: &str, runner: &str) -> Result<i32> {
     }
 }
 
+#[cfg(feature = "weave-profile")]
+fn setup_weave_profile(
+    gpu: &mut CudaBackend,
+    out_path: Option<&std::path::Path>,
+    steps: usize,
+) -> Result<Option<crate::train::weave_profile::WeaveProfileConfig>> {
+    let Some(path) = out_path else {
+        return Ok(None);
+    };
+    let wcfg =
+        crate::train::weave_profile::WeaveProfileConfig::from_cli(path.to_path_buf(), steps)?;
+    gpu.enable_weave_profile(wcfg.max_slices, wcfg.slice_cap)?;
+    Ok(Some(wcfg))
+}
+
+#[cfg(not(feature = "weave-profile"))]
+fn setup_weave_profile(
+    _gpu: &mut CudaBackend,
+    _out_path: Option<&std::path::Path>,
+    _steps: usize,
+) -> Result<Option<()>> {
+    Ok(None)
+}
+
+#[cfg(feature = "weave-profile")]
+fn maybe_activate_weave(
+    gpu: &mut CudaBackend,
+    wcfg: Option<&crate::train::weave_profile::WeaveProfileConfig>,
+    step: usize,
+    total_steps: usize,
+) -> Result<()> {
+    if let Some(c) = wcfg {
+        let capture_start = total_steps.saturating_sub(c.steps).saturating_add(1);
+        if step == capture_start && !gpu.weave_active {
+            gpu.set_weave_active(true)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "weave-profile"))]
+fn maybe_activate_weave(
+    _gpu: &mut CudaBackend,
+    _wcfg: Option<&()>,
+    _step: usize,
+    _total_steps: usize,
+) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "weave-profile")]
+fn finish_weave_profile(
+    gpu: &mut CudaBackend,
+    wcfg: Option<&crate::train::weave_profile::WeaveProfileConfig>,
+) -> Result<()> {
+    let Some(c) = wcfg else {
+        return Ok(());
+    };
+    gpu.synchronize()?;
+    let (raw, ms, sc) = gpu.download_weave_raw()?;
+    gpu.set_weave_active(false)?;
+    let report = crate::train::weave_profile::WeaveReport::from_raw_slices(&raw, ms, sc);
+    print!("{}", report.format_table());
+    report.write_chrome_trace_json(&c.out_path, &raw)?;
+    Ok(())
+}
+
+#[cfg(not(feature = "weave-profile"))]
+fn finish_weave_profile(_gpu: &mut CudaBackend, _wcfg: Option<&()>) -> Result<()> {
+    Ok(())
+}
+
 fn upload_f32(gpu: &CudaBackend, data: &[f32]) -> Result<DeviceBuf<f32>> {
     let mut buf = DeviceBuf::alloc(Rc::clone(&gpu.stream), data.len())?;
     buf.upload(data)?;
@@ -1625,6 +1697,11 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
     }
 
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
+    let weave_cfg = setup_weave_profile(
+        &mut gpu,
+        args.weave_profile_out.as_deref(),
+        args.weave_profile_steps,
+    )?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let mut model = CudaReasonerPhase1::from_cpu(&gpu, &model_cpu)?;
     let mut opt = CudaHybridOptimizer::new(
@@ -1658,6 +1735,7 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
     let mut steps_since_flush = 0usize;
 
     for step in (start_step + 1)..=total_steps {
+        maybe_activate_weave(&mut gpu, weave_cfg.as_ref(), step, total_steps)?;
         let lr_mult =
             cosine_lr_multiplier(step, total_steps, cfg.train.warmup_steps, P1_MIN_LR_RATIO);
         let cur_lr = cfg.train.lr * (lr_mult as f64);
@@ -1810,6 +1888,7 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
         model.sync_to_cpu(&mut model_cpu)?;
         write_safetensors_atomic(&out_path, &model_cpu.to_safetensors()?)?;
     }
+    finish_weave_profile(&mut gpu, weave_cfg.as_ref())?;
     Ok(out_path)
 }
 
@@ -1942,6 +2021,11 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
     }
 
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
+    let weave_cfg = setup_weave_profile(
+        &mut gpu,
+        args.weave_profile_out.as_deref(),
+        args.weave_profile_steps,
+    )?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let mut online = CudaReasoner::from_cpu(&gpu, &online_cpu, true)?;
     let mut target = CudaReasoner::from_cpu(&gpu, &target_cpu, false)?;
@@ -1992,6 +2076,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
     let mut last_probe: Option<(Vec<u32>, usize, usize, Vec<usize>)> = None;
 
     for step in (start_step + 1)..=total_steps {
+        maybe_activate_weave(&mut gpu, weave_cfg.as_ref(), step, total_steps)?;
         let cur_scale = scaler.scale();
         let lr_mult = if is_warm_resumed && args.rewarmup_steps > 0 {
             warm_resume_lr_multiplier(
@@ -2432,6 +2517,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
     online.sync_to_cpu(&mut online_cpu)?;
     let out_path = args.ckpt_dir.join("reasoner_phase2.safetensors");
     write_safetensors_atomic(&out_path, &online_cpu.to_safetensors()?)?;
+    finish_weave_profile(&mut gpu, weave_cfg.as_ref())?;
     Ok(out_path)
 }
 
@@ -2519,6 +2605,11 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
         cfg.train.batch_size,
         GradCheckpointMode::Off,
     )?;
+    let weave_cfg = setup_weave_profile(
+        &mut gpu,
+        args.weave_profile_out.as_deref(),
+        args.weave_profile_steps,
+    )?;
     let mut reasoner = CudaReasoner::from_cpu(&gpu, &reasoner_cpu, false)?;
     let mut mono = CudaMonoTalker::from_cpu(&gpu, &mono_cpu)?;
     let mut opt = CudaHybridOptimizer::new(
@@ -2553,6 +2644,7 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
     let mut steps_since_flush = 0usize;
 
     for step in (start_step + 1)..=total_steps {
+        maybe_activate_weave(&mut gpu, weave_cfg.as_ref(), step, total_steps)?;
         let lr_mult =
             cosine_lr_multiplier(step, total_steps, cfg.train.warmup_steps, MONO_MIN_LR_RATIO);
         let cur_lr = cfg.train.lr * (lr_mult as f64);
@@ -2702,6 +2794,7 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
     mono.sync_to_cpu(&mut mono_cpu)?;
     let out_path = args.ckpt_dir.join("mono_talker.safetensors");
     write_safetensors_atomic(&out_path, &mono_cpu.to_safetensors()?)?;
+    finish_weave_profile(&mut gpu, weave_cfg.as_ref())?;
     Ok(out_path)
 }
 
@@ -2873,6 +2966,11 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
     }
 
     let mut gpu = CudaBackend::new(ordinal, &cfg.model, cfg.train.batch_size, ckpt_mode)?;
+    let weave_cfg = setup_weave_profile(
+        &mut gpu,
+        args.weave_profile_out.as_deref(),
+        args.weave_profile_steps,
+    )?;
     let prefill_ckpt = gpu.checkpoint_decision.prefill_checkpoint;
     let dual_ckpt = estimate_dual_checkpointing(
         ckpt_mode,
@@ -2933,6 +3031,7 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
     let mut steps_since_flush = 0usize;
 
     for step in (start_step + 1)..=total_steps {
+        maybe_activate_weave(&mut gpu, weave_cfg.as_ref(), step, total_steps)?;
         let cur_scale = scaler.scale();
         let scaled_gs = grad_scale * cur_scale;
         let is_stage3b = step > s3a_steps;
@@ -3398,5 +3497,6 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
         dual.sync_to_cpu(&mut dual_cpu)?;
         write_safetensors_atomic(&out_path, &dual_cpu.to_safetensors()?)?;
     }
+    finish_weave_profile(&mut gpu, weave_cfg.as_ref())?;
     Ok(out_path)
 }

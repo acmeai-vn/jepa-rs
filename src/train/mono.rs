@@ -67,6 +67,8 @@ pub struct MonoArgs {
     pub log_every: usize,
     pub resume: bool,
     pub max_steps: Option<usize>,
+    pub weave_profile_out: Option<PathBuf>,
+    pub weave_profile_steps: usize,
 }
 
 pub fn run_mono<B: Backend>(

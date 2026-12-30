@@ -74,6 +74,9 @@ Với pretraining LLM thông thường, các phép nhân ma trận song song l�
   - **Bộ tối ưu lai `ASM-Muon` + `AdamW`** (`train.optimizer: asm_muon`, `muon_momentum`, `muon_nesterov`, `muon_ns_steps`, `muon_theta_peak`): giảm một nửa VRAM trạng thái optimizer 2D (`4 B/param` so với `8 B/param`), không đồng bộ D2H trong vòng lặp trong.
   - **`Weak-SIGReg` & `PolarReg`** (`train.reg_mode: sigreg | weak_sigreg | polarreg`): thay thế vòng lặp `FP64` `sin`/`cos` bằng khớp hiệp phương sai ngẫu nhiên thuần `FP32` (`Weak-SIGReg`) hoặc khớp phân vị góc + bán kính pre-L2 không Thrust (`PolarReg`).
   - **Đo độ trôi đa chân trời & neo điểm cuối `LS-JEPA`** (`train.endpoint_loss_weight: 0.0..1.0`): ghi `drift_loss_k{1,4,8,16}` và `rel_drift_pct` khi lưu checkpoint Phase 2 và ổn định rollout sâu bằng neo điểm cuối lồi.
+- **Nâng cấp `v0.3.0`: `AF-Muon` (0-AdamW) & `WeaveProfiler` nội kernel**:
+  - **`AF-Muon` (`train.optimizer: af_muon`, `optimizer_kind = 2`)**: Loại bỏ hoàn toàn bộ đệm bậc hai `v` của `AdamW` trên toàn model — bảng từ vựng (`tok_emb.weight`, `lm_head.weight` qua *support-aware finite-cap LMO*), tham số 1D/scalar/`lora_*` (chuẩn hóa RMS), và ma trận 2D ẩn (`ASM-Muon`). Trên 12L `d=640, V=32768, d_ff=1792`, VRAM optimizer giảm **`~656 MB` (`AdamW`) → `~412 MB` (`ASM-Muon`) → `~328 MB` (`AF-Muon`, -20.4% so với `ASM-Muon`, -50.0% so với `AdamW`)**. Tùy chỉnh qua `af_muon_cap` (`4.0`), `af_muon_eps` (`1e-8`), `af_muon_aux_lr_scale` (`1.0`).
+  - **`WeaveProfiler` (`--features cuda,weave-profile` / `JEPA_WEAVE_PROFILE=1`)**: Profiler nội kernel theo từng warp chỉ tốn 1 thanh ghi 32-bit/warp, `0` shared memory, `0` atomic liên warp, ghi bypass cache 16 byte (`0%` overhead ở bản release mặc định). Truyền `--weave-profile-out <trace.json> [--weave-profile-steps N]` để in bảng warp-stall (`p50`/`p95`/`imbal`) và xuất JSON Perfetto/`chrome://tracing`.
 
 ---
 

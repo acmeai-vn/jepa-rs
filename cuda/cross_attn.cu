@@ -34,6 +34,7 @@ __device__ void cross_attn_fwd_tiled(
     jepa_f16_t* __restrict__ out,
     float* __restrict__ lse,
     float* smem
+    JEPA_WEAVE_STATE_PARAM
 ) {
     enum { HD_CHUNKS = MAX_HD / JEPA_WARP_SIZE };
     float* s_K = smem;
@@ -76,6 +77,7 @@ __device__ void cross_attn_fwd_tiled(
         const int tile_keys = min(BLOCK_N, m_kv - k_start);
         const int tile_elems = tile_keys * hd;
 
+        JEPA_WEAVE_BEGIN(t_ca_kv);
         for (int idx = tid; idx < tile_elems; idx += bdim) {
             const int j = idx / hd;
             const int d = idx - j * hd;
@@ -85,7 +87,9 @@ __device__ void cross_attn_fwd_tiled(
             s_V[j * MAX_HD + d] = jepa_bf16_to_f32(v[kv_off]);
         }
         __syncthreads();
+        JEPA_WEAVE_END(WEAVE_KID_CA_FWD, WEAVE_PID_KV_TILE_LOAD_SYNC, t_ca_kv);
 
+        JEPA_WEAVE_BEGIN(t_ca_qk);
         float s_row[JEPA_CA_ROWS_PER_WARP];
         #pragma unroll
         for (int r = 0; r < JEPA_CA_ROWS_PER_WARP; ++r) {
@@ -112,7 +116,9 @@ __device__ void cross_attn_fwd_tiled(
                 }
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_CA_FWD, WEAVE_PID_QK_DOT, t_ca_qk);
 
+        JEPA_WEAVE_BEGIN(t_ca_sm);
         float p_val[JEPA_CA_ROWS_PER_WARP];
         #pragma unroll
         for (int r = 0; r < JEPA_CA_ROWS_PER_WARP; ++r) {
@@ -132,7 +138,9 @@ __device__ void cross_attn_fwd_tiled(
             }
             p_val[r] = p_r;
         }
+        JEPA_WEAVE_END(WEAVE_KID_CA_FWD, WEAVE_PID_SOFTMAX_ONLINE, t_ca_sm);
 
+        JEPA_WEAVE_BEGIN(t_ca_pv);
         for (int j = 0; j < tile_keys; ++j) {
             float v_val[HD_CHUNKS];
             #pragma unroll
@@ -149,9 +157,11 @@ __device__ void cross_attn_fwd_tiled(
                 }
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_CA_FWD, WEAVE_PID_PV_ACCUM, t_ca_pv);
         __syncthreads();
     }
 
+    JEPA_WEAVE_BEGIN(t_ca_out);
     const jepa_f16_t zero_bf16 = jepa_f32_to_bf16(0.0f);
     #pragma unroll
     for (int r = 0; r < JEPA_CA_ROWS_PER_WARP; ++r) {
@@ -174,6 +184,7 @@ __device__ void cross_attn_fwd_tiled(
                 (l_row[r] > 0.0f && m_row[r] > JEPA_NEG_INF) ? (m_row[r] + logf(l_row[r])) : JEPA_NEG_INF;
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_CA_FWD, WEAVE_PID_OUT_STORE, t_ca_out);
 }
 
 __device__ void cross_attn_fwd_fallback(
@@ -266,6 +277,7 @@ __device__ void cross_attn_bwd_tiled(
     float* __restrict__ d_k,
     float* __restrict__ d_v,
     float* smem
+    JEPA_WEAVE_STATE_PARAM
 ) {
     enum { HD_CHUNKS = MAX_HD / JEPA_WARP_SIZE };
     float* s_K = smem;
@@ -322,6 +334,7 @@ __device__ void cross_attn_bwd_tiled(
         const int tile_keys = min(BLOCK_N, m_kv - k_start);
         const int tile_elems = tile_keys * hd;
 
+        JEPA_WEAVE_BEGIN(t_cab_kv);
         for (int idx = tid; idx < tile_elems; idx += bdim) {
             const int j = idx / hd;
             const int d = idx - j * hd;
@@ -333,7 +346,9 @@ __device__ void cross_attn_bwd_tiled(
             s_dV[j * MAX_HD + d] = 0.0f;
         }
         __syncthreads();
+        JEPA_WEAVE_END(WEAVE_KID_CA_BWD, WEAVE_PID_KV_LOAD_SYNC, t_cab_kv);
 
+        JEPA_WEAVE_BEGIN(t_cab_ds);
         float p_val[JEPA_CA_ROWS_PER_WARP];
         float ds_val[JEPA_CA_ROWS_PER_WARP];
         #pragma unroll
@@ -369,7 +384,9 @@ __device__ void cross_attn_bwd_tiled(
                 }
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_CA_BWD, WEAVE_PID_DS_COMPUTE, t_cab_ds);
 
+        JEPA_WEAVE_BEGIN(t_cab_dkv);
         for (int j = 0; j < tile_keys; ++j) {
             float p_j[JEPA_CA_ROWS_PER_WARP];
             float ds_j[JEPA_CA_ROWS_PER_WARP];
@@ -417,6 +434,7 @@ __device__ void cross_attn_bwd_tiled(
                 atomicAdd(&d_v[g_off], dv_val);
             }
         }
+        JEPA_WEAVE_END(WEAVE_KID_CA_BWD, WEAVE_PID_DKV_ATOMIC, t_cab_dkv);
         __syncthreads();
     }
 
@@ -552,6 +570,7 @@ extern "C" __global__ void cross_attn_fwd_kernel(
     float scale,
     jepa_f16_t* __restrict__ out,
     float* __restrict__ lse
+    JEPA_WEAVE_PARAMS
 ) {
     if (b <= 0 || t_q <= 0 || m_kv <= 0 || h <= 0 || hd <= 0) {
         return;
@@ -561,11 +580,12 @@ extern "C" __global__ void cross_attn_fwd_kernel(
     if (bi >= b || hi >= h) {
         return;
     }
+    JEPA_WEAVE_INIT();
     extern __shared__ float smem[];
     if (hd <= 64) {
-        cross_attn_fwd_tiled<32, 64>(q, k, v, bi, hi, t_q, m_kv, h, hd, scale, out, lse, smem);
+        cross_attn_fwd_tiled<32, 64>(q, k, v, bi, hi, t_q, m_kv, h, hd, scale, out, lse, smem JEPA_WEAVE_STATE_ARG);
     } else if (hd <= 128) {
-        cross_attn_fwd_tiled<32, 128>(q, k, v, bi, hi, t_q, m_kv, h, hd, scale, out, lse, smem);
+        cross_attn_fwd_tiled<32, 128>(q, k, v, bi, hi, t_q, m_kv, h, hd, scale, out, lse, smem JEPA_WEAVE_STATE_ARG);
     } else {
         cross_attn_fwd_fallback(q, k, v, bi, hi, t_q, m_kv, h, hd, scale, out, lse);
     }
@@ -593,6 +613,7 @@ extern "C" __global__ void cross_attn_bwd_kernel(
     jepa_f16_t* __restrict__ d_q,
     float* __restrict__ d_k,
     float* __restrict__ d_v
+    JEPA_WEAVE_PARAMS
 ) {
     if (b <= 0 || t_q <= 0 || m_kv <= 0 || h <= 0 || hd <= 0) {
         return;
@@ -602,11 +623,12 @@ extern "C" __global__ void cross_attn_bwd_kernel(
     if (bi >= b || hi >= h) {
         return;
     }
+    JEPA_WEAVE_INIT();
     extern __shared__ float smem[];
     if (hd <= 64) {
-        cross_attn_bwd_tiled<32, 64>(d_out, q, k, v, out, lse, bi, hi, t_q, m_kv, h, hd, scale, d_q, d_k, d_v, smem);
+        cross_attn_bwd_tiled<32, 64>(d_out, q, k, v, out, lse, bi, hi, t_q, m_kv, h, hd, scale, d_q, d_k, d_v, smem JEPA_WEAVE_STATE_ARG);
     } else if (hd <= 128) {
-        cross_attn_bwd_tiled<16, 128>(d_out, q, k, v, out, lse, bi, hi, t_q, m_kv, h, hd, scale, d_q, d_k, d_v, smem);
+        cross_attn_bwd_tiled<16, 128>(d_out, q, k, v, out, lse, bi, hi, t_q, m_kv, h, hd, scale, d_q, d_k, d_v, smem JEPA_WEAVE_STATE_ARG);
     } else {
         cross_attn_bwd_fallback(d_out, q, k, v, out, lse, bi, hi, t_q, m_kv, h, hd, scale, d_q, d_k, d_v);
     }

@@ -4,7 +4,7 @@
 
 ## Overview
 
-`jepa-rs` (`v0.2.1`) compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test` and `parity`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` FP16/BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
+`jepa-rs` (`v0.3.0`) compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test` and `parity`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` FP16/BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
 
 - Repository: https://github.com/acmeai-vn/jepa-rs
 - License: `AGPL-3.0-only`
@@ -23,14 +23,16 @@
 - `jepa-rs self-test` — Built-in numerical parity and stress test suite (`--device cpu|cuda[:N]`).
 - `jepa-rs parity` — `NumericBridge`-style per-layer cross-backend parity CLI comparing `CpuBackend` (`FP32` oracle) vs `CudaBackend` (`BF16`) or CPU self-consistency across `phase1|phase2|mono|dual`, reporting `first_divergent_stage`, root-cause category, per-parameter `grad.*` diffs, and optional `--json-out`.
 
-## `v0.2.0` Opt-In YAML Keys
+## `v0.2.0` / `v0.3.0` Opt-In YAML Keys & Profiler Feature
 
 All defaults match `v0.1.0` verbatim:
 
-- `train.optimizer`: `adamw` *(default)* | `asm_muon` (hybrid `ASM-Muon` + `AdamW`, 50% less 2D optimizer state VRAM)
+- `train.optimizer`: `adamw` *(default)* | `asm_muon` (hybrid `ASM-Muon` + `AdamW`, -37% total / -50% 2D state VRAM) | `af_muon` (AdamW-Free **`AF-Muon`**, `optimizer_kind=2`, **-20.4% vs `ASM-Muon`**, **-50% vs `AdamW`**)
+- `train.af_muon_cap` (`4.0`), `train.af_muon_eps` (`1e-8`), `train.af_muon_aux_lr_scale` (`1.0`)
 - `train.muon_momentum` (`0.95`), `train.muon_nesterov` (`true`), `train.muon_ns_steps` (`5`), `train.muon_theta_peak` (`0.016`)
 - `train.reg_mode`: `sigreg` *(default)* | `weak_sigreg` (pure-`FP32` sketched covariance matching) | `polarreg` (Thrust-free directional + pre-L2 radial quantile matching)
 - `train.endpoint_loss_weight` (`0.0`, range `[0.0, 1.0]`): convex endpoint anchor on the final rollout step inside `rollout_loss_weight`
+- **Compile-time `WeaveProfiler`**: build with `--features cuda,weave-profile` (or `JEPA_WEAVE_PROFILE=1 bash scripts/build_cuda.sh`) and pass `--weave-profile-out <path.json> [--weave-profile-steps N]` for 1-reg/warp, 0-smem, 0-atomic intra-kernel timeline capture (`0%` overhead when off).
 
 ## Documentation
 

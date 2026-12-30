@@ -806,6 +806,8 @@ pub struct OptimGlueKernelHandles {
     pub muon_scale_to_bf16: CUfunction,
     pub bf16_norm_sq: CUfunction,
     pub asm_muon_update_and_cast_bf16: CUfunction,
+    pub af_muon_vocab_lmo_step_and_cast_bf16: CUfunction,
+    pub af_muon_rms1d_update_and_cast_bf16: CUfunction,
 }
 
 impl OptimGlueKernelHandles {
@@ -893,6 +895,12 @@ impl OptimGlueKernelHandles {
             asm_muon_update_and_cast_bf16: modules
                 .optim_ema
                 .get_function("asm_muon_update_and_cast_bf16_kernel")?,
+            af_muon_vocab_lmo_step_and_cast_bf16: modules
+                .optim_ema
+                .get_function("af_muon_vocab_lmo_step_and_cast_bf16_kernel")?,
+            af_muon_rms1d_update_and_cast_bf16: modules
+                .optim_ema
+                .get_function("af_muon_rms1d_update_and_cast_bf16_kernel")?,
         })
     }
 }
@@ -1692,6 +1700,14 @@ pub struct CudaBackend {
     pub act_arena: ActivationArena,
     pub metrics: MetricsDevBuf,
     pub workspace: DeviceBuf<u8>,
+    #[cfg(feature = "weave-profile")]
+    pub weave_buf: Option<DeviceBuf<u8>>,
+    #[cfg(feature = "weave-profile")]
+    pub weave_max_slices: u32,
+    #[cfg(feature = "weave-profile")]
+    pub weave_slice_cap: u32,
+    #[cfg(feature = "weave-profile")]
+    pub weave_active: bool,
     pub core_kernels: CoreKernelHandles,
     pub loss_kernels: LossKernelHandles,
     pub optim_kernels: OptimGlueKernelHandles,
@@ -1751,6 +1767,14 @@ impl CudaBackend {
             act_arena,
             metrics,
             workspace,
+            #[cfg(feature = "weave-profile")]
+            weave_buf: None,
+            #[cfg(feature = "weave-profile")]
+            weave_max_slices: 0,
+            #[cfg(feature = "weave-profile")]
+            weave_slice_cap: 0,
+            #[cfg(feature = "weave-profile")]
+            weave_active: false,
             core_kernels,
             loss_kernels,
             optim_kernels,
@@ -1773,6 +1797,51 @@ impl CudaBackend {
 
     pub fn is_fp16(&self) -> bool {
         self.ctx.is_fp16()
+    }
+
+    #[cfg(feature = "weave-profile")]
+    pub fn enable_weave_profile(&mut self, max_slices: u32, slice_cap: u32) -> Result<()> {
+        let bytes = (max_slices as usize)
+            .checked_mul(slice_cap as usize)
+            .and_then(|slots| slots.checked_mul(16))
+            .ok_or_else(|| {
+                AppError::InvalidInput("weave-profile buffer size overflow".to_string())
+            })?;
+        self.weave_buf = Some(DeviceBuf::alloc_zeroed(Rc::clone(&self.stream), bytes)?);
+        self.weave_max_slices = max_slices;
+        self.weave_slice_cap = slice_cap;
+        self.weave_active = false;
+        Ok(())
+    }
+
+    #[cfg(feature = "weave-profile")]
+    pub fn set_weave_active(&mut self, active: bool) -> Result<()> {
+        if active && let Some(ref mut buf) = self.weave_buf {
+            buf.zero_async()?;
+        }
+        self.weave_active = active && self.weave_buf.is_some();
+        Ok(())
+    }
+
+    #[cfg(feature = "weave-profile")]
+    pub fn download_weave_raw(&self) -> Result<(Vec<u8>, u32, u32)> {
+        let Some(ref buf) = self.weave_buf else {
+            return Ok((Vec::new(), 0, 0));
+        };
+        let mut raw = vec![0u8; buf.len()];
+        buf.download(&mut raw)?;
+        Ok((raw, self.weave_max_slices, self.weave_slice_cap))
+    }
+
+    #[cfg(feature = "weave-profile")]
+    fn weave_kernel_args(&self) -> (CUdeviceptr, u32, u32) {
+        if self.weave_active
+            && let Some(ref buf) = self.weave_buf
+        {
+            (buf.ptr(), self.weave_max_slices, self.weave_slice_cap)
+        } else {
+            (0, 0, 0)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2519,6 +2588,8 @@ impl CudaBackend {
         let grid_y = checked_grid_yz("flash_attn_prefill_fwd.h", h)?;
         let grid_z = checked_grid_yz("flash_attn_prefill_fwd.b", b)?;
         let smem_bytes = attn_fwd_smem_bytes(hd);
+        #[cfg(feature = "weave-profile")]
+        let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
         let mut params = [
             param_ptr(&mut q),
             param_ptr(&mut k),
@@ -2535,6 +2606,12 @@ impl CudaBackend {
             param_ptr(&mut scale),
             param_ptr(&mut out),
             param_ptr(&mut lse),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_slices),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_cap),
         ];
         // SAFETY: Parameter order/types match `flash_attn_prefill_fwd_kernel`.
         unsafe {
@@ -2605,6 +2682,8 @@ impl CudaBackend {
         let grid_y = checked_grid_yz("flash_attn_prefill_bwd.h", h)?;
         let grid_z = checked_grid_yz("flash_attn_prefill_bwd.b", b)?;
         let smem_bytes = attn_bwd_smem_bytes(hd);
+        #[cfg(feature = "weave-profile")]
+        let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
         let mut params = [
             param_ptr(&mut d_out),
             param_ptr(&mut q),
@@ -2623,6 +2702,12 @@ impl CudaBackend {
             param_ptr(&mut d_q),
             param_ptr(&mut d_k),
             param_ptr(&mut d_v),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_slices),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_cap),
         ];
         // SAFETY: Parameter order/types match `flash_attn_prefill_bwd_kernel`.
         unsafe {
@@ -2713,6 +2798,8 @@ impl CudaBackend {
             self.core_kernels.flash_attn_step_fwd,
             smem_bytes,
         )?;
+        #[cfg(feature = "weave-profile")]
+        let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
         let mut params = [
             param_ptr(&mut q_step),
             param_ptr(&mut ks_ptr),
@@ -2731,6 +2818,12 @@ impl CudaBackend {
             param_ptr(&mut lse_step),
             param_ptr(&mut pout_ptr),
             param_ptr(&mut plse_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_slices),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_cap),
         ];
         // SAFETY: Parameter order/types match `flash_attn_step_fwd_kernel`.
         unsafe {
@@ -2832,6 +2925,8 @@ impl CudaBackend {
             self.core_kernels.flash_attn_step_bwd,
             smem_bytes,
         )?;
+        #[cfg(feature = "weave-profile")]
+        let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
         let mut params = [
             param_ptr(&mut d_out_step),
             param_ptr(&mut q_step),
@@ -2851,6 +2946,12 @@ impl CudaBackend {
             param_ptr(&mut dqp_ptr),
             param_ptr(&mut d_k_cache),
             param_ptr(&mut d_v_cache),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_slices),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_cap),
         ];
         // SAFETY: Parameter order/types match `flash_attn_step_bwd_kernel`.
         unsafe {
@@ -2928,6 +3029,8 @@ impl CudaBackend {
         let grid_y = checked_grid_yz("cross_attn_fwd.h", h)?;
         let grid_z = checked_grid_yz("cross_attn_fwd.b", b)?;
         let smem_bytes = attn_fwd_smem_bytes(hd);
+        #[cfg(feature = "weave-profile")]
+        let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
         let mut params = [
             param_ptr(&mut q),
             param_ptr(&mut k),
@@ -2940,6 +3043,12 @@ impl CudaBackend {
             param_ptr(&mut scale),
             param_ptr(&mut out),
             param_ptr(&mut lse),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_slices),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_cap),
         ];
         // SAFETY: Parameter order/types match `cross_attn_fwd_kernel`.
         unsafe {
@@ -2997,6 +3106,8 @@ impl CudaBackend {
         let grid_y = checked_grid_yz("cross_attn_bwd.h", h)?;
         let grid_z = checked_grid_yz("cross_attn_bwd.b", b)?;
         let smem_bytes = attn_bwd_smem_bytes(hd);
+        #[cfg(feature = "weave-profile")]
+        let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
         let mut params = [
             param_ptr(&mut d_out),
             param_ptr(&mut q),
@@ -3013,6 +3124,12 @@ impl CudaBackend {
             param_ptr(&mut d_q),
             param_ptr(&mut d_k),
             param_ptr(&mut d_v),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_slices),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_cap),
         ];
         // SAFETY: Parameter order/types match `cross_attn_bwd_kernel`.
         unsafe {
@@ -3071,6 +3188,8 @@ impl CudaBackend {
         let mut valid_slot = metric_slot_i32(metric_valid_slot);
         let grid_x = n_tokens.clamp(1, 1024) as u32;
         let smem_bytes = f64_red_smem_bytes();
+        #[cfg(feature = "weave-profile")]
+        let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
         let mut params = [
             param_ptr(&mut logits),
             param_ptr(&mut targets),
@@ -3085,6 +3204,12 @@ impl CudaBackend {
             param_ptr(&mut metrics_ptr),
             param_ptr(&mut loss_slot),
             param_ptr(&mut valid_slot),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_ptr),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_slices),
+            #[cfg(feature = "weave-profile")]
+            param_ptr(&mut w_cap),
         ];
         // SAFETY: Parameter order/types match `chunked_ce_fwd_bwd_kernel`.
         unsafe {
@@ -3319,6 +3444,8 @@ impl CudaBackend {
             let grid_d = u32::try_from(dim)
                 .map_err(|_| AppError::InvalidInput(format!("vicreg dim={dim} exceeds u32")))?;
             let mut zc_ptr: CUdeviceptr = zc_buf.as_ref().map(DeviceBuf::ptr).unwrap_or(0);
+            #[cfg(feature = "weave-profile")]
+            let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
             let mut params = [
                 param_ptr(&mut z),
                 param_ptr(&mut mask_ptr),
@@ -3331,6 +3458,12 @@ impl CudaBackend {
                 param_ptr(&mut loss_ptr),
                 param_ptr(&mut metrics_ptr),
                 param_ptr(&mut loss_slot),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_ptr),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_slices),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_cap),
             ];
             // SAFETY: Parameter order/types match `vicreg_center_and_var_kernel`.
             unsafe {
@@ -3369,6 +3502,8 @@ impl CudaBackend {
             let mut scale_ptr = cov_bwd_scale.ptr();
 
             {
+                #[cfg(feature = "weave-profile")]
+                let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
                 let mut params = [
                     param_ptr(&mut zc_ptr),
                     param_ptr(&mut nv_m_u_ptr),
@@ -3376,6 +3511,12 @@ impl CudaBackend {
                     param_ptr(&mut dim_i),
                     param_ptr(&mut cov_ptr),
                     param_ptr(&mut tile_sq_ptr),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_ptr),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_slices),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_cap),
                 ];
                 // SAFETY: Parameter order/types match `vicreg_cov_gram_tiled_kernel`.
                 unsafe {
@@ -3414,6 +3555,8 @@ impl CudaBackend {
                 }?;
             }
             {
+                #[cfg(feature = "weave-profile")]
+                let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
                 let mut params = [
                     param_ptr(&mut zc_ptr),
                     param_ptr(&mut cov_ptr),
@@ -3422,6 +3565,12 @@ impl CudaBackend {
                     param_ptr(&mut n_i),
                     param_ptr(&mut dim_i),
                     param_ptr(&mut d_z),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_ptr),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_slices),
+                    #[cfg(feature = "weave-profile")]
+                    param_ptr(&mut w_cap),
                 ];
                 // SAFETY: Parameter order/types match `vicreg_cov_bwd_tiled_kernel`.
                 unsafe {
@@ -5221,6 +5370,112 @@ impl CudaBackend {
         }
     }
 
+    /// Launches the AF-Muon support-aware finite-cap LMO kernel (1 CTA of 128 threads per row).
+    ///
+    /// # Safety
+    /// `param_f32`, `grad_f32`, `m_f32`, and optional `param_bf16` must hold `rows * cols` elems.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_af_muon_vocab_lmo_step_and_cast_bf16(
+        &self,
+        mut param_f32: CUdeviceptr,
+        param_bf16: Option<CUdeviceptr>,
+        mut grad_f32: CUdeviceptr,
+        mut m_f32: CUdeviceptr,
+        rows: usize,
+        cols: usize,
+        mut momentum: f32,
+        nesterov: bool,
+        mut cap: f32,
+        mut eps: f32,
+        mut lr_eff: f32,
+        mut decay_lr_wd: f32,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let mut rows_i = rows as i32;
+        let mut cols_i = cols as i32;
+        let mut nesterov_i = i32::from(nesterov);
+        let mut bf16_ptr: CUdeviceptr = param_bf16.unwrap_or(0);
+        let mut write_bf16: i32 = i32::from(param_bf16.is_some());
+        let block_x = 128u32;
+        let smem = (MAX_WARPS_PER_BLOCK * std::mem::size_of::<f64>()) as u32;
+        let mut params = [
+            param_ptr(&mut param_f32),
+            param_ptr(&mut bf16_ptr),
+            param_ptr(&mut grad_f32),
+            param_ptr(&mut m_f32),
+            param_ptr(&mut rows_i),
+            param_ptr(&mut cols_i),
+            param_ptr(&mut momentum),
+            param_ptr(&mut nesterov_i),
+            param_ptr(&mut cap),
+            param_ptr(&mut eps),
+            param_ptr(&mut lr_eff),
+            param_ptr(&mut decay_lr_wd),
+            param_ptr(&mut write_bf16),
+        ];
+        // SAFETY: Parameter order/types match `af_muon_vocab_lmo_step_and_cast_bf16_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.af_muon_vocab_lmo_step_and_cast_bf16,
+                (rows as u32, 1, 1),
+                (block_x, 1, 1),
+                smem,
+                &mut params,
+            )
+        }
+    }
+
+    /// Launches the AF-Muon RMS-normalized 1D/scalar/LoRA update kernel (zero D2H syncs).
+    ///
+    /// # Safety
+    /// `param_f32`, `h_f32`, and optional `param_bf16` must hold `n` elems;
+    /// `h_norm_sq_ptr` must hold 1 FP32 scalar populated by `muon_momentum_and_norm_sq_kernel`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_af_muon_rms1d_update_and_cast_bf16(
+        &self,
+        mut param_f32: CUdeviceptr,
+        param_bf16: Option<CUdeviceptr>,
+        mut h_f32: CUdeviceptr,
+        mut h_norm_sq_ptr: CUdeviceptr,
+        n: usize,
+        mut eps: f32,
+        mut lr_eff: f32,
+        mut decay_lr_wd: f32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let mut n_u64 = n as u64;
+        let mut bf16_ptr: CUdeviceptr = param_bf16.unwrap_or(0);
+        let mut write_bf16: i32 = i32::from(param_bf16.is_some());
+        let block_x = 256u32;
+        let mut params = [
+            param_ptr(&mut param_f32),
+            param_ptr(&mut bf16_ptr),
+            param_ptr(&mut h_f32),
+            param_ptr(&mut h_norm_sq_ptr),
+            param_ptr(&mut n_u64),
+            param_ptr(&mut eps),
+            param_ptr(&mut lr_eff),
+            param_ptr(&mut decay_lr_wd),
+            param_ptr(&mut write_bf16),
+        ];
+        // SAFETY: Parameter order/types match `af_muon_rms1d_update_and_cast_bf16_kernel`.
+        unsafe {
+            launch_kernel(
+                &self.stream,
+                self.optim_kernels.af_muon_rms1d_update_and_cast_bf16,
+                (grid_1d_stride(n, block_x), 1, 1),
+                (block_x, 1, 1),
+                0,
+                &mut params,
+            )
+        }
+    }
+
     /// Launches the pure-FP32 Weak-SIGReg sketched covariance matching pipeline (`0` FP64).
     /// Accumulates (`+=`) into `d_z`, `loss_out`, and `metrics`.
     ///
@@ -5303,6 +5558,8 @@ impl CudaBackend {
                 AppError::InvalidInput(format!("weak_sigreg tiles_s overflow for S={num_slices}"))
             })?;
             let tiles_n = checked_grid_yz("weak_sigreg.tiles_n", n_samples.div_ceil(32))?;
+            #[cfg(feature = "weave-profile")]
+            let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
             let mut params = [
                 param_ptr(&mut z),
                 param_ptr(&mut mask_ptr),
@@ -5311,6 +5568,12 @@ impl CudaBackend {
                 param_ptr(&mut dim_i),
                 param_ptr(&mut s_i),
                 param_ptr(&mut u_ptr),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_ptr),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_slices),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_cap),
             ];
             // SAFETY: Parameter order/types match `weak_sigreg_project_kernel`.
             unsafe {
@@ -5353,6 +5616,8 @@ impl CudaBackend {
         // 8d. Covariance diff E = Sigma_U - G and loss.
         {
             let tiles_s = checked_grid_yz("weak_sigreg.tiles_s", num_slices.div_ceil(32))?;
+            #[cfg(feature = "weave-profile")]
+            let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
             let mut params = [
                 param_ptr(&mut u_ptr),
                 param_ptr(&mut d_hat_ptr),
@@ -5365,6 +5630,12 @@ impl CudaBackend {
                 param_ptr(&mut loss_ptr),
                 param_ptr(&mut metrics_ptr),
                 param_ptr(&mut loss_slot),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_ptr),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_slices),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_cap),
             ];
             // SAFETY: Parameter order/types match `weak_sigreg_cov_diff_kernel`.
             unsafe {
@@ -5385,6 +5656,8 @@ impl CudaBackend {
                 AppError::InvalidInput(format!("weak_sigreg tiles_r overflow for N={n_samples}"))
             })?;
             let tiles_d = checked_grid_yz("weak_sigreg.tiles_d", dim.div_ceil(32))?;
+            #[cfg(feature = "weave-profile")]
+            let (mut w_ptr, mut w_slices, mut w_cap) = self.weave_kernel_args();
             let mut params = [
                 param_ptr(&mut u_ptr),
                 param_ptr(&mut e_ptr),
@@ -5396,6 +5669,12 @@ impl CudaBackend {
                 param_ptr(&mut s_i),
                 param_ptr(&mut loss_scale),
                 param_ptr(&mut d_z),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_ptr),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_slices),
+                #[cfg(feature = "weave-profile")]
+                param_ptr(&mut w_cap),
             ];
             // SAFETY: Parameter order/types match `weak_sigreg_bwd_kernel`.
             unsafe {

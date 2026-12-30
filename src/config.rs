@@ -119,6 +119,7 @@ pub enum OptimizerKind {
     #[default]
     AdamW,
     AsmMuon,
+    AfMuon,
 }
 
 impl OptimizerKind {
@@ -126,6 +127,7 @@ impl OptimizerKind {
         match self {
             OptimizerKind::AdamW => "adamw",
             OptimizerKind::AsmMuon => "asm_muon",
+            OptimizerKind::AfMuon => "af_muon",
         }
     }
 
@@ -133,8 +135,9 @@ impl OptimizerKind {
         match raw {
             "adamw" => Ok(OptimizerKind::AdamW),
             "asm_muon" => Ok(OptimizerKind::AsmMuon),
+            "af_muon" => Ok(OptimizerKind::AfMuon),
             other => Err(AppError::Config(format!(
-                "train.optimizer must be 'adamw' or 'asm_muon', got '{other}'"
+                "train.optimizer must be 'adamw', 'asm_muon', or 'af_muon', got '{other}'"
             ))),
         }
     }
@@ -143,6 +146,7 @@ impl OptimizerKind {
         match self {
             OptimizerKind::AdamW => 0,
             OptimizerKind::AsmMuon => 1,
+            OptimizerKind::AfMuon => 2,
         }
     }
 
@@ -150,8 +154,9 @@ impl OptimizerKind {
         match id {
             0 => Ok(OptimizerKind::AdamW),
             1 => Ok(OptimizerKind::AsmMuon),
+            2 => Ok(OptimizerKind::AfMuon),
             other => Err(AppError::Format(format!(
-                "unsupported optimizer_kind id {other} (expected 0=adamw or 1=asm_muon)"
+                "unsupported optimizer_kind id {other} (expected 0=adamw, 1=asm_muon, or 2=af_muon)"
             ))),
         }
     }
@@ -193,6 +198,9 @@ pub struct TrainConfig {
     pub muon_nesterov: bool,
     pub muon_ns_steps: usize,
     pub muon_theta_peak: f64,
+    pub af_muon_cap: f64,
+    pub af_muon_eps: f64,
+    pub af_muon_aux_lr_scale: f64,
     pub reg_mode: RegMode,
     pub endpoint_loss_weight: f64,
     pub ema_m_start: f64,
@@ -242,6 +250,9 @@ impl Default for TrainConfig {
             muon_nesterov: true,
             muon_ns_steps: 5,
             muon_theta_peak: 0.016,
+            af_muon_cap: 4.0,
+            af_muon_eps: 1e-8,
+            af_muon_aux_lr_scale: 1.0,
             reg_mode: RegMode::Sigreg,
             endpoint_loss_weight: 0.0,
             ema_m_start: 0.98,
@@ -312,6 +323,24 @@ impl TrainConfig {
             return Err(AppError::Config(format!(
                 "train.muon_theta_peak must be finite and > 0, got {}",
                 self.muon_theta_peak
+            )));
+        }
+        if !self.af_muon_cap.is_finite() || self.af_muon_cap < 1.0 {
+            return Err(AppError::Config(format!(
+                "train.af_muon_cap must be finite and >= 1.0, got {}",
+                self.af_muon_cap
+            )));
+        }
+        if !self.af_muon_eps.is_finite() || self.af_muon_eps <= 0.0 {
+            return Err(AppError::Config(format!(
+                "train.af_muon_eps must be finite and > 0.0, got {}",
+                self.af_muon_eps
+            )));
+        }
+        if !self.af_muon_aux_lr_scale.is_finite() || self.af_muon_aux_lr_scale <= 0.0 {
+            return Err(AppError::Config(format!(
+                "train.af_muon_aux_lr_scale must be finite and > 0.0, got {}",
+                self.af_muon_aux_lr_scale
             )));
         }
         if !self.endpoint_loss_weight.is_finite()
@@ -1109,6 +1138,9 @@ fn apply_train(cfg: &mut TrainConfig, value: &YamlValue) -> Result<()> {
             "muon_nesterov" => cfg.muon_nesterov = expect_bool(&field, v)?,
             "muon_ns_steps" => cfg.muon_ns_steps = expect_usize(&field, v)?,
             "muon_theta_peak" => cfg.muon_theta_peak = expect_f64(&field, v)?,
+            "af_muon_cap" => cfg.af_muon_cap = expect_f64(&field, v)?,
+            "af_muon_eps" => cfg.af_muon_eps = expect_f64(&field, v)?,
+            "af_muon_aux_lr_scale" => cfg.af_muon_aux_lr_scale = expect_f64(&field, v)?,
             "reg_mode" => {
                 let parsed = RegMode::parse(&expect_string(&field, v)?)?;
                 if parsed != RegMode::Sigreg {

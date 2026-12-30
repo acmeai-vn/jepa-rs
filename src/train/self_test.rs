@@ -146,9 +146,16 @@ fn print_report(device: &str, rows: &[SelfTestRow]) -> (usize, usize) {
 }
 
 pub fn run_self_test(device: &str) -> Result<()> {
+    run_self_test_with_weave(device, None)
+}
+
+pub fn run_self_test_with_weave(device: &str, weave_out: Option<&std::path::Path>) -> Result<()> {
     let rows = match crate::backend::DeviceSpec::parse(device)? {
-        crate::backend::DeviceSpec::Cpu => run_cpu_self_test()?,
-        crate::backend::DeviceSpec::Cuda(ordinal) => run_cuda_self_test(ordinal)?,
+        crate::backend::DeviceSpec::Cpu => {
+            let _ = weave_out;
+            run_cpu_self_test()?
+        }
+        crate::backend::DeviceSpec::Cuda(ordinal) => run_cuda_self_test(ordinal, weave_out)?,
     };
     let (_passed, failed) = print_report(device, &rows);
     if failed > 0 {
@@ -672,14 +679,20 @@ pub fn run_cpu_self_test() -> Result<Vec<SelfTestRow>> {
 }
 
 #[cfg(not(feature = "cuda"))]
-pub fn run_cuda_self_test(_device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
+pub fn run_cuda_self_test(
+    _device_ordinal: i32,
+    _weave_out: Option<&std::path::Path>,
+) -> Result<Vec<SelfTestRow>> {
     Err(AppError::Cuda(
         "cuda backend is not compiled in; rebuild with --features cuda".to_string(),
     ))
 }
 
 #[cfg(feature = "cuda")]
-pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
+pub fn run_cuda_self_test(
+    device_ordinal: i32,
+    weave_out: Option<&std::path::Path>,
+) -> Result<Vec<SelfTestRow>> {
     use std::rc::Rc;
 
     use crate::backend::build_rope_tables;
@@ -2252,6 +2265,7 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             nesterov: true,
             ns_steps: 5,
             theta_peak: 0.016,
+            ..MuonHyperparams::default()
         };
         let p_wide_cpu = Param {
             name: "blk.0.attn.q_proj".to_string(),
@@ -2314,6 +2328,206 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             "optim",
             max_muon_diff,
             max_muon_diff.is_finite(),
+            5e-3,
+        ));
+
+        // AF-Muon AdamW-Free checks (vocab finite-cap LMO + 1D/scalar/LoRA RMS + full mixed step).
+        let (vocab_r, vocab_c) = (4usize, 16usize);
+        let mut w_vocab = fill_uniform(&mut rng, vocab_r * vocab_c, 0.25);
+        let mut g_vocab = vec![0.0f32; vocab_r * vocab_c];
+        // Row 0: inactive zero row
+        // Row 1: sparse saturated support (2 entries, 2 * 2.5^2 = 12.5 <= 16)
+        g_vocab[vocab_c + 2] = 0.05;
+        g_vocab[vocab_c + 11] = -3.0;
+        // Row 2: spiky interior bisection row
+        for j in 0..vocab_c {
+            g_vocab[2 * vocab_c + j] = if j == 0 {
+                12.0
+            } else if j == 1 {
+                -7.0
+            } else {
+                0.2 * ((j as f32) * 0.37).sin()
+            };
+        }
+        // Row 3: dense uncapped RMS row
+        for j in 0..vocab_c {
+            g_vocab[3 * vocab_c + j] = if j % 2 == 0 { 0.5 } else { -0.5 };
+        }
+        let mut w_af_1d = fill_uniform(&mut rng, 16, 0.5);
+        let mut g_af_1d = fill_uniform(&mut rng, 16, 0.5);
+        let mut w_af_scalar = vec![0.3f32];
+        let mut g_af_scalar = vec![-1.2f32];
+        let mut w_af_lora = fill_uniform(&mut rng, 16, 0.1);
+        let mut g_af_lora = fill_uniform(&mut rng, 16, 0.3);
+        let mut w_af_2d = fill_uniform(&mut rng, 16 * 16, 0.2);
+        let mut g_af_2d = fill_uniform(&mut rng, 16 * 16, 0.5);
+
+        let af_shapes = [
+            ("tok_emb.weight", &[vocab_r, vocab_c][..]),
+            ("blk.0.attn.q_proj.weight", &[16usize, 16usize][..]),
+            ("blk.0.attn_norm.weight", &[16usize][..]),
+            ("latent_in_proj.alpha", &[1usize][..]),
+            ("blk.0.attn.q_proj.lora_a", &[4usize, 4usize][..]),
+        ];
+        let af_meta = vec![
+            ParamGroupMeta {
+                lr_scale: 1.0,
+                weight_decay: 0.05,
+            };
+            5
+        ];
+        let af_hp = MuonHyperparams {
+            momentum: 0.9,
+            nesterov: true,
+            ns_steps: 3,
+            theta_peak: 0.016,
+            af_cap: 2.5,
+            af_eps: 1e-8,
+            af_aux_lr_scale: 1.0,
+        };
+
+        let mut cp_vocab = CudaParam::from_param(
+            &gpu,
+            &Param {
+                name: "tok_emb.weight".to_string(),
+                shape: vec![vocab_r, vocab_c],
+                data: w_vocab.clone(),
+                grad: vec![0.0; vocab_r * vocab_c],
+            },
+            true,
+            true,
+        )?;
+        let mut cp_af_2d = CudaParam::from_param(
+            &gpu,
+            &Param {
+                name: "blk.0.attn.q_proj.weight".to_string(),
+                shape: vec![16, 16],
+                data: w_af_2d.clone(),
+                grad: vec![0.0; 16 * 16],
+            },
+            true,
+            true,
+        )?;
+        let mut cp_af_1d = CudaParam::from_param(
+            &gpu,
+            &Param {
+                name: "blk.0.attn_norm.weight".to_string(),
+                shape: vec![16],
+                data: w_af_1d.clone(),
+                grad: vec![0.0; 16],
+            },
+            false,
+            true,
+        )?;
+        let mut cp_af_scalar = CudaParam::from_param(
+            &gpu,
+            &Param {
+                name: "latent_in_proj.alpha".to_string(),
+                shape: vec![1],
+                data: w_af_scalar.clone(),
+                grad: vec![0.0; 1],
+            },
+            false,
+            true,
+        )?;
+        let mut cp_af_lora = CudaParam::from_param(
+            &gpu,
+            &Param {
+                name: "blk.0.attn.q_proj.lora_a".to_string(),
+                shape: vec![4, 4],
+                data: w_af_lora.clone(),
+                grad: vec![0.0; 16],
+            },
+            false,
+            true,
+        )?;
+        cp_vocab.grad_f32.as_mut().unwrap().upload(&g_vocab)?;
+        cp_af_2d.grad_f32.as_mut().unwrap().upload(&g_af_2d)?;
+        cp_af_1d.grad_f32.as_mut().unwrap().upload(&g_af_1d)?;
+        cp_af_scalar
+            .grad_f32
+            .as_mut()
+            .unwrap()
+            .upload(&g_af_scalar)?;
+        cp_af_lora.grad_f32.as_mut().unwrap().upload(&g_af_lora)?;
+
+        let mut af_cpu = HybridOptimizerState::new(
+            &af_shapes,
+            &[&w_vocab, &w_af_2d, &w_af_1d, &w_af_scalar, &w_af_lora],
+            af_meta.clone(),
+            OptimizerKind::AfMuon,
+            af_hp,
+        );
+        let mut af_gpu =
+            CudaHybridOptimizer::new(&stream, &af_shapes, af_meta, OptimizerKind::AfMuon, af_hp)?;
+        let zero_adamw = af_gpu.adamw_m.iter().all(Option::is_none)
+            && af_gpu.adamw_v.iter().all(Option::is_none);
+
+        {
+            let mut ps: Vec<&mut [f32]> = vec![
+                &mut w_vocab,
+                &mut w_af_2d,
+                &mut w_af_1d,
+                &mut w_af_scalar,
+                &mut w_af_lora,
+            ];
+            let mut gs: Vec<&mut [f32]> = vec![
+                &mut g_vocab,
+                &mut g_af_2d,
+                &mut g_af_1d,
+                &mut g_af_scalar,
+                &mut g_af_lora,
+            ];
+            af_cpu.step_all(&mut ps, &mut gs, 1.0, 1e-3, 1.0)?;
+        }
+        {
+            let mut cps: Vec<&mut CudaParam> = vec![
+                &mut cp_vocab,
+                &mut cp_af_2d,
+                &mut cp_af_1d,
+                &mut cp_af_scalar,
+                &mut cp_af_lora,
+            ];
+            af_gpu.step_all(&mut gpu, &mut cps, 1.0, 1e-3, 1.0)?;
+        }
+
+        let g_wv = download_f32(&cp_vocab.f32_master)?;
+        let g_w2 = download_f32(&cp_af_2d.f32_master)?;
+        let g_w1 = download_f32(&cp_af_1d.f32_master)?;
+        let g_ws = download_f32(&cp_af_scalar.f32_master)?;
+        let g_wl = download_f32(&cp_af_lora.f32_master)?;
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&x, &y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let vocab_diff = max_diff(&g_wv, &w_vocab);
+        let rms1d_diff = max_diff(&g_w1, &w_af_1d)
+            .max(max_diff(&g_ws, &w_af_scalar))
+            .max(max_diff(&g_wl, &w_af_lora));
+        let full_diff = vocab_diff.max(rms1d_diff).max(max_diff(&g_w2, &w_af_2d));
+
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_af_muon_vocab_lmo",
+            "optim",
+            vocab_diff,
+            vocab_diff.is_finite(),
+            5e-3,
+        ));
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_af_muon_rms1d",
+            "optim",
+            rms1d_diff,
+            rms1d_diff.is_finite(),
+            5e-3,
+        ));
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_af_muon_full_step",
+            "optim",
+            full_diff,
+            zero_adamw && full_diff.is_finite(),
             5e-3,
         ));
     }
@@ -4328,6 +4542,67 @@ pub fn run_cuda_self_test(device_ordinal: i32) -> Result<Vec<SelfTestRow>> {
             TOL_FP32,
         ));
     }
+
+    #[cfg(feature = "weave-profile")]
+    {
+        use crate::train::weave_profile::{WeaveProfileConfig, WeaveReport};
+        let cfg = match weave_out {
+            Some(p) => WeaveProfileConfig::from_cli(p.to_path_buf(), 1)?,
+            None => WeaveProfileConfig {
+                out_path: std::path::PathBuf::new(),
+                steps: 1,
+                max_slices: 64,
+                slice_cap: 128,
+            },
+        };
+        gpu.enable_weave_profile(cfg.max_slices, cfg.slice_cap)?;
+        gpu.set_weave_active(true)?;
+        let (b, h, t, hd) = (1usize, 2usize, 16usize, 16usize);
+        let q = upload_bf16(&stream, &fill_uniform(&mut rng, b * h * t * hd, 0.5))?;
+        let k = upload_bf16(&stream, &fill_uniform(&mut rng, b * h * t * hd, 0.5))?;
+        let v = upload_bf16(&stream, &fill_uniform(&mut rng, b * h * t * hd, 0.5))?;
+        let out = DeviceBuf::<u16>::alloc_zeroed(Rc::clone(&stream), b * h * t * hd)?;
+        let lse = DeviceBuf::<f32>::alloc_zeroed(Rc::clone(&stream), b * h * t)?;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        // SAFETY: Buffers match BHSD `[1, 2, 16, 16]`.
+        unsafe {
+            gpu.launch_flash_attn_prefill_fwd(
+                q.ptr(),
+                k.ptr(),
+                v.ptr(),
+                b,
+                t,
+                h,
+                hd,
+                true,
+                None,
+                t,
+                None,
+                None,
+                scale,
+                out.ptr(),
+                lse.ptr(),
+            )?;
+        }
+        gpu.synchronize()?;
+        let (raw, ms, sc) = gpu.download_weave_raw()?;
+        gpu.set_weave_active(false)?;
+        let report = WeaveReport::from_raw_slices(&raw, ms, sc);
+        if let Some(out_path) = weave_out {
+            print!("{}", report.format_table());
+            report.write_chrome_trace_json(out_path, &raw)?;
+        }
+        rows.push(SelfTestRow {
+            name: "cuda_weave_profile_capture".to_string(),
+            category: "profile",
+            max_abs_diff: report.captured_events as f32,
+            tolerance: 1.0,
+            finite: true,
+            passed: report.captured_events > 0,
+        });
+    }
+    #[cfg(not(feature = "weave-profile"))]
+    let _ = weave_out;
 
     Ok(rows)
 }

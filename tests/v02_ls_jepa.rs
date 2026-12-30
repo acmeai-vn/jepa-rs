@@ -371,6 +371,8 @@ fn test_phase2_cpu_checkpoint_logs_multi_horizon_drift_and_endpoint() {
         max_steps: Some(2),
         phase2a_steps: None,
         phase2b_steps: None,
+        weave_profile_out: None,
+        weave_profile_steps: 1,
     };
     let _out = run_phase2(&cfg, &args, &backend).unwrap();
 

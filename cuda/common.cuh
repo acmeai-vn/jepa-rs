@@ -14,6 +14,7 @@ typedef __nv_bfloat162 jepa_f16x2_t;
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include "weave_prof.cuh"
 
 #define JEPA_WARP_SIZE 32
 #define JEPA_MAX_WARPS_PER_BLOCK 32

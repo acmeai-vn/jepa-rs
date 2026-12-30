@@ -2,7 +2,7 @@
 
 # Version & Technology History — `jepa-rs`
 
-This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to the **`v0.2.1`** release. Each milestone records:
+This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to **`v0.3.0`**. Each milestone records:
 1. **Technologies & techniques applied** (with links to primary papers, standards, and internal modules).
 2. **Problems & bottlenecks solved**.
 3. **Verification results & real-world measurements**.
@@ -11,7 +11,7 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Evolution Summary (`v0.0.1` → `v0.2.1`)
+## Evolution Summary (`v0.0.1` → `v0.3.0`)
 
 | Version | Scope / Architecture | Verification / Performance | Key Milestone |
 |---|---|---|---|
@@ -20,7 +20,8 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 | **`v0.0.3`** *(Skydive Duo V3.1 & Multi-CTA)* | A100 `sm_80` + CPU Reference | `54` Rust tests · `19` CPU self-tests · `91` Python parity tests | 12-layer `DualTalker` decoder (`dual_decoder_lr_scale`), LS-JEPA Phase 2B replay (`phase2b_replay_frac`), Stage 3A masked backbone freeze (`stage3a_freeze_frac`, per-parameter `__meta__.steps` AdamW), 9 multi-CTA tiled `VICReg`/`Uniformity` kernels |
 | **`v0.1.0`** *(Open-Source `jepa-rs`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`69/69`** Rust tests · **`19/19`** CPU & **`95+`** CUDA self-tests · Linux + Windows CI | Multi-arch `sm_80+` `.fatbin` + PTX (`Ampere`/`Ada`/`Hopper`/`Blackwell`), `--device cuda[:N]`, dynamic per-GPU opt-in shared memory (`plan_sigreg_smem`), `CudaDualTalker` block gradient checkpointing (16–24 GB GPUs), native **`jepa-rs phase1`** completing the 4-stage CLI, domain-agnostic presets & bilingual docs |
 | **`v0.2.0`** *(ASM-Muon, PolarReg & Parity CLI)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | `89/89` Rust tests · `19/19` CPU self-tests · `nvcc` 6 `.fatbin` verified | Opt-in Hybrid **`ASM-Muon` + `AdamW`** optimizer (50% less 2D state VRAM), pure-`FP32` **`Weak-SIGReg`** & Thrust-free **`PolarReg`**, **`LS-JEPA`** multi-horizon rollout drift telemetry (`K=1,4,8,16`) & convex endpoint anchor, and **`NumericBridge`** per-layer **`jepa-rs parity`** CLI (6th subcommand) |
-| **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | **Current release** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`57.9s`** build (`0` warnings) | Native **Turing `sm_75` (`Tesla T4`, RTX 20xx)** support via `-DJEPA_USE_FP16=1` dual fatbins, `cuBLASLt` `CUDA_R_16F`→`FP32` accumulate, single-pass `scale_f32_inplace_kernel`, and **`DynamicGradScaler`** (disabled / 0-sync on Ampere+ BF16) |
+| **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`57.9s`** build (`0` warnings) | Native **Turing `sm_75` (`Tesla T4`, RTX 20xx)** support via `-DJEPA_USE_FP16=1` dual fatbins, `cuBLASLt` `CUDA_R_16F`→`FP32` accumulate, single-pass `scale_f32_inplace_kernel`, and **`DynamicGradScaler`** (disabled / 0-sync on Ampere+ BF16) |
+| **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | **Current branch** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | CPU tests + `cuda` / `cuda,weave-profile` clippy `0` warnings · `0` new crates | AdamW-Free **`AF-Muon`** optimizer (`optimizer_kind=2`, **-20.4% VRAM vs `ASM-Muon`**, **-50% vs `AdamW`**) + compile-time gated **`WeaveProfiler`** (`--features cuda,weave-profile`, 1 reg/warp, 0 smem, Perfetto JSON export) |
 
 ---
 
@@ -125,9 +126,17 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Roadmap (`v0.3.0+`)
+### `v0.3.0` — AdamW-Free `AF-Muon` Optimizer & Compile-Time `WeaveProfiler`
+- **Technologies & techniques applied:**
+  - **`AF-Muon` Optimizer ([`arXiv:2610.01395`](https://arxiv.org/abs/2610.01395), [`src/optim/muon.rs`](../src/optim/muon.rs), [`cuda/optim_ema.cu`](../cuda/optim_ema.cu)):** Opt-in via `train.optimizer: af_muon` (`optimizer_kind = 2`, `af_muon_cap = 4.0`, `af_muon_eps = 1e-8`, `af_muon_aux_lr_scale = 1.0`). Completely removes `AdamW` second-moment `v` buffers across the entire model: 2D hidden matrices reuse quintic Newton–Schulz (`AsmMuon`), vocabulary tables (`tok_emb.weight`, `lm_head.weight`) use per-row **support-aware finite-cap LMO** with exact 28-step `f64` KKT bisection (`af_muon_vocab_lmo_step_and_cast_bf16_kernel`, 1 CTA/row, `256 B` smem), and 1D norms/scalars/`lora_*` use RMS-normalized updates (`af_muon_rms1d_update_and_cast_bf16_kernel`, reusing `muon_momentum_and_norm_sq_kernel` with 0 D2H syncs). Cuts optimizer state VRAM on 12L `d=640, V=32768, d_ff=1792` from `~656 MB` (`AdamW`) → `~412 MB` (`ASM-Muon`) → **`~328 MB` (`AF-Muon`, -20.4% vs `ASM-Muon`, -50.0% vs `AdamW`)**.
+  - **`WeaveProfiler` Intra-Kernel Warp Timeline Profiler ([`arXiv:2612.06990`](https://arxiv.org/abs/2612.06990), [`cuda/weave_prof.cuh`](../cuda/weave_prof.cuh), [`src/train/weave_profile.rs`](../src/train/weave_profile.rs)):** Compile-time gated via `--features cuda,weave-profile` (`JEPA_WEAVE_PROFILE=1` in `scripts/build_cuda.sh`), guaranteeing strictly **0% overhead** in default release builds. Uses 1 × 32-bit register cursor per warp, `0` bytes shared memory, `0` cross-warp atomics, `%globaltimer` ns clock, and cache-streaming `st.global.cs.v4.u32` 16-byte stores across `flash_attn.cu`, `cross_attn.cu`, and `losses.cu`. CLI flags `--weave-profile-out <path.json>` and `--weave-profile-steps <N>` print a terminal warp-stall table (`p50`/`p95`/`imbal`) and export Perfetto / `chrome://tracing` JSON.
+- **Backward compatibility:** Default `optimizer: adamw`, `v0.1.0`–`v0.2.1` configs, CLI flags, and `optimizer.safetensors` (`id=0`, `id=1`) remain 100% compatible. Zero new external crates and zero `<thrust/...>` headers.
+- **Verification note:** CPU unit/integration suites (`tests/v03_af_muon.rs`, `tests/v03_weave_profile.rs`), `cargo clippy --all-targets -- -D warnings`, `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings`, and `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda,weave-profile --all-targets -- -D warnings` pass with `0` warnings. Live `nvcc` compilation and GPU verification (`cuda_af_muon_*`, `cuda_weave_profile_capture`) run on Colab T4 (`sm_75`) / A100 (`sm_80`) hosts before tagging `v0.3.0`.
+
+---
+
+## Roadmap (`v0.4.0+`)
 
 | Target Version | Planned Scope | Goal |
 |---|---|---|
-| **`v0.3.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + `uint32` token shards (`128k–256k` vocab), native Rust `.bin`/`.jbin` packer, and **`LR-JEPA`** ([`arXiv:2612.35332`](https://arxiv.org/abs/2612.35332)) / **`S²-JEPA`** ([`arXiv:2612.29447`](https://arxiv.org/abs/2612.29447)) action-conditioned & self-sparsifying extensions following research ablation | Eliminate global logit buffers for large-vocab tokenizers, remove Python data-packing steps, and support latent planning & sparse representations |
-| **`v0.4.0`** | Hybrid-granularity **`FP8` Tensor-Core training** on `sm_89+` ([`arXiv:2509.22536`](https://arxiv.org/abs/2509.22536)), Multi-GPU Data Parallelism (DDP / NCCL), and GGUF inference export bridge | Unlock Ada/Hopper/Blackwell FP8 training throughput, scale across multi-GPU nodes, and export directly to local inference engines |
+| **`v0.4.0`** | **`Cut Cross-Entropy (CCE)`** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009)) + `uint32` token shards (`128k–256k` vocab), native Rust `.bin`/`.jbin` packer, **`StepJEPA`** / **`A²-JEPA`** research extensions, and optional `FP8` (`sm_89+`) / Multi-GPU DDP | Eliminate global logit buffers for large-vocab tokenizers, unlock latent step-level reasoning, and scale training throughput |

@@ -8,6 +8,7 @@ mod cuda_build_spec;
 
 fn main() {
     println!("cargo::rerun-if-env-changed=CARGO_FEATURE_CUDA");
+    println!("cargo::rerun-if-env-changed=CARGO_FEATURE_WEAVE_PROFILE");
     println!("cargo::rerun-if-env-changed=JEPA_CUDA_CHECK_ONLY");
     println!("cargo::rerun-if-env-changed=JEPA_CUDA_ARCHS");
     println!("cargo::rerun-if-env-changed=NVCC");
@@ -28,6 +29,10 @@ fn main() {
     let common_hdr = cuda_dir.join("common.cuh");
     if common_hdr.exists() {
         println!("cargo::rerun-if-changed={}", common_hdr.display());
+    }
+    let weave_hdr = cuda_dir.join("weave_prof.cuh");
+    if weave_hdr.exists() {
+        println!("cargo::rerun-if-changed={}", weave_hdr.display());
     }
 
     let check_only = env::var("JEPA_CUDA_CHECK_ONLY").as_deref() == Ok("1");
@@ -88,6 +93,18 @@ fn main() {
         }
     }
 
+    let weave_profile = env::var_os("CARGO_FEATURE_WEAVE_PROFILE").is_some();
+    let bf16_extra: Vec<&str> = if weave_profile {
+        vec!["-DJEPA_WEAVE_PROFILE=1"]
+    } else {
+        Vec::new()
+    };
+    let fp16_extra: Vec<&str> = if weave_profile {
+        vec!["-DJEPA_USE_FP16=1", "-DJEPA_WEAVE_PROFILE=1"]
+    } else {
+        vec!["-DJEPA_USE_FP16=1"]
+    };
+
     for cu_path in cu_files {
         println!("cargo::rerun-if-changed={}", cu_path.display());
         let stem = cu_path
@@ -102,7 +119,7 @@ fn main() {
                 &cu_path,
                 &bf16_fatbin,
                 &plan.bf16_flags,
-                &[],
+                &bf16_extra,
             );
         } else {
             fs::write(&bf16_fatbin, []).unwrap_or_else(|err| {
@@ -121,7 +138,7 @@ fn main() {
                 &cu_path,
                 &fp16_fatbin,
                 &plan.fp16_flags,
-                &["-DJEPA_USE_FP16=1"],
+                &fp16_extra,
             );
         } else {
             fs::write(&fp16_fatbin, []).unwrap_or_else(|err| {

@@ -252,6 +252,7 @@ extern "C" __global__ void chunked_ce_fwd_bwd_kernel(
     float* metrics,
     int metric_loss_slot,
     int metric_valid_slot
+    JEPA_WEAVE_PARAMS
 ) {
     if (n_tokens <= 0 || vocab_size <= 0) {
         if (blockIdx.x == 0 && threadIdx.x == 0 && valid_count_out != nullptr) {
@@ -259,6 +260,7 @@ extern "C" __global__ void chunked_ce_fwd_bwd_kernel(
         }
         return;
     }
+    JEPA_WEAVE_INIT();
 
     extern __shared__ double s_red[];
     const int tid = static_cast<int>(threadIdx.x);
@@ -317,6 +319,7 @@ extern "C" __global__ void chunked_ce_fwd_bwd_kernel(
         float* row_dlogits = d_logits + off;
 
         // Pass 1: online max, exp-sum, and raw logit sum in FP64 (zero V-sized buffer).
+        JEPA_WEAVE_BEGIN(t_ce_lse);
         double local_max = -static_cast<double>(INFINITY);
         double local_sum_exp = 0.0;
         double local_sum_val = 0.0;
@@ -343,6 +346,7 @@ extern "C" __global__ void chunked_ce_fwd_bwd_kernel(
 
         // Ensure all threads finish reading row_logits[tgt] before Pass 2 writes (aliasing safe).
         __syncthreads();
+        JEPA_WEAVE_END(WEAVE_KID_CE_INPLACE, WEAVE_PID_LOGSUMEXP, t_ce_lse);
 
         if (tid == 0) {
             const double lse = row_max + log(sum_exp);
@@ -352,6 +356,7 @@ extern "C" __global__ void chunked_ce_fwd_bwd_kernel(
         }
 
         // Pass 2: stream gradients directly into d_logits.
+        JEPA_WEAVE_BEGIN(t_ce_grad);
         const double inv_sum_exp = 1.0 / sum_exp;
         for (int v = tid; v < vocab_size; v += bdim) {
             const double x = static_cast<double>(row_logits[v]);
@@ -359,6 +364,7 @@ extern "C" __global__ void chunked_ce_fwd_bwd_kernel(
             const double qv = (v == tgt) ? (one_minus_ls + ls_over_v) : ls_over_v;
             row_dlogits[v] = static_cast<float>((pv - qv) * inv_valid_scaled);
         }
+        JEPA_WEAVE_END(WEAVE_KID_CE_INPLACE, WEAVE_PID_GRAD_STORE, t_ce_grad);
     }
 
     if (tid == 0 && block_loss_sum != 0.0) {
@@ -653,6 +659,7 @@ extern "C" __global__ void vicreg_center_and_var_kernel(
     float* loss_out,
     float* metrics,
     int metric_loss_slot
+    JEPA_WEAVE_PARAMS
 ) {
     __shared__ double s_red[JEPA_MAX_WARPS_PER_BLOCK];
     const int j = static_cast<int>(blockIdx.x);
@@ -663,6 +670,8 @@ extern "C" __global__ void vicreg_center_and_var_kernel(
     if (nv <= 0) {
         return;
     }
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_vic_stats);
 
     const int tid = static_cast<int>(threadIdx.x);
     const int bdim = static_cast<int>(blockDim.x);
@@ -725,6 +734,7 @@ extern "C" __global__ void vicreg_center_and_var_kernel(
             }
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_VICREG_TILED, WEAVE_PID_STATS_REDUCE, t_vic_stats);
 }
 
 // 4c. Tiled [dim, n_samples] x [n_samples, dim] covariance Gram matrix (zero diagonal)
@@ -737,6 +747,7 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
     int dim,
     float* __restrict__ cov_out,
     double* __restrict__ tile_off_sq_out
+    JEPA_WEAVE_PARAMS
 ) {
     __shared__ float s_a[32][33];
     __shared__ float s_b[32][33];
@@ -757,6 +768,8 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
         }
         return;
     }
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_vic_cov);
 
     const size_t u_dim = static_cast<size_t>(dim);
     double acc00 = 0.0, acc01 = 0.0, acc10 = 0.0, acc11 = 0.0;
@@ -826,6 +839,7 @@ extern "C" __global__ void vicreg_cov_gram_tiled_kernel(
     if (tid == 0) {
         tile_off_sq_out[tile_idx] = tile_sq;
     }
+    JEPA_WEAVE_END(WEAVE_KID_VICREG_TILED, WEAVE_PID_COV_UNIF, t_vic_cov);
 }
 
 // 4d. Deterministic reduction of Wishart-debiased covariance loss and backward gate scalar.
@@ -889,11 +903,14 @@ extern "C" __global__ void vicreg_cov_bwd_tiled_kernel(
     int n_samples,
     int dim,
     float* __restrict__ d_z
+    JEPA_WEAVE_PARAMS
 ) {
     const float scale = cov_bwd_scale[0];
     if (scale == 0.0f) {
         return;
     }
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_vic_bwd);
 
     __shared__ float s_zc[32][33];
     __shared__ float s_cov[32][33];
@@ -961,6 +978,7 @@ extern "C" __global__ void vicreg_cov_bwd_tiled_kernel(
                 static_cast<float>(scale_d * accs[idx]);
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_VICREG_TILED, WEAVE_PID_GRAD_WRITE, t_vic_bwd);
 }
 
 // 4f. Gather and L2-normalize up to 512 subsampled rows in FP64.
@@ -1621,7 +1639,10 @@ extern "C" __global__ void weak_sigreg_project_kernel(
     int dim,
     int num_slices,
     float* __restrict__ u_out
+    JEPA_WEAVE_PARAMS
 ) {
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_ws_proj);
     __shared__ float s_z[32][33];
     __shared__ float s_d[32][33];
 
@@ -1686,6 +1707,7 @@ extern "C" __global__ void weak_sigreg_project_kernel(
                 valid ? (accs[idx] * scale) : 0.0f;
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_WEAK_SIGREG, WEAVE_PID_PROJ_LOAD, t_ws_proj);
 }
 
 // 8c. Count valid rows (written to *nv_out by block 0) and center each column of U in-place.
@@ -1747,11 +1769,14 @@ extern "C" __global__ void weak_sigreg_cov_diff_kernel(
     float* loss_out,
     float* metrics,
     int metric_loss_slot
+    JEPA_WEAVE_PARAMS
 ) {
     const int nv = *nv_ptr;
     if (nv < 2 || dim <= 0 || num_slices <= 0) {
         return;
     }
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_ws_cov);
 
     __shared__ float s_a[32][33];
     __shared__ float s_b[32][33];
@@ -1860,6 +1885,7 @@ extern "C" __global__ void weak_sigreg_cov_diff_kernel(
         }
         accumulate_metric(metrics, metric_loss_slot, loss_f);
     }
+    JEPA_WEAVE_END(WEAVE_KID_WEAK_SIGREG, WEAVE_PID_COV_REDUCE, t_ws_cov);
 }
 
 // 8e. Pure-FP32 backward: d_z[r, j] += (4*sqrt(dim)/(S*(nv-1))) * ((U_bar @ E) @ D_hat^T)[r, j].
@@ -1875,11 +1901,14 @@ extern "C" __global__ void weak_sigreg_bwd_kernel(
     int num_slices,
     float loss_scale,
     float* __restrict__ d_z
+    JEPA_WEAVE_PARAMS
 ) {
     const int nv = *nv_ptr;
     if (nv < 2 || dim <= 0 || num_slices <= 0) {
         return;
     }
+    JEPA_WEAVE_INIT();
+    JEPA_WEAVE_BEGIN(t_ws_bwd);
 
     __shared__ float s_du[16][33];
     __shared__ float s_u[16][33];
@@ -1971,6 +2000,7 @@ extern "C" __global__ void weak_sigreg_bwd_kernel(
             d_z[static_cast<size_t>(ro) * u_dim + static_cast<size_t>(c0 + 1)] += coeff * dz1;
         }
     }
+    JEPA_WEAVE_END(WEAVE_KID_WEAK_SIGREG, WEAVE_PID_GRAD_WRITE, t_ws_bwd);
 }
 
 // ---------------------------------------------------------------------------
