@@ -1330,6 +1330,45 @@ fn v04_phase2_cpu_step_qa_e2e_and_telemetry() {
         model_tensors.keys().any(|k| is_v4_step_head_param(k)),
         "online model.safetensors must include V4 head keys"
     );
+
+    // Regression check: grad_accum_steps = 2 must report unscaled per-micro-step means
+    // so step_jepa_loss + inv_loss + halt_loss + vicreg_loss + sigreg_loss == train_loss.
+    let mut cfg_ga2 = cfg.clone();
+    cfg_ga2.train.grad_accum_steps = 2;
+    cfg_ga2.train.checkpoint_every_steps = 1;
+    let ckpt_ga2 = dir.path.join("ckpt_v4_ga2");
+    let mut args_ga2 = base_phase2_args(
+        dir.path.join("shards"),
+        dir.path.join("phase1.safetensors"),
+        ckpt_ga2.clone(),
+    );
+    args_ga2.step_qa_path = Some(dir.path.join("step_qa.jbin"));
+    args_ga2.max_steps = Some(2);
+    run_phase2(&cfg_ga2, &args_ga2, &CpuBackend).expect("run_phase2 grad_accum=2");
+
+    let metrics_ga2 = fs::read_to_string(ckpt_ga2.join("metrics.jsonl")).unwrap();
+    let mut lines_ga2 = 0usize;
+    for line in metrics_ga2.lines() {
+        let obj = parse_json(line).unwrap();
+        let num = |k: &str| match obj.get(k) {
+            Some(JsonValue::Number(v)) if v.is_finite() => *v,
+            other => panic!("ga2 metrics missing finite {k}: {other:?} in {line}"),
+        };
+        let sj = num("step_jepa_loss");
+        let il = num("inv_loss");
+        let hl = num("halt_loss");
+        let vr = num("vicreg_loss");
+        let sr = num("sigreg_loss");
+        let tl = num("train_loss");
+        assert!(sj > 0.0 && il > 0.0 && hl > 0.0, "expected positive Step-QA losses: {line}");
+        let sum = sj + il + hl + vr + sr;
+        assert!(
+            (sum - tl).abs() < 1e-5,
+            "ga2 telemetry mismatch: sum={sum:.8} vs train_loss={tl:.8} (sj={sj}, il={il}, hl={hl}, vr={vr}, sr={sr})"
+        );
+        lines_ga2 += 1;
+    }
+    assert_eq!(lines_ga2, 2);
 }
 
 #[test]

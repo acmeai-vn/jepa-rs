@@ -1817,13 +1817,14 @@ pub fn run_phase2<B: Backend>(
                     false,
                 )?;
                 let mf = grad_scale as f64;
-                // Keep step_jepa/inv/halt in window accumulators to avoid double-counting in train_loss.
+                // Keep step_jepa/inv/halt unscaled in window accumulators so sum_*/step_qa_count
+                // is the true per-micro-step mean and multiply by grad_scale at flush time.
                 accum_loss += (m.vicreg + m.sigreg) * mf;
                 sm.vicreg_loss += m.vicreg * mf;
                 sm.sigreg_loss += m.sigreg * mf;
-                sum_step_jepa += m.step_jepa * mf;
-                sum_inv += m.inv_loss * mf;
-                sum_halt += m.halt_loss * mf;
+                sum_step_jepa += m.step_jepa;
+                sum_inv += m.inv_loss;
+                sum_halt += m.halt_loss;
                 step_qa_count += 1;
                 continue;
             }
@@ -2104,7 +2105,10 @@ pub fn run_phase2<B: Backend>(
         let log_now = should_log_step(step, total_steps, args.log_every);
         if save_now {
             let flush_train_loss = if cfg.train.step_qa_frac > 0.0 {
-                accum_loss + (sum_step_jepa + sum_inv + sum_halt) / (steps_since_flush.max(1) as f64)
+                accum_loss
+                    + (sum_step_jepa + sum_inv + sum_halt)
+                        * (grad_scale as f64)
+                        / (steps_since_flush.max(1) as f64)
             } else {
                 accum_loss
             };
