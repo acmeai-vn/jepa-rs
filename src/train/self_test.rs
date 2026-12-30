@@ -769,6 +769,10 @@ pub fn run_cuda_self_test(
         rope_theta: 10000.0,
         norm_eps: 1e-6,
         tie_embeddings: true,
+        step_max_k: 0,
+        domain_classes: 0,
+        constraint_classes: 0,
+        action_classes: 0,
     };
 
     let mut gpu = CudaBackend::new(device_ordinal, &tiny_cfg, 4, GradCheckpointMode::Off)?;
@@ -3378,6 +3382,10 @@ pub fn run_cuda_self_test(
             rope_theta: 10000.0,
             norm_eps: 1e-6,
             tie_embeddings: true,
+            step_max_k: 0,
+            domain_classes: 0,
+            constraint_classes: 0,
+            action_classes: 0,
         };
         let e2e_cfg = ExperimentConfig {
             name: "self_test_e2e".to_string(),

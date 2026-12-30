@@ -790,7 +790,8 @@ fn v04_step_heads_and_boundary_emb_finite_diff() {
 
 #[test]
 fn v04_optimizer_routing_and_param_groups() {
-    let entries: Vec<(&str, Vec<usize>, ParamOptimKind, ParamOptimKind, f32, f32)> = vec![
+    type Entry<'a> = (&'a str, Vec<usize>, ParamOptimKind, ParamOptimKind, f32, f32);
+    let entries: Vec<Entry<'_>> = vec![
         (
             "step_boundary_emb.weight",
             vec![4, 8],

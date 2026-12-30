@@ -267,8 +267,8 @@ impl StepHeads {
         let mut d_p_step = vec![0.0f32; rows * d];
         let mut db = 0.0f64;
         let mut dw = vec![0.0f64; d];
-        for r in 0..rows {
-            let dl = d_logits[r] as f64;
+        for (r, &dl_f32) in d_logits.iter().enumerate().take(rows) {
+            let dl = dl_f32 as f64;
             db += dl;
             let off = r * d;
             for j in 0..d {
@@ -276,8 +276,8 @@ impl StepHeads {
                 d_p_step[off + j] = (dl * (w[j] as f64)) as f32;
             }
         }
-        for j in 0..d {
-            self.halting_weight.grad[j] += dw[j] as f32;
+        for (j, &dwj) in dw.iter().enumerate().take(d) {
+            self.halting_weight.grad[j] += dwj as f32;
         }
         self.halting_bias.grad[0] += db as f32;
         d_p_step
@@ -361,7 +361,7 @@ impl StepHeads {
         {
             let nw = &self.inv_norm.as_ref().expect("inv_norm").data;
             let eps_f64 = norm_eps as f64;
-            for bi in 0..batch_size {
+            for (bi, inv_slot) in inv_rms.iter_mut().enumerate().take(batch_size) {
                 let off = bi * d;
                 let mut sum_sq = 0.0f64;
                 for j in 0..d {
@@ -369,7 +369,7 @@ impl StepHeads {
                     sum_sq += v * v;
                 }
                 let inv = 1.0 / (sum_sq / (d as f64) + eps_f64).sqrt();
-                inv_rms[bi] = inv as f32;
+                *inv_slot = inv as f32;
                 for j in 0..d {
                     norm_h[off + j] = ((a1[off + j] as f64) * inv * (nw[j] as f64)) as f32;
                 }
@@ -521,9 +521,9 @@ impl StepHeads {
         {
             let nw_param = self.inv_norm.as_mut().expect("inv_norm");
             let mut dw_acc = vec![0.0f64; d];
-            for bi in 0..batch_size {
+            for (bi, &inv_f32) in inv_rms.iter().enumerate().take(batch_size) {
                 let off = bi * d;
-                let inv = inv_rms[bi] as f64;
+                let inv = inv_f32 as f64;
                 let mut mean_g_xhat = 0.0f64;
                 for j in 0..d {
                     let x_hat = (a1[off + j] as f64) * inv;
@@ -539,8 +539,8 @@ impl StepHeads {
                         as f32;
                 }
             }
-            for j in 0..d {
-                nw_param.grad[j] += dw_acc[j] as f32;
+            for (j, &dwj) in dw_acc.iter().enumerate().take(d) {
+                nw_param.grad[j] += dwj as f32;
             }
         }
 

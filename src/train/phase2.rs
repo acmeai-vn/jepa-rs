@@ -1497,8 +1497,8 @@ pub(crate) fn step_qa_step_traced<B: Backend>(
         );
         inv_loss = il;
         let mut dp = vec![0.0f32; b * q_max * d_model];
-        for bi in 0..b {
-            let dst_zq = (bi * q_max + (t0s[bi] - 1)) * d_model;
+        for (bi, &t0) in t0s.iter().enumerate().take(b) {
+            let dst_zq = (bi * q_max + (t0 - 1)) * d_model;
             let src_zq = bi * d_model;
             add_scaled(
                 &mut dp[dst_zq..dst_zq + d_model],
