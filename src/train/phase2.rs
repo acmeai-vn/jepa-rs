@@ -1333,7 +1333,11 @@ pub(crate) fn step_qa_step_traced<B: Backend>(
         }
         let (ep_loss, _cos_ep, d_p_ep) =
             cosine_sst_fwd_bwd(&pred_roll_t, &tgt_roll_t, Some(&endpoint_mask), k_cos);
-        add_scaled(&mut d_p_rollout, &d_p_roll_sst.data, (1.0 - w_end) * loss_scale);
+        add_scaled(
+            &mut d_p_rollout,
+            &d_p_roll_sst.data,
+            (1.0 - w_end) * loss_scale,
+        );
         add_scaled(&mut d_p_rollout, &d_p_ep.data, w_end * loss_scale);
         (ep_loss, (1.0 - w_end) * rollout_loss + w_end * ep_loss)
     } else {
@@ -1434,7 +1438,9 @@ pub(crate) fn step_qa_step_traced<B: Backend>(
             }
         }
         let sh = online.step_heads.as_mut().ok_or_else(|| {
-            AppError::Config("lambda_halt > 0 requires step_heads (model.step_max_k > 0)".to_string())
+            AppError::Config(
+                "lambda_halt > 0 requires step_heads (model.step_max_k > 0)".to_string(),
+            )
         })?;
         let (halt_logits, _hc) = sh.halting_fwd(&out.p_rollout, roll_rows);
         let (hl, mut d_halt_logits) = bce_with_logits_masked_fwd_bwd(
@@ -1721,8 +1727,9 @@ pub fn run_phase2<B: Backend>(
         let missing_v4 = online.load_safetensors_warm_resume(&warm.model)?;
         if !missing_v4.is_empty() {
             eprintln!(
-                "[phase2] warm-resume: initialized {} missing V4 head tensor(s) from scratch",
-                missing_v4.len()
+                "[phase2] warm-resume: initialized {} missing V4 head tensor(s) from scratch: {}",
+                missing_v4.len(),
+                missing_v4.join(", ")
             );
         }
         if let Some(ref extra) = warm.extra {
@@ -2103,15 +2110,26 @@ pub fn run_phase2<B: Backend>(
 
         let save_now = timer.should_save(step, total_steps);
         let log_now = should_log_step(step, total_steps, args.log_every);
-        if save_now {
-            let flush_train_loss = if cfg.train.step_qa_frac > 0.0 {
-                accum_loss
-                    + (sum_step_jepa + sum_inv + sum_halt)
-                        * (grad_scale as f64)
-                        / (steps_since_flush.max(1) as f64)
+        let (flush_train_loss, sqa_log_suffix) = if cfg.train.step_qa_frac > 0.0 {
+            let loss = accum_loss
+                + (sum_step_jepa + sum_inv + sum_halt) * (grad_scale as f64)
+                    / (steps_since_flush.max(1) as f64);
+            let suffix = if log_now {
+                let (sj, il, hl) = if step_qa_count > 0 {
+                    let denom = step_qa_count as f64;
+                    (sum_step_jepa / denom, sum_inv / denom, sum_halt / denom)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                format!(" step_jepa={sj:.5} inv={il:.5} halt={hl:.5}")
             } else {
-                accum_loss
+                String::new()
             };
+            (loss, suffix)
+        } else {
+            (accum_loss, String::new())
+        };
+        if save_now {
             let is_best = flush_train_loss < best_loss;
             best_loss = best_loss.min(flush_train_loss);
 
@@ -2222,7 +2240,7 @@ pub fn run_phase2<B: Backend>(
         }
         if log_now {
             println!(
-                "[phase2/{phase_tag}] step {step}/{total_steps} loss={accum_loss:.5} lr={cur_lr:.6e}"
+                "[phase2/{phase_tag}] step {step}/{total_steps} loss={flush_train_loss:.5}{sqa_log_suffix} lr={cur_lr:.6e}"
             );
         }
     }

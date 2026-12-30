@@ -1460,7 +1460,10 @@ pub(crate) fn phase2_step_qa_cuda_traced(
         false,
     )?;
     let z_step_enc_f32 = bf16_to_new_f32(gpu, &z_step_enc_bf16)?;
-    let step_lens_dev = upload_i32(gpu, &step_lens.iter().map(|&v| v as i32).collect::<Vec<_>>())?;
+    let step_lens_dev = upload_i32(
+        gpu,
+        &step_lens.iter().map(|&v| v as i32).collect::<Vec<_>>(),
+    )?;
     let z_step_pooled = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), n_active * d_model)?;
     // SAFETY: Variable-length adaptive avg pool (m=1) + L2 norm (`eps = 1e-6`).
     unsafe {
@@ -1815,8 +1818,14 @@ pub(crate) fn phase2_step_qa_cuda_traced(
             stages.push((format!("blocks.{i}.post_attn"), pa));
             stages.push((format!("blocks.{i}.post_mlp"), pm));
         }
-        stages.push(("norm_f".to_string(), download_bf16_to_f32(&out.z_enc_prefix)?));
-        stages.push(("predictor".to_string(), download_bf16_to_f32(&out.p_prefix)?));
+        stages.push((
+            "norm_f".to_string(),
+            download_bf16_to_f32(&out.z_enc_prefix)?,
+        ));
+        stages.push((
+            "predictor".to_string(),
+            download_bf16_to_f32(&out.p_prefix)?,
+        ));
         let p_roll_host = download_bf16_to_f32(&out.p_rollout)?;
         for s in 0..out.max_steps {
             let mut step_vec = Vec::with_capacity(b * d_model);
@@ -2506,8 +2515,9 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
         let missing_v4 = online_cpu.load_safetensors_warm_resume(&warm.model)?;
         if !missing_v4.is_empty() {
             eprintln!(
-                "[phase2] warm-resume: initialized {} missing V4 head tensor(s) from scratch",
-                missing_v4.len()
+                "[phase2] warm-resume: initialized {} missing V4 head tensor(s) from scratch: {}",
+                missing_v4.len(),
+                missing_v4.join(", ")
             );
         }
         if let Some(ref extra) = warm.extra {
@@ -2962,9 +2972,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
 
             if log_now {
                 let sqa_suffix = if cfg.train.step_qa_frac > 0.0 {
-                    format!(
-                        " step_jepa={step_jepa_l:.5} inv={inv_l:.5} halt={halt_l:.5}"
-                    )
+                    format!(" step_jepa={step_jepa_l:.5} inv={inv_l:.5} halt={halt_l:.5}")
                 } else {
                     String::new()
                 };

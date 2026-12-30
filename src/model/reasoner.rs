@@ -1152,18 +1152,8 @@ impl JEPAReasoner {
         rng: Option<&mut ChaCha20Rng>,
     ) -> Result<(RolloutOutput, RolloutCache)> {
         self.prefill_and_rollout_fwd_cached_step(
-            backend,
-            prefix_ids,
-            batch_size,
-            t_max,
-            valid_lens,
-            t0s,
-            rollout_ks,
-            return_mid,
-            lora,
-            training,
-            rng,
-            false,
+            backend, prefix_ids, batch_size, t_max, valid_lens, t0s, rollout_ks, return_mid, lora,
+            training, rng, false,
         )
     }
 
@@ -1346,7 +1336,10 @@ impl JEPAReasoner {
             }
 
             let z_in = if use_step_boundary_emb {
-                let sh = self.step_heads.as_ref().expect("step_heads validated above");
+                let sh = self
+                    .step_heads
+                    .as_ref()
+                    .expect("step_heads validated above");
                 let emb_row = &sh.step_boundary_emb.data[s * d_model..(s + 1) * d_model];
                 let mut tmp = z_cur.clone();
                 for bi in 0..batch_size {

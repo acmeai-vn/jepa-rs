@@ -447,58 +447,38 @@ impl StepHeads {
         };
 
         let accum_grads = loss_scale != 0.0;
-        let domain_logits = if let (Some(w), Some(b)) =
-            (self.domain_weight.as_mut(), self.domain_bias.as_mut())
-        {
-            let (lg, loss, valid) = run_head(
-                w,
-                b,
-                labels.domain,
-                &norm_h,
-                &mut d_norm_h,
-                accum_grads,
-            );
-            total_loss += loss as f64;
-            total_valid += valid;
-            Some(lg)
-        } else {
-            None
-        };
+        let domain_logits =
+            if let (Some(w), Some(b)) = (self.domain_weight.as_mut(), self.domain_bias.as_mut()) {
+                let (lg, loss, valid) =
+                    run_head(w, b, labels.domain, &norm_h, &mut d_norm_h, accum_grads);
+                total_loss += loss as f64;
+                total_valid += valid;
+                Some(lg)
+            } else {
+                None
+            };
         let constraint_logits = if let (Some(w), Some(b)) = (
             self.constraint_weight.as_mut(),
             self.constraint_bias.as_mut(),
         ) {
-            let (lg, loss, valid) = run_head(
-                w,
-                b,
-                labels.constraint,
-                &norm_h,
-                &mut d_norm_h,
-                accum_grads,
-            );
+            let (lg, loss, valid) =
+                run_head(w, b, labels.constraint, &norm_h, &mut d_norm_h, accum_grads);
             total_loss += loss as f64;
             total_valid += valid;
             Some(lg)
         } else {
             None
         };
-        let action_logits = if let (Some(w), Some(b)) =
-            (self.action_weight.as_mut(), self.action_bias.as_mut())
-        {
-            let (lg, loss, valid) = run_head(
-                w,
-                b,
-                labels.action,
-                &norm_h,
-                &mut d_norm_h,
-                accum_grads,
-            );
-            total_loss += loss as f64;
-            total_valid += valid;
-            Some(lg)
-        } else {
-            None
-        };
+        let action_logits =
+            if let (Some(w), Some(b)) = (self.action_weight.as_mut(), self.action_bias.as_mut()) {
+                let (lg, loss, valid) =
+                    run_head(w, b, labels.action, &norm_h, &mut d_norm_h, accum_grads);
+                total_loss += loss as f64;
+                total_valid += valid;
+                Some(lg)
+            } else {
+                None
+            };
 
         let cache = InvDynCache {
             norm_h,
@@ -535,8 +515,8 @@ impl StepHeads {
                 for j in 0..d {
                     let x_hat = (a1[off + j] as f64) * inv;
                     let dy = d_norm_h[off + j] as f64;
-                    d_a1[off + j] = (inv * (dy * (nw_param.data[j] as f64) - x_hat * mean_g_xhat))
-                        as f32;
+                    d_a1[off + j] =
+                        (inv * (dy * (nw_param.data[j] as f64) - x_hat * mean_g_xhat)) as f32;
                 }
             }
             for (j, &dwj) in dw_acc.iter().enumerate().take(d) {

@@ -6172,9 +6172,9 @@ impl CudaBackend {
         let mut tmax_i = checked_i32("inv_dyn_concat_f32.t_max", t_max)?;
         let mut msteps_i = checked_i32("inv_dyn_concat_f32.max_steps", max_steps)?;
         let mut d_i = checked_i32("inv_dyn_concat_f32.d", d)?;
-        let total = b
-            .checked_mul(d)
-            .ok_or_else(|| AppError::InvalidInput("inv_dyn_concat_f32 size overflow".to_string()))?;
+        let total = b.checked_mul(d).ok_or_else(|| {
+            AppError::InvalidInput("inv_dyn_concat_f32 size overflow".to_string())
+        })?;
         let block_x = 256u32;
         let mut params = [
             param_ptr(&mut p_prefix),
@@ -6468,9 +6468,9 @@ impl CudaBackend {
         let mut rows_i = checked_i32("linear_f32_bwd_dx.rows", rows)?;
         let mut out_i = checked_i32("linear_f32_bwd_dx.out_f", out_f)?;
         let mut in_i = checked_i32("linear_f32_bwd_dx.in_f", in_f)?;
-        let total = rows.checked_mul(in_f).ok_or_else(|| {
-            AppError::InvalidInput("linear_f32_bwd_dx size overflow".to_string())
-        })?;
+        let total = rows
+            .checked_mul(in_f)
+            .ok_or_else(|| AppError::InvalidInput("linear_f32_bwd_dx size overflow".to_string()))?;
         let block_x = 256u32;
         let mut params = [
             param_ptr(&mut dout),
@@ -6512,9 +6512,9 @@ impl CudaBackend {
         let mut rows_i = checked_i32("linear_f32_bwd_dw.rows", rows)?;
         let mut out_i = checked_i32("linear_f32_bwd_dw.out_f", out_f)?;
         let mut in_i = checked_i32("linear_f32_bwd_dw.in_f", in_f)?;
-        let total = out_f.checked_mul(in_f).ok_or_else(|| {
-            AppError::InvalidInput("linear_f32_bwd_dw size overflow".to_string())
-        })?;
+        let total = out_f
+            .checked_mul(in_f)
+            .ok_or_else(|| AppError::InvalidInput("linear_f32_bwd_dw size overflow".to_string()))?;
         let block_x = 256u32;
         let mut params = [
             param_ptr(&mut dout),

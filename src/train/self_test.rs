@@ -5103,30 +5103,43 @@ pub fn run_cuda_self_test(
             dp_roll_dev.zero_async()?;
             v4_gpu.metrics.zero_async()?;
             let all_ign = [STEP_QA_IGNORE_LABEL; 4];
-            let _ = sh_gpu.inv_dyn_fwd_bwd(
-                &v4_gpu,
-                &pref_dev,
-                &t0s_dev,
-                &roll_dev,
-                InvDynLabels {
-                    domain: &all_ign,
-                    constraint: &all_ign,
-                    action: &all_ign,
-                },
-                b_inv,
-                t_max,
-                max_s,
-                lam_inv,
-                grad_scale,
-                norm_eps,
-                &dp_pref_dev,
-                &dp_roll_dev,
-                true,
-                false,
-            )?;
+            let ic_ign = sh_gpu
+                .inv_dyn_fwd_bwd(
+                    &v4_gpu,
+                    &pref_dev,
+                    &t0s_dev,
+                    &roll_dev,
+                    InvDynLabels {
+                        domain: &all_ign,
+                        constraint: &all_ign,
+                        action: &all_ign,
+                    },
+                    b_inv,
+                    t_max,
+                    max_s,
+                    lam_inv,
+                    grad_scale,
+                    norm_eps,
+                    &dp_pref_dev,
+                    &dp_roll_dev,
+                    true,
+                    true,
+                )?
+                .expect("inv_dyn all-ignore trace");
             let mh_ign = v4_gpu.metrics.read_host()?;
             let mut all_ign_zero = mh_ign[MetricSlot::InvLoss as usize] == 0.0
                 && mh_ign[MetricSlot::InvLoss as usize].is_finite();
+            all_ign_zero &= ic_ign.norm_h.iter().all(|v| v.is_finite());
+            for logits in [
+                ic_ign.domain_logits.as_deref(),
+                ic_ign.constraint_logits.as_deref(),
+                ic_ign.action_logits.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                all_ign_zero &= logits.iter().all(|v| v.is_finite());
+            }
             all_ign_zero &= download_f32(&dp_pref_dev)?
                 .iter()
                 .all(|&v| v == 0.0 && v.is_finite());
@@ -5304,7 +5317,10 @@ pub fn run_cuda_self_test(
                     + mh[MetricSlot::InvLoss as usize]
                     + mh[MetricSlot::HaltLoss as usize]
                     + mh[MetricSlot::RegLoss as usize];
-                fin &= l_gpu.is_finite() && m_cpu.total.is_finite();
+                fin &= l_gpu.is_finite()
+                    && m_cpu.total.is_finite()
+                    && l_gpu > 0.0
+                    && m_cpu.total > 0.0;
                 max_loss_diff = max_loss_diff.max((l_gpu - m_cpu.total as f32).abs());
 
                 {
@@ -5362,7 +5378,7 @@ pub fn run_cuda_self_test(
                 fin &= f;
                 max_w_diff = max_w_diff.max(d);
             }
-            fin &= tgt_sync.step_heads.is_none();
+            fin &= tgt_sync.step_heads.is_none() && max_w_diff.is_finite();
 
             rows.push(SelfTestRow::from_finite_diff(
                 "cuda_step_jepa_phase2_2step",

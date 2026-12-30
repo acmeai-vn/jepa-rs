@@ -2729,8 +2729,7 @@ impl CudaStepHeads {
             .download_to_param(&mut dst.step_boundary_emb)?;
         self.halting_weight
             .download_to_param(&mut dst.halting_weight)?;
-        self.halting_bias
-            .download_to_param(&mut dst.halting_bias)?;
+        self.halting_bias.download_to_param(&mut dst.halting_bias)?;
         let sync_opt = |src: &Option<CudaParam>, dst_p: &mut Option<Param>| -> Result<()> {
             if let (Some(s), Some(d)) = (src, dst_p) {
                 s.download_to_param(d)?;
@@ -2969,16 +2968,22 @@ impl CudaStepHeads {
                     head_labels.len()
                 )));
             }
+            for &lbl in head_labels {
+                if lbl != STEP_QA_IGNORE_LABEL && (lbl as usize) >= classes {
+                    return Err(AppError::Format(format!(
+                        "CudaStepHeads::inv_dyn_fwd_bwd: {} label {lbl} out of range for {classes} classes",
+                        head_w.name
+                    )));
+                }
+            }
             let valid_count = head_labels
                 .iter()
                 .filter(|&&lbl| lbl != STEP_QA_IGNORE_LABEL)
                 .count();
             let mut labels_dev = DeviceBuf::<u16>::alloc(Rc::clone(&gpu.stream), batch_size)?;
             labels_dev.upload(head_labels)?;
-            let raw_logits =
-                DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), batch_size * classes)?;
-            let d_logits =
-                DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), batch_size * classes)?;
+            let raw_logits = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), batch_size * classes)?;
+            let d_logits = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), batch_size * classes)?;
             let trace_logits = if trace {
                 Some(DeviceBuf::<f32>::alloc(
                     Rc::clone(&gpu.stream),
@@ -3048,15 +3053,14 @@ impl CudaStepHeads {
             Ok((host_logits, valid_count))
         };
 
-        let domain_logits = if let (Some(w), Some(b)) =
-            (self.domain_weight.as_mut(), self.domain_bias.as_mut())
-        {
-            let (lg, v) = run_head(w, b, labels.domain)?;
-            total_valid += v;
-            lg
-        } else {
-            None
-        };
+        let domain_logits =
+            if let (Some(w), Some(b)) = (self.domain_weight.as_mut(), self.domain_bias.as_mut()) {
+                let (lg, v) = run_head(w, b, labels.domain)?;
+                total_valid += v;
+                lg
+            } else {
+                None
+            };
         let constraint_logits = if let (Some(w), Some(b)) = (
             self.constraint_weight.as_mut(),
             self.constraint_bias.as_mut(),
@@ -3067,15 +3071,14 @@ impl CudaStepHeads {
         } else {
             None
         };
-        let action_logits = if let (Some(w), Some(b)) =
-            (self.action_weight.as_mut(), self.action_bias.as_mut())
-        {
-            let (lg, v) = run_head(w, b, labels.action)?;
-            total_valid += v;
-            lg
-        } else {
-            None
-        };
+        let action_logits =
+            if let (Some(w), Some(b)) = (self.action_weight.as_mut(), self.action_bias.as_mut()) {
+                let (lg, v) = run_head(w, b, labels.action)?;
+                total_valid += v;
+                lg
+            } else {
+                None
+            };
 
         if total_valid > 0 && accum_grads {
             let d_a1 = DeviceBuf::<f32>::alloc(Rc::clone(&gpu.stream), bd)?;
@@ -4310,7 +4313,10 @@ impl CudaReasoner {
                     d_model,
                 )?;
                 if use_step_boundary_emb {
-                    let sh = self.step_heads.as_ref().expect("step_heads validated above");
+                    let sh = self
+                        .step_heads
+                        .as_ref()
+                        .expect("step_heads validated above");
                     gpu.launch_step_emb_add_bf16(
                         z_cur.ptr(),
                         sh.step_boundary_emb.f32_master.ptr(),

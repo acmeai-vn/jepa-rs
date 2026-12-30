@@ -41,7 +41,7 @@ All defaults match `v0.1.0` verbatim:
 - [README (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.vi.md): Full Vietnamese documentation companion.
 - [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.4.0`.
 - [Version & Technology History (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.vi.md): Vietnamese changelog and citations.
-- [Binary Data Formats](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/data-formats.md): Byte-level `.bin` (`uint16` LE) and `.jbin` (`JEPQ` v1) wire specification with reference Python packer snippet.
+- [Binary Data Formats](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/data-formats.md): Byte-level `.bin` (`uint16` LE) and `.jbin` (`JEPQ` v1/v2) wire specification with reference Python packer snippet.
 
 ## Preset Configurations
 

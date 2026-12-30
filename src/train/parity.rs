@@ -427,11 +427,17 @@ fn synthetic_step_qa_batch(
     cfg: &ExperimentConfig,
     batch_size: usize,
     seed: u64,
-) -> Vec<StepQaRecord> {
+) -> Result<Vec<StepQaRecord>> {
+    if cfg.model.ctx_len < 2 {
+        return Err(AppError::InvalidInput(format!(
+            "synthetic_step_qa_batch: ctx_len ({}) must be >= 2",
+            cfg.model.ctx_len
+        )));
+    }
     let mut data_rng = ChaCha20Rng::new(seed);
     let vocab = cfg.model.vocab_size as u32;
-    let max_k = cfg.model.step_max_k.max(1);
-    let q_len = cfg.model.ctx_len.clamp(1, 16);
+    let max_k = cfg.model.step_max_k.clamp(1, cfg.model.ctx_len - 1);
+    let q_len = cfg.model.ctx_len.saturating_sub(max_k).clamp(1, 16);
     let step_len = cfg.model.ctx_len.clamp(1, 6);
     let mut records = Vec::with_capacity(batch_size);
     for bi in 0..batch_size {
@@ -477,7 +483,7 @@ fn synthetic_step_qa_batch(
             ans_ids,
         });
     }
-    records
+    Ok(records)
 }
 
 fn run_parity_phase2_v4(
@@ -512,7 +518,7 @@ fn run_parity_phase2_v4(
         JEPAReasoner::new_phase2_target(&cfg.model, &mut t_rng)?
     };
 
-    let records = synthetic_step_qa_batch(cfg, b, args.seed.wrapping_add(202));
+    let records = synthetic_step_qa_batch(cfg, b, args.seed.wrapping_add(202))?;
     let chosen: Vec<&StepQaRecord> = records.iter().collect();
     let mut dir_rng = ChaCha20Rng::new(args.seed.wrapping_add(303));
     let dirs = sample_sigreg_dirs(cfg.model.d_model, cfg.train.sigreg_num_slices, &mut dir_rng);
@@ -1104,5 +1110,79 @@ impl ParityReport {
 
     pub fn to_json_string(&self) -> String {
         to_json_string(&self.to_json_value())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_v4_parity_cfg(
+        ctx_len: usize,
+        latent_steps: usize,
+        step_max_k: usize,
+    ) -> ExperimentConfig {
+        let mut cfg = ExperimentConfig::default();
+        cfg.model.vocab_size = 64;
+        cfg.model.d_model = 16;
+        cfg.model.n_layers = 1;
+        cfg.model.n_heads = 2;
+        cfg.model.d_ff = 32;
+        cfg.model.ctx_len = ctx_len;
+        cfg.model.latent_steps = latent_steps;
+        cfg.model.step_max_k = step_max_k;
+        cfg.model.domain_classes = 3;
+        cfg.model.constraint_classes = 2;
+        cfg.model.action_classes = 4;
+        cfg.train.batch_size = 2;
+        cfg.train.lambda_inv = 0.5;
+        cfg.train.lambda_halt = 0.2;
+        cfg.train.step_qa_frac = 1.0;
+        cfg.train.use_vicreg_reg = false;
+        cfg.train.use_sigreg = false;
+        cfg
+    }
+
+    #[test]
+    fn synthetic_step_qa_batch_rejects_ctx_len_lt_2() {
+        let cfg = tiny_v4_parity_cfg(1, 2, 4);
+        let err = synthetic_step_qa_batch(&cfg, 2, 7).expect_err("expected ctx_len < 2 error");
+        assert!(
+            matches!(err, AppError::InvalidInput(_)),
+            "expected AppError::InvalidInput, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn v4_parity_small_ctx_len_respects_seq_cap() {
+        let cfg = tiny_v4_parity_cfg(8, 2, 4);
+        let batch = synthetic_step_qa_batch(&cfg, 2, 123).expect("synthetic batch");
+        assert_eq!(batch.len(), 2);
+        for rec in &batch {
+            assert!(
+                rec.q_ids.len() + rec.step_spans.len() <= cfg.model.ctx_len,
+                "q_len={} + step_k={} exceeds ctx_len={}",
+                rec.q_ids.len(),
+                rec.step_spans.len(),
+                cfg.model.ctx_len
+            );
+        }
+        let args = ParityArgs {
+            mode: ParityMode::Phase2,
+            device: "cpu".to_string(),
+            ckpt_path: None,
+            target_ckpt_path: None,
+            seed: 42,
+            cos_tol: 1e-6,
+            abs_tol: 1e-5,
+            json_out: None,
+        };
+        let (_, report) = run_parity_phase2_v4(&cfg, &args, DeviceSpec::Cpu)
+            .expect("v4 parity should pass for ctx_len=8, latent_steps=2, step_max_k=4");
+        assert!(
+            report.passed,
+            "expected v4 parity to pass, first divergence: {:?}",
+            report.first_divergent_stage
+        );
     }
 }

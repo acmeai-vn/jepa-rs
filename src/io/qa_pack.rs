@@ -388,8 +388,13 @@ pub fn encode_step_qa(records: &[StepQaRecord]) -> Result<Vec<u8>> {
 pub fn load_step_qa(path: &Path) -> Result<Vec<StepQaRecord>> {
     let bytes = read_bytes(path)?;
     // Minimum valid record: 16B header + 1 span (4B) + 1 q_id (2B) + 1 step_tok (2B) = 24B.
-    let (mut cur, num_records) =
-        open_jbin_versioned(&bytes, path, JBIN_VERSION_V2, KIND_STEP_QA, STEP_QA_RECORD_HEADER_BYTES + 8)?;
+    let (mut cur, num_records) = open_jbin_versioned(
+        &bytes,
+        path,
+        JBIN_VERSION_V2,
+        KIND_STEP_QA,
+        STEP_QA_RECORD_HEADER_BYTES + 8,
+    )?;
     let mut records = Vec::with_capacity(num_records);
     for idx in 0..num_records {
         let q_len = cur.read_u16("step_qa.q_len")? as usize;

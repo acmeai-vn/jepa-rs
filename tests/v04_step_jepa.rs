@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jepa_rs::AppError;
 use jepa_rs::backend::CpuBackend;
-use jepa_rs::config::{ExperimentConfig, ModelConfig, OptimizerKind, RegMode, TrainConfig, parse_config_str};
+use jepa_rs::config::{
+    ExperimentConfig, ModelConfig, OptimizerKind, RegMode, TrainConfig, parse_config_str,
+};
 use jepa_rs::io::json::{JsonValue, parse_json};
 use jepa_rs::io::qa_pack::{
-    JBIN_MAGIC, JBIN_VERSION, JBIN_VERSION_V2, KIND_MONO_PROBE, KIND_STEP_QA,
-    STEP_QA_IGNORE_LABEL, StepQaRecord, encode_step_qa, load_step_qa,
-    validate_and_filter_step_qa,
+    JBIN_MAGIC, JBIN_VERSION, JBIN_VERSION_V2, KIND_MONO_PROBE, KIND_STEP_QA, STEP_QA_IGNORE_LABEL,
+    StepQaRecord, encode_step_qa, load_step_qa, validate_and_filter_step_qa,
 };
 use jepa_rs::io::safetensors::{read_safetensors, write_safetensors_atomic};
 use jepa_rs::losses::step_jepa::{bce_with_logits_masked_fwd_bwd, small_ce_masked_fwd_bwd};
@@ -566,9 +567,7 @@ fn v04_step_heads_and_boundary_emb_finite_diff() {
     let mut rng = ChaCha20Rng::new(23);
     let mut heads = StepHeads::new(&cfg, &mut rng).unwrap().unwrap();
     let rows = 3usize;
-    let p_step: Vec<f32> = (0..rows * d)
-        .map(|_| rng.next_normal_f32() * 0.4)
-        .collect();
+    let p_step: Vec<f32> = (0..rows * d).map(|_| rng.next_normal_f32() * 0.4).collect();
     let halt_targets = [0.0f32, 1.0, 1.0];
     let (logits, _hcache) = heads.halting_fwd(&p_step, rows);
     let (_hl, d_hlogits) = bce_with_logits_masked_fwd_bwd(&logits, &halt_targets, None, 1.0);
@@ -582,15 +581,27 @@ fn v04_step_heads_and_boundary_emb_finite_diff() {
         bce_with_logits_masked_fwd_bwd(&lg, &halt_targets, None, 1.0).0
     };
     let mut ps_x = p_step.clone();
-    check_fd("halting_p_step", &mut ps_x, &d_p_step, FD_EPS, FD_TOL, |buf| {
-        halt_loss(&heads, buf)
-    });
+    check_fd(
+        "halting_p_step",
+        &mut ps_x,
+        &d_p_step,
+        FD_EPS,
+        FD_TOL,
+        |buf| halt_loss(&heads, buf),
+    );
     let mut hw_x = heads.halting_weight.data.clone();
-    check_fd("halting_weight", &mut hw_x, &hw_grad, FD_EPS, FD_TOL, |buf| {
-        let mut h = heads.clone();
-        h.halting_weight.data = buf.to_vec();
-        halt_loss(&h, &p_step)
-    });
+    check_fd(
+        "halting_weight",
+        &mut hw_x,
+        &hw_grad,
+        FD_EPS,
+        FD_TOL,
+        |buf| {
+            let mut h = heads.clone();
+            h.halting_weight.data = buf.to_vec();
+            halt_loss(&h, &p_step)
+        },
+    );
     let mut hb_x = heads.halting_bias.data.clone();
     check_fd("halting_bias", &mut hb_x, &hb_grad, FD_EPS, FD_TOL, |buf| {
         let mut h = heads.clone();
@@ -790,7 +801,14 @@ fn v04_step_heads_and_boundary_emb_finite_diff() {
 
 #[test]
 fn v04_optimizer_routing_and_param_groups() {
-    type Entry<'a> = (&'a str, Vec<usize>, ParamOptimKind, ParamOptimKind, f32, f32);
+    type Entry<'a> = (
+        &'a str,
+        Vec<usize>,
+        ParamOptimKind,
+        ParamOptimKind,
+        f32,
+        f32,
+    );
     let entries: Vec<Entry<'_>> = vec![
         (
             "step_boundary_emb.weight",
@@ -1013,7 +1031,12 @@ fn v04_dual_talker_step_slot_emb_keys_and_stage3a_bridge() {
             .iter()
             .any(|(n, _)| *n == "step_slot_emb.weight")
     );
-    assert!(!dt_v3.to_safetensors().unwrap().contains_key("step_slot_emb.weight"));
+    assert!(
+        !dt_v3
+            .to_safetensors()
+            .unwrap()
+            .contains_key("step_slot_emb.weight")
+    );
 
     let cfg_v4 = v4_tiny_cfg();
     let dt_v4 = DualTalker::new(&cfg_v4, &mut ChaCha20Rng::new(5)).unwrap();
@@ -1047,10 +1070,8 @@ struct TempDir {
 impl TempDir {
     fn new(tag: &str) -> Self {
         let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "jepa_rs_v04_t3_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("jepa_rs_v04_t3_{tag}_{}_{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self { path }
@@ -1285,7 +1306,11 @@ fn v04_phase2_cpu_step_qa_e2e_and_telemetry() {
     let cfg = v4_phase2_tiny_exp(true);
     let (shards_dir, p1_path) = write_tiny_shard_and_phase1(&dir, &cfg);
     let step_qa_path = dir.path.join("step_qa.jbin");
-    fs::write(&step_qa_path, encode_step_qa(&sample_step_qa_records()).unwrap()).unwrap();
+    fs::write(
+        &step_qa_path,
+        encode_step_qa(&sample_step_qa_records()).unwrap(),
+    )
+    .unwrap();
 
     let ckpt_dir = dir.path.join("ckpt_v4");
     let mut args = base_phase2_args(shards_dir, p1_path, ckpt_dir.clone());
@@ -1361,7 +1386,10 @@ fn v04_phase2_cpu_step_qa_e2e_and_telemetry() {
         let vr = num("vicreg_loss");
         let sr = num("sigreg_loss");
         let tl = num("train_loss");
-        assert!(sj > 0.0 && il > 0.0 && hl > 0.0, "expected positive Step-QA losses: {line}");
+        assert!(
+            sj > 0.0 && il > 0.0 && hl > 0.0,
+            "expected positive Step-QA losses: {line}"
+        );
         let sum = sj + il + hl + vr + sr;
         assert!(
             (sum - tl).abs() < 1e-5,
@@ -1378,7 +1406,11 @@ fn v04_warm_resume_from_v3_and_strict_resume_v4() {
     let cfg_v3 = v4_phase2_tiny_exp(false);
     let (shards_dir, p1_path) = write_tiny_shard_and_phase1(&dir, &cfg_v3);
     let step_qa_path = dir.path.join("step_qa.jbin");
-    fs::write(&step_qa_path, encode_step_qa(&sample_step_qa_records()).unwrap()).unwrap();
+    fs::write(
+        &step_qa_path,
+        encode_step_qa(&sample_step_qa_records()).unwrap(),
+    )
+    .unwrap();
 
     // 1. Save a V3.1 Phase 2 checkpoint (0 V4 keys).
     let v3_ckpt_dir = dir.path.join("ckpt_v3");
@@ -1389,8 +1421,31 @@ fn v04_warm_resume_from_v3_and_strict_resume_v4() {
     let v3_model = read_safetensors(&v3_latest.join("model.safetensors")).unwrap();
     assert!(v3_model.keys().all(|k| !is_v4_step_head_param(k)));
 
-    // 2. Warm-resume V3.1 weights into a V4 config and run steps 3..4.
+    // 2. Directly verify warm-resume preserves core backbone weights from V3.1 checkpoint.
     let cfg_v4 = v4_phase2_tiny_exp(true);
+    let mut v4_probe = JEPAReasoner::new_phase2_sst(&cfg_v4.model, &mut ChaCha20Rng::new(777))
+        .expect("v4 probe reasoner");
+    let missing_v4 = v4_probe
+        .load_safetensors_warm_resume(&v3_model)
+        .expect("direct warm-resume v3 -> v4");
+    assert!(
+        !missing_v4.is_empty(),
+        "expected missing V4 head keys when warm-resuming from V3.1"
+    );
+    let v4_probe_state = v4_probe.to_safetensors().unwrap();
+    for key in ["tok_emb.weight", "blocks.0.attn.q_proj.weight"] {
+        let src = v3_model
+            .get(key)
+            .unwrap_or_else(|| panic!("missing {key} in V3.1 model"));
+        let dst = v4_probe_state
+            .get(key)
+            .unwrap_or_else(|| panic!("missing {key} in warm-resumed V4 model"));
+        assert_eq!(src.dtype, dst.dtype, "dtype mismatch for {key}");
+        assert_eq!(src.shape, dst.shape, "shape mismatch for {key}");
+        assert_eq!(src.bytes, dst.bytes, "core weight {key} was not preserved");
+    }
+
+    // 3. Warm-resume V3.1 weights into a V4 config and run steps 3..4.
     let v4_ckpt_dir = dir.path.join("ckpt_v4");
     let mut v4_args = base_phase2_args(shards_dir.clone(), p1_path.clone(), v4_ckpt_dir.clone());
     v4_args.step_qa_path = Some(step_qa_path.clone());
@@ -1408,7 +1463,10 @@ fn v04_warm_resume_from_v3_and_strict_resume_v4() {
     let v4_model_path = v4_ckpt_dir.join("latest").join("model.safetensors");
     let mut v4_model = read_safetensors(&v4_model_path).unwrap();
     let removed = v4_model.remove("halting_head.weight");
-    assert!(removed.is_some(), "expected halting_head.weight in V4 model");
+    assert!(
+        removed.is_some(),
+        "expected halting_head.weight in V4 model"
+    );
     write_safetensors_atomic(&v4_model_path, &v4_model).unwrap();
 
     let mut resume_args = base_phase2_args(shards_dir, p1_path, v4_ckpt_dir);
