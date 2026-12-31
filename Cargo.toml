@@ -7,7 +7,7 @@ license = "AGPL-3.0-only"
 readme = "README.md"
 repository = "https://github.com/acmeai-vn/jepa-rs"
 documentation = "https://github.com/acmeai-vn/jepa-rs/tree/main/docs"
-description = "Zero-dependency Pure Rust + Multi-Arch CUDA (sm_75+ Turing FP16 / Ampere+ BF16) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models."
+description = "Framework-free Rust + Custom Multi-Arch CUDA (sm_75+ Turing FP16 / Ampere+ BF16) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models."
 keywords = ["jepa", "llm", "cuda", "transformer", "deep-learning"]
 categories = ["science", "algorithms", "command-line-utilities"]
 

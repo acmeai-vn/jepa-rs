@@ -1,6 +1,6 @@
 # jepa-rs
 
-> Zero-dependency Pure Rust + Multi-Arch NVIDIA CUDA (`sm_75+` Turing FP16 / Ampere+ BF16) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models — zero proc-macro crates and zero Python runtime dependencies.
+> Framework-free Rust + Custom Multi-Arch NVIDIA CUDA (`sm_75+` Turing FP16 / Ampere+ BF16) 4-stage training engine for JEPA-Reasoner and Mono/Dual-Talker language models — only 2 Rust crates (`memmap2`, `half`), 0 proc-macro crates, 0 Python runtime deps, plus `libcuda`/`cuBLASLt` on GPU.
 
 ## Overview
 
@@ -21,7 +21,7 @@
 - `jepa-rs mono` — Lightweight `MonoTalker` latent-to-token probe decoder (`mono_talker.safetensors`).
 - `jepa-rs dual` — 12-layer Skydive Duo V3.1 `DualTalker` encoder-decoder with cross-attention over multi-layer latents, Top-N LoRA adaptation, Stage 3A masked backbone freeze, and Latent Anchor regularization (`dual_talker.safetensors` + `reasoner_adapted.safetensors`).
 - `jepa-rs self-test` — Built-in numerical parity and stress test suite (`--device cpu|cuda[:N]`).
-- `jepa-rs parity` — `NumericBridge`-style per-layer cross-backend parity CLI comparing `CpuBackend` (`FP32` oracle) vs `CudaBackend` (`BF16`) or CPU self-consistency across `phase1|phase2|mono|dual`, reporting `first_divergent_stage`, root-cause category, per-parameter `grad.*` diffs, and optional `--json-out`.
+- `jepa-rs parity` — `NumericBridge`-style per-layer cross-backend parity CLI comparing `CpuBackend` (`FP32` oracle) vs `CudaBackend` (`FP16` on `sm_75` / `BF16` on `sm_80+`) or CPU self-consistency across `phase1|phase2|mono|dual`, reporting `first_divergent_stage`, root-cause category, per-parameter `grad.*` diffs, and optional `--json-out`.
 
 ## `v0.2.0` / `v0.3.0` / `v0.4.0` Opt-In YAML Keys & Profiler Feature
 
@@ -51,7 +51,7 @@ All defaults match `v0.1.0` verbatim:
 
 ## Key Source Modules
 
-- [build.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/build.rs): Multi-arch `sm_80+` `.fatbin` + PTX compiler and Linux/Windows CUDA linker.
+- [build.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/build.rs): Multi-arch `sm_75+` (FP16 Turing + BF16 Ampere+) `.fatbin` + PTX compiler and Linux/Windows CUDA linker.
 - [src/cuda_build_spec.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/src/cuda_build_spec.rs): `nvcc --list-gpu-code` parser and `JEPA_CUDA_ARCHS` planner.
 - [src/backend/cuda.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/src/backend/cuda.rs): CUDA Driver API runtime, multi-GPU selection, dynamic opt-in shared memory, and kernel launchers.
 - [src/model/cuda_model.rs](https://github.com/acmeai-vn/jepa-rs/blob/main/src/model/cuda_model.rs): GPU-resident `CudaReasonerPhase1`, `CudaJEPAReasoner`, `CudaMonoTalker`, and block-checkpointed `CudaDualTalker`.

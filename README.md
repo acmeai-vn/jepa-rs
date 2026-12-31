@@ -1,11 +1,11 @@
 <p align="center">
-  <img src="assets/jepa-rs-banner.webp" alt="jepa-rs — Zero-dependency Pure Rust and NVIDIA CUDA sm_80+ 4-stage training engine for JEPA-Reasoner and Dual-Talker language models" width="100%" />
+  <img src="assets/jepa-rs-banner.webp" alt="jepa-rs — Framework-free Rust and custom NVIDIA CUDA sm_75+ 4-stage training engine for JEPA-Reasoner and Dual-Talker language models" width="100%" />
 </p>
 
 <h1 align="center">jepa-rs</h1>
 
 <p align="center">
-  <strong>Zero-dependency Pure Rust + Multi-Arch CUDA (<code>sm_75+</code> Turing FP16 / Ampere+ BF16) 4-Stage JEPA-LM Training Engine</strong>
+  <strong>Framework-free Rust + Custom Multi-Arch CUDA (<code>sm_75+</code> Turing FP16 / Ampere+ BF16) 4-Stage JEPA-LM Training Engine</strong>
 </p>
 
 <p align="center">
@@ -24,16 +24,16 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**`jepa-rs`** is a standalone, zero-bloat Rust + NVIDIA CUDA (`sm_80+`) training engine for **JEPA-Reasoner** and **Mono/Dual-Talker** language models. Built with **0 proc-macro crates** (only `memmap2` and `half`) and zero Python runtime dependencies, it compiles the entire 4-stage pipeline (`phase1` → `phase2` → `mono` → `dual`) into one native binary—running **>20× faster** than reference PyTorch on NVIDIA A100 BPTT rollouts via a zero-copy `StaticKvArena`.
+**`jepa-rs`** is a standalone, framework-free Rust + custom NVIDIA CUDA (`sm_75+`) training engine for **JEPA-Reasoner** and **Mono/Dual-Talker** language models. Built with **0 ML frameworks**, **0 proc-macro crates** (only 2 tiny Rust crates: `memmap2` and `half`, plus raw `libcuda` + `cuBLASLt` on GPU), and zero Python runtime dependencies, it compiles the entire 4-stage pipeline (`phase1` → `phase2` → `mono` → `dual`) into one native binary—running **>20× faster** than reference PyTorch on NVIDIA A100 BPTT rollouts via a zero-copy `StaticKvArena`.
 
 ---
 
 ## Rust (`jepa-rs`) vs. Python (`PyTorch`): Bottlenecks & Architectural Advantage
 
-> **Real-world A100 benchmark context:** On a 12-layer `JEPAReasoner` (`d_model=640`, `n_heads=10`, `d_ff=1792`, `ctx_len=1024`, `latent_steps=16`, `batch_size=16`, `grad_accum=2`, `15,000` steps of Phase 2 JEPA SST + QA Alignment + VICReg/SIGReg + EMA on an **NVIDIA A100 40 GB**), the reference Python/PyTorch trainer ran for **>13 hours and remained unfinished** (compute-starved at ~6 GB VRAM). **`jepa-rs`** finishes the same workload in **~25–40 minutes (>20× faster)**, passes `89+` CUDA hardware self-tests and `< 1e-4` FP32 numerical parity, supports `--warm-resume-weights` straight from an interrupted Python checkpoint, and exports `strict=True` HuggingFace `.safetensors`.
+> **Real-world A100 benchmark context:** On a 12-layer `JEPAReasoner` (`d_model=640`, `n_heads=10`, `d_ff=1792`, `ctx_len=1024`, `latent_steps=16`, `batch_size=16`, `grad_accum=2`, `15,000` steps of Phase 2 JEPA SST + QA Alignment + VICReg/SIGReg + EMA on an **NVIDIA A100 40 GB**), the reference Python/PyTorch trainer ran for **>13 hours and remained unfinished** (compute-starved at ~6 GB VRAM). **`jepa-rs`** finishes the same workload in **~25–40 minutes (>20× faster)**, passes **`111`** CUDA hardware self-tests (`112` with `WeaveProfiler`) and `< 1e-4` FP32 numerical parity, supports `--warm-resume-weights` straight from an interrupted Python checkpoint, and exports HuggingFace `.safetensors`.
 
-| Dimension | Reference Python + PyTorch Trainer | `jepa-rs` (Pure Rust + CUDA `sm_80+`) |
-|-----------|------------------------------------|---------------------------------------|
+| Dimension | Reference Python + PyTorch Trainer | `jepa-rs` (Framework-free Rust + CUDA `sm_75+`) |
+|-----------|------------------------------------|-------------------------------------------------|
 | **Phase 2 SST wall-clock (15k steps, 12L, A100)** | **`> 13 hours` (unfinished)** | **`~25–40 min` (`>20×` faster)** |
 | **BPTT rollout KV cache (`16 steps × 12 layers`)** | `torch.cat` reallocates & copies KV every step + `192` `torch.utils.checkpoint` recompute frames per microbatch | **`StaticKvArena` allocated once:** 0 copies, 0 allocations, in-place writes & `dK`/`dV` accumulation (`0` rollout recompute) |
 | **Variable-length QA batching (`Phase 2B` / `Stage 3B`)** | Exact-length `(seq_len, lat_pos)` bucketing shatters `B=16` into `15–16` sequential `B=1` launches (starves Tensor Cores, noisy covariance) | **Batched Masked Varlen (`B=16` in 1 padded launch):** exact pad-zeroing, counter-based Philox dropout replay, full-batch `VICReg`/`SIGReg` stats |
@@ -42,8 +42,8 @@
 | **Collapse-prevention losses (`SIGReg` & `VICReg`)** | Multi-op PyTorch autograd graph (high launch & HBM traffic overhead) | **Fused 17-knot `FP64` Epps-Pulley `SIGReg`** (dynamic smem) + **9 multi-CTA tiled `VICReg`/`Uniformity` kernels** |
 | **Optimizer, BF16 cast & EMA** | Separate `AdamW`, dtype casts, and Python-loop EMA ops | **Fused `adamw_step_and_cast_bf16`** (updates FP32 master + syncs BF16 shadows in 1 pass) + fused GPU backbone EMA |
 | **16–24 GB consumer GPU scaling** | Manual checkpoint wiring & allocator fragmentation OOMs on 12L Dual-Talker | **Hardware-aware `--grad-checkpointing auto`** (`cuMemGetInfo` `80%` total / `75%` free VRAM) + FIFO stream pool + dynamic `99 KB`/`163 KB` opt-in smem |
-| **Dependencies & footprint** | Multi-GB Python + PyTorch + CUDA wheel stack | **Single native binary (~a few MB):** 2 Rust crates (`memmap2`, `half`), **0 proc-macros**, **0 Python runtime deps** |
-| **GPU portability & startup** | Bound to matching Python/CUDA wheel ABI; multi-second import cold start | **1 portable `.fatbin` + PTX binary** (`sm_80`–`sm_120`: Ampere/Ada/Hopper/Blackwell), `< 50 ms` startup |
+| **Dependencies & footprint** | Multi-GB Python + PyTorch + CUDA wheel stack | **Single native binary (~a few MB):** 2 Rust crates (`memmap2`, `half`), **0 proc-macros**, **0 Python runtime deps**, raw `libcuda` + `cuBLASLt` on GPU |
+| **GPU portability & startup** | Bound to matching Python/CUDA wheel ABI; multi-second import cold start | **1 portable `.fatbin` + PTX binary** (`sm_75`–`sm_120`: Turing FP16 / Ampere–Blackwell BF16), `< 50 ms` startup |
 
 ### 5 Core Python Bottlenecks in JEPA Training — and How `jepa-rs` Solves Them
 
@@ -53,16 +53,16 @@ Standard LLM pretraining is mostly large parallel matrix multiplications where P
 2. **`B = 1` Microbatch Fragmentation on Variable-Length QA:** Exact-length bucketing by `(seq_len, lat_pos)` splits a `batch_size = 16` QA batch into up to 16 tiny sequential `B = 1` launches—underutilizing A100/H100 Tensor Cores and destabilizing covariance/ECF statistics. `jepa-rs` executes the full `B = 16` batch in a single **Batched Masked Varlen** pass padded to multiples of 32, guaranteeing zero gradient bleed from padding while using counter-based **Philox 4×32-10** PRNG for deterministic dropout mask replay.
 3. **Host–Device `.item()` Sync Stalls & Unfused Autograd Graphs:** Logging losses with `.item()` forces `cudaStreamSynchronize` after every microbatch, stalling the GPU pipeline while Python runs host control flow and launches dozens of tiny regularization ops. `jepa-rs` keeps the inner loop **100% asynchronous** with GPU-resident `MetricsDevBuf`, fused `FP64` `SIGReg`, **9 multi-CTA tiled `VICReg`/`Uniformity` kernels**, and fused `adamw_step_and_cast_bf16`.
 4. **Full-Vocab Logit Spikes & Allocator Fragmentation on 16–24 GB GPUs:** Materializing `[B*T, V]` FP32 logits and retaining all 12 `DualTalker` decoder caches causes OOM crashes on RTX 3090/4090 or Colab L4. `jepa-rs` never allocates the full FP32 logit matrix (`1024`-token chunked CE) and automatically enables deterministic block-boundary recomputation on `CudaDualTalker` (`75%` free VRAM threshold) backed by a FIFO stream pool.
-5. **Multi-GB Environment Fragility on Cloud/Colab Workers:** Python training stacks break frequently across PyTorch/CUDA/ABI upgrades and take seconds just to import. `jepa-rs` ships as one self-contained binary with **0 proc-macro crates**, multi-arch `.fatbin` + PTX portability (`sm_80`–`sm_120`), and a built-in `jepa-rs self-test` parity harness.
+5. **Multi-GB Environment Fragility on Cloud/Colab Workers:** Python training stacks break frequently across PyTorch/CUDA/ABI upgrades and take seconds just to import. `jepa-rs` ships as one self-contained binary with **0 proc-macro crates**, multi-arch `.fatbin` + PTX portability (`sm_75`–`sm_120`), and a built-in `jepa-rs self-test` parity harness.
 
 ---
 
 ## Key Features
 
 - **Minimal dependency footprint**: Rust `2024` edition (`rust-version = 1.85`), only `memmap2 =0.9.5` and `half =2.4.1`, plus built-in `std`-only YAML config parser, JSON parser/serializer, `.safetensors` reader/writer, `JEPQ` binary QA loader, and `ChaCha20Rng`.
-- **Custom `sm_80+` CUDA kernels + `cuBLASLt`**:
-  - Six `.cu` modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`) compiled directly to `.fatbin` by `build.rs` using `nvcc`.
-  - FP32 master weights, BF16 forward/backward activations, `cuBLASLt` tensor-core GEMMs, multi-GPU device selection (`--device cuda:<N>`), and dynamic shared-memory planning for `SIGReg`.
+- **Custom `sm_75+` CUDA C++ kernels + `cuBLASLt`**:
+  - Six `.cu` modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`) compiled directly to dual-precision `.fatbin` (`*_fp16.fatbin` for `sm_75`, `*.fatbin` for `sm_80+`) by `build.rs` using `nvcc`.
+  - FP32 master weights, FP16 (`sm_75` + `DynamicGradScaler`) or BF16 (`sm_80+`) forward/backward activations, `cuBLASLt` tensor-core GEMMs, multi-GPU device selection (`--device cuda:<N>`), and dynamic shared-memory planning for `SIGReg`.
   - Adaptive activation gradient checkpointing (`--grad-checkpointing auto|on|off`) that estimates VRAM headroom against 80% of total GPU VRAM for Reasoner prefill (`estimate_prefill_checkpointing`) and 75% of free GPU VRAM for Dual-Talker (`estimate_dual_checkpointing`).
 - **Full 4-stage JEPA-LM architecture**:
   - **Phase 1 (`phase1`)**: Causal Transformer LM pretraining (`ReasonerPhase1`) with RoPE, RMSNorm/HybridNorm, and SwiGLU.
@@ -205,7 +205,7 @@ jepa-rs dual \
   --ckpt-dir ./runs/dual \
   --device cuda
 
-# 5. Per-layer cross-backend parity check (CPU FP32 oracle vs CUDA BF16)
+# 5. Per-layer cross-backend parity check (CPU FP32 oracle vs CUDA FP16 sm_75 / BF16 sm_80+)
 jepa-rs parity \
   --config configs/base_40gb_gpu.yaml \
   --mode phase2 \
@@ -227,7 +227,7 @@ Every training stage saves atomically (temp file + `fsync` + rename) inside `--c
 <ckpt-dir>/
 ├── latest/
 │   ├── model.safetensors          # FP32 master weights
-│   ├── optimizer.safetensors      # AdamW m/v moments + step metadata
+│   ├── optimizer.safetensors      # Optimizer state by optimizer_kind (0=AdamW, 1=ASM-Muon, 2=AF-Muon) + step metadata
 │   ├── train_state.json           # Step counters, EMA step, best_val_loss, metrics
 │   └── extra_tensors.safetensors  # Phase 2 EMA target / Dual LoRA adapter weights (when applicable)
 ├── best_val/                      # Present in phase1 and dual when validation improves
@@ -249,17 +249,17 @@ Pass `--resume` to continue an interrupted run from `<ckpt-dir>/latest/` (refuse
 
 ## Frequently Asked Questions (FAQ)
 
-### Why use Pure Rust + raw CUDA Driver API instead of PyTorch or `candle`/`burn`?
-Standard PyTorch JEPA rollout loops spend most wall-clock time on Python dispatch, `torch.cat` KV-cache copies, `B=1` bucketing, and `.item()` CPU–GPU syncs (>13 hours for a 15k-step 12L Phase 2 run on A100). Using Rust `2024` with direct `libcuda` + `cuBLASLt` FFI gives zero-sync `StaticKvArena` execution, fast compile times, **0 proc-macro crates**, and full numerical parity (`< 1e-4` CPU FP32 reference).
+### Why use Framework-free Rust + raw CUDA Driver API instead of PyTorch or `candle`/`burn`?
+Standard PyTorch JEPA rollout loops spend most wall-clock time on Python dispatch, `torch.cat` KV-cache copies, `B=1` bucketing, and `.item()` CPU–GPU syncs (>13 hours for a 15k-step 12L Phase 2 run on A100). Using Rust `2024` (only `memmap2` and `half`, **0 proc-macro crates**) with direct `libcuda` + `cuBLASLt` FFI (plus `nvcc` for the 6 `.cu` modules on GPU) gives zero-sync `StaticKvArena` execution, fast compile times, and full numerical parity (`< 1e-4` CPU FP32 reference).
 
-### Which NVIDIA GPUs are supported, and can I train on 16–24 GB GPUs (RTX 3090/4090, Colab L4)?
-Yes. `jepa-rs` targets Ampere (`sm_80`, `sm_86`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_120`) in one `.fatbin` + PTX binary. `plan_sigreg_smem` adapts dynamically to `99 KB` consumer opt-in shared memory, and `--grad-checkpointing auto` enables deterministic block recomputation on `CudaDualTalker` so 12-layer recipes fit on 16–24 GB GPUs.
+### Which NVIDIA GPUs are supported, and can I train on 16–24 GB GPUs (Tesla T4, RTX 3090/4090, Colab L4)?
+Yes. `jepa-rs` targets Turing (`sm_75`, FP16 + `DynamicGradScaler` — e.g., Tesla T4, RTX 20xx), Ampere (`sm_80`, `sm_86`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell (`sm_100`, `sm_120`) in one dual-precision `.fatbin` + PTX binary. `plan_sigreg_smem` adapts dynamically to `99 KB` consumer opt-in shared memory, and `--grad-checkpointing auto` enables deterministic block recomputation on `CudaDualTalker` so 12-layer recipes fit on 16–24 GB GPUs.
 
 ### Are checkpoints compatible with HuggingFace `.safetensors` and PyTorch?
-Yes. Every stage writes atomic HuggingFace `.safetensors` files with exact alphabetical tied-weight deduplication (`lm_head.weight` written, `tok_emb.weight` omitted when `tie_embeddings = true`). Final weights (`reasoner_phase1.safetensors`, `reasoner_phase2.safetensors`, `mono_talker.safetensors`, `dual_talker.safetensors`, `reasoner_adapted.safetensors`) load directly with `safetensors.torch.load_model(..., strict=True)`.
+Yes. Every stage writes atomic HuggingFace `.safetensors` files with exact alphabetical tied-weight deduplication (`lm_head.weight` written, `tok_emb.weight` omitted when `tie_embeddings = true`). Under standard `step_max_k = 0` configs (`v0.1.0`–`v0.3.1`), exported files (`reasoner_phase1.safetensors`, `reasoner_phase2.safetensors`, `mono_talker.safetensors`, `dual_talker.safetensors`, `reasoner_adapted.safetensors`) load directly with `safetensors.torch.load_model(..., strict=True)`. When `v0.4.0` `StepJEPA`/`A²-JEPA` (`step_max_k > 0`) is enabled, Reasoner checkpoints also contain student-only V4 head keys (`step_boundary_emb.*`, `halting_head.*`, `inv_dynamics.*`) and `dual_talker.safetensors` includes `step_slot_emb.weight`; filter only those explicit prefixes if loading into a V3 PyTorch model without V4 heads.
 
 ### How do I prepare custom datasets (`.bin` and `.jbin`)?
-Tokenize text into little-endian `uint16` `.bin` shards (using `train*.bin` / `val*.bin` prefixes so splits never leak) and pack QA/probe datasets into the simple 16-byte-header `JEPQ` v1 `.jbin` format. Exact byte layouts and a ~30-line Python packing snippet live in [`docs/data-formats.md`](docs/data-formats.md).
+Tokenize text into little-endian `uint16` `.bin` shards (using `train*.bin` / `val*.bin` prefixes so splits never leak) and pack QA/probe datasets into the 16-byte-header `JEPQ` v1 (`kind = 1..=4`) or `JEPQ` v2 (`kind = 5`, `STEP_QA`) `.jbin` format. Exact byte layouts and reference Python packing snippets live in [`docs/data-formats.md`](docs/data-formats.md).
 
 ---
 

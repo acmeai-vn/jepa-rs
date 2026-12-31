@@ -182,4 +182,32 @@ def pack_qa_dual(rp_ids: list[int], ctx_ids: list[int], tgt_ids: list[int], prom
 
 def pack_mono_probe(p_ids: list[int], t_ids: list[int]) -> bytes:
     return struct.pack(f"<HH{len(p_ids)}H{len(t_ids)}H", len(p_ids), len(t_ids), *p_ids, *t_ids)
+
+def write_jbin_v2_step_qa(path: Path, records: list[bytes]) -> None:
+    header = struct.pack("<4sIII", b"JEPQ", 2, 5, len(records))
+    path.write_bytes(header + b"".join(records))
+
+def pack_step_qa(
+    q_ids: list[int],
+    domain_id: int,
+    constraint_id: int,
+    action_id: int,
+    step_token_lists: list[list[int]],
+    ans_ids: list[int],
+) -> bytes:
+    spans, flat_steps = [], []
+    for toks in step_token_lists:
+        assert toks, "each step must have >= 1 token"
+        spans.append((len(flat_steps), len(toks)))
+        flat_steps.extend(toks)
+    rec_hdr = struct.pack(
+        "<HHHHBBHHH", len(q_ids), domain_id, constraint_id, action_id,
+        len(spans), 0, len(flat_steps), len(ans_ids), 0,
+    )
+    span_bytes = b"".join(struct.pack("<HH", off, ln) for off, ln in spans)
+    body = struct.pack(
+        f"<{len(q_ids)}H{len(flat_steps)}H{len(ans_ids)}H",
+        *q_ids, *flat_steps, *ans_ids,
+    )
+    return rec_hdr + span_bytes + body
 ```
