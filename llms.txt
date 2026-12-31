@@ -33,7 +33,7 @@ All defaults match `v0.1.0` verbatim:
 - `train.reg_mode`: `sigreg` *(default)* | `weak_sigreg` (pure-`FP32` sketched covariance matching) | `polarreg` (Thrust-free directional + pre-L2 radial quantile matching)
 - `train.endpoint_loss_weight` (`0.0`, range `[0.0, 1.0]`): convex endpoint anchor on the final rollout step inside `rollout_loss_weight`
 - **Compile-time `WeaveProfiler`**: build with `--features cuda,weave-profile` (or `JEPA_WEAVE_PROFILE=1 bash scripts/build_cuda.sh`) and pass `--weave-profile-out <path.json> [--weave-profile-steps N]` for 1-reg/warp, 0-smem, 0-atomic intra-kernel timeline capture (`0%` overhead when off).
-- **`v0.4.0` `StepJEPA` / `A²-JEPA` (Scope 1, defaults `0`/`0.0`)**: `model.step_max_k` (`0..=64`), `model.domain_classes`, `model.constraint_classes`, `model.action_classes`, `train.lambda_inv`, `train.lambda_halt`, `train.step_qa_frac`, `JEPQ` v2 `kind = 5` (`STEP_QA`, `STEP_QA_IGNORE_LABEL = 0xFFFF`), and `jepa-rs phase2 --step-qa <path.jbin>`. Live Tesla T4 (`sm_75`) verification runs on `feat/jepa-rs-v0-4-0` before merging `main` / tagging `v0.4.0`.
+- **`v0.4.0` `StepJEPA` / `A²-JEPA` (Scope 1, defaults `0`/`0.0`)**: `model.step_max_k` (`0..=64`), `model.domain_classes`, `model.constraint_classes`, `model.action_classes`, `train.lambda_inv`, `train.lambda_halt`, `train.step_qa_frac`, `JEPQ` v2 `kind = 5` (`STEP_QA`, `STEP_QA_IGNORE_LABEL = 0xFFFF`), and `jepa-rs phase2 --step-qa <path.jbin>` (verified live on NVIDIA Tesla T4 `sm_75` FP16: `111/111` prod + `112/112` weave CUDA self-tests, V4 `parity`, and V3.1→V4 `--step-qa` E2E).
 
 ## Documentation
 
