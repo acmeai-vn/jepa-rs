@@ -2185,8 +2185,8 @@ impl JEPAReasoner {
             // Strictly copy only [0..t0s[bi]] so rollout slots >= t0s[bi] never leak into prefill!
             d_k_prefill.fill(0.0);
             d_v_prefill.fill(0.0);
-            for bi in 0..b {
-                let valid_elems = cache.t0s[bi] * hd;
+            for (bi, &t0) in cache.t0s.iter().enumerate().take(b) {
+                let valid_elems = t0 * hd;
                 for hi in 0..h {
                     let bh = bi * h + hi;
                     let src = bh * cache_cap * hd;

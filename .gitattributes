@@ -2,4 +2,5 @@
 *.cu text eol=lf
 *.cuh text eol=lf
 docs/*.md text eol=lf
+README*.md text eol=lf
 llms.txt text eol=lf
