@@ -4,7 +4,7 @@
 
 ## Overview
 
-`jepa-rs` (`v0.4.0`) compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test` and `parity`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` FP16/BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
+`jepa-rs` (`v0.4.1`) compiles the complete 4-stage JEPA-LM training lifecycle (`phase1` -> `phase2` -> `mono` -> `dual`, plus `self-test` and `parity`) into a single native binary built with Rust 2024 Edition (`rust-version = "1.85"`), direct CUDA Driver API (`libcuda`) + `cuBLASLt` FP16/BF16->FP32 bindings, and 6 custom `.cu` kernel modules (`norm_rope`, `swiglu`, `flash_attn`, `cross_attn`, `losses`, `optim_ema`).
 
 - Repository: https://github.com/acmeai-vn/jepa-rs
 - License: `AGPL-3.0-only`
@@ -34,12 +34,13 @@ All defaults match `v0.1.0` verbatim:
 - `train.endpoint_loss_weight` (`0.0`, range `[0.0, 1.0]`): convex endpoint anchor on the final rollout step inside `rollout_loss_weight`
 - **Compile-time `WeaveProfiler`**: build with `--features cuda,weave-profile` (or `JEPA_WEAVE_PROFILE=1 bash scripts/build_cuda.sh`) and pass `--weave-profile-out <path.json> [--weave-profile-steps N]` for 1-reg/warp, 0-smem, 0-atomic intra-kernel timeline capture (`0%` overhead when off).
 - **`v0.4.0` `StepJEPA` / `A²-JEPA` (Scope 1, defaults `0`/`0.0`)**: `model.step_max_k` (`0..=64`), `model.domain_classes`, `model.constraint_classes`, `model.action_classes`, `train.lambda_inv`, `train.lambda_halt`, `train.step_qa_frac`, `JEPQ` v2 `kind = 5` (`STEP_QA`, `STEP_QA_IGNORE_LABEL = 0xFFFF`), and `jepa-rs phase2 --step-qa <path.jbin>` (verified live on NVIDIA Tesla T4 `sm_75` FP16: `111/111` prod + `112/112` weave CUDA self-tests, V4 `parity`, and V3.1→V4 `--step-qa` E2E).
+- **`v0.4.1` Turing `sm_75` FP16 Scale-1 Guard**: decouples `check_finite` from `grad_scale == 1.0` in `CudaHybridOptimizer::step_masked_scaled` / `step_all_scaled` so `FP16` always guards against NaN/Inf even at `min_scale = 1.0`, lowers `DynamicGradScaler` `FP16` defaults to `scale=256 / max_scale=1024`, adds `FP16_MAX_CONSECUTIVE_SKIPS = 20` fail-fast abort across all 4 CUDA loops, and adds `cuda_fp16_scale1_nan_guard` (`112` prod / `113` weave CUDA self-tests on hardware).
 
 ## Documentation
 
 - [README (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.md): Build instructions, GPU matrix, 4-stage quickstart, comparison table, and FAQ.
 - [README (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/README.vi.md): Full Vietnamese documentation companion.
-- [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.4.0`.
+- [Version & Technology History (English)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.md): Release evolution from `v0.0.1` CPU core to `v0.4.1`.
 - [Version & Technology History (Vietnamese)](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/changelog.vi.md): Vietnamese changelog and citations.
 - [Binary Data Formats](https://github.com/acmeai-vn/jepa-rs/blob/main/docs/data-formats.md): Byte-level `.bin` (`uint16` LE) and `.jbin` (`JEPQ` v1/v2) wire specification with reference Python packer snippet.
 

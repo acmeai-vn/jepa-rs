@@ -122,6 +122,9 @@ impl HalfPrecision {
     }
 }
 
+/// Maximum consecutive FP16 overflow skips before aborting to avoid wasting GPU quota.
+pub const FP16_MAX_CONSECUTIVE_SKIPS: u64 = 20;
+
 /// Dynamic loss scaler used on Turing `sm_75` (`FP16` Tensor Core) training loops.
 ///
 /// Disabled (`scale = 1.0`) on Ampere+ `BF16` GPUs so zero inner-loop D2H syncs occur.
@@ -136,6 +139,7 @@ pub struct DynamicGradScaler {
     growth_interval: u64,
     growth_tracker: u64,
     skipped_steps: u64,
+    consecutive_skips: u64,
 }
 
 impl DynamicGradScaler {
@@ -151,17 +155,19 @@ impl DynamicGradScaler {
                 growth_interval: 200,
                 growth_tracker: 0,
                 skipped_steps: 0,
+                consecutive_skips: 0,
             },
             HalfPrecision::Fp16 => Self {
                 enabled: true,
-                scale: 1024.0,
+                scale: 256.0,
                 min_scale: 1.0,
-                max_scale: 65536.0,
+                max_scale: 1024.0,
                 growth_factor: 2.0,
                 backoff_factor: 0.5,
                 growth_interval: 200,
                 growth_tracker: 0,
                 skipped_steps: 0,
+                consecutive_skips: 0,
             },
         }
     }
@@ -178,11 +184,16 @@ impl DynamicGradScaler {
         self.skipped_steps
     }
 
+    pub fn consecutive_skips(&self) -> u64 {
+        self.consecutive_skips
+    }
+
     pub fn update(&mut self, found_finite: bool) {
         if !self.enabled {
             return;
         }
         if found_finite {
+            self.consecutive_skips = 0;
             self.growth_tracker += 1;
             if self.growth_tracker >= self.growth_interval {
                 self.growth_tracker = 0;
@@ -191,6 +202,7 @@ impl DynamicGradScaler {
         } else {
             self.growth_tracker = 0;
             self.skipped_steps += 1;
+            self.consecutive_skips += 1;
             self.scale = (self.scale * self.backoff_factor).max(self.min_scale);
         }
     }
@@ -1494,24 +1506,31 @@ mod tests {
         bf_scaler.update(false);
         assert_eq!(bf_scaler.scale(), 1.0);
         assert_eq!(bf_scaler.skipped_steps(), 0);
+        assert_eq!(bf_scaler.consecutive_skips(), 0);
 
         let mut fp_scaler = DynamicGradScaler::for_precision(HalfPrecision::Fp16);
         assert!(fp_scaler.is_enabled());
-        assert_eq!(fp_scaler.scale(), 1024.0);
+        assert_eq!(fp_scaler.scale(), 256.0);
+        assert_eq!(fp_scaler.consecutive_skips(), 0);
         fp_scaler.update(false);
-        assert_eq!(fp_scaler.scale(), 512.0);
+        assert_eq!(fp_scaler.scale(), 128.0);
         assert_eq!(fp_scaler.skipped_steps(), 1);
+        assert_eq!(fp_scaler.consecutive_skips(), 1);
         for _ in 0..20 {
             fp_scaler.update(false);
         }
         assert_eq!(fp_scaler.scale(), 1.0);
-        for _ in 0..200 {
+        assert_eq!(fp_scaler.consecutive_skips(), 21);
+        assert!(fp_scaler.consecutive_skips() >= FP16_MAX_CONSECUTIVE_SKIPS);
+        fp_scaler.update(true);
+        assert_eq!(fp_scaler.consecutive_skips(), 0);
+        for _ in 0..199 {
             fp_scaler.update(true);
         }
         assert_eq!(fp_scaler.scale(), 2.0);
         for _ in 0..(200 * 20) {
             fp_scaler.update(true);
         }
-        assert_eq!(fp_scaler.scale(), 65536.0);
+        assert_eq!(fp_scaler.scale(), 1024.0);
     }
 }

@@ -79,6 +79,8 @@ Standard LLM pretraining is mostly large parallel matrix multiplications where P
   - **`WeaveProfiler` (`--features cuda,weave-profile` / `JEPA_WEAVE_PROFILE=1`)**: Intra-kernel per-warp timeline profiler using 1 × 32-bit register/warp, `0` shared memory, `0` cross-warp atomics, and cache-streaming 16-byte stores (`0%` overhead in default release builds). Pass `--weave-profile-out <trace.json> [--weave-profile-steps N]` to print a warp-stall table (`p50`/`p95`/`imbal`) and export Perfetto/`chrome://tracing` JSON.
 - **`v0.4.0` Opt-In `StepJEPA` & `A²-JEPA` Scope 1** (defaults `0`/`0.0` preserve exact `v0.1.0`–`v0.3.1` behavior):
   - Domain-agnostic `JEPQ` v2 `STEP_QA` (`kind = 5`, `STEP_QA_IGNORE_LABEL = 0xFFFF`), student-only `StepHeads` / `CudaStepHeads` (`step_boundary_emb`, `halting_head`, `inv_dynamics`), `DualTalker` `step_slot_emb`, 14 strict-`FP32` step-head CUDA kernels, 15-slot `MetricsDevBuf`, Phase 2 `--step-qa <path.jbin>`, and V4 `parity --mode phase2` / Step-QA self-tests (verified live on NVIDIA Tesla T4 `sm_75` FP16: `111/111` prod & `112/112` weave CUDA self-tests, V3.1 + V4 `parity`, and V3.1→V4 `--step-qa` warm-resume E2E).
+- **`v0.4.1` Turing `sm_75` FP16 Scale-1 NaN/Inf Guard & `DynamicGradScaler` Hardening**:
+  - Decouples `check_finite` from `grad_scale == 1.0` across all 4 CUDA loops so `FP16` always rejects non-finite `norm_sq` even after backing off to `min_scale = 1.0`, lowers `FP16` `DynamicGradScaler` defaults to `scale=256 / max_scale=1024`, adds a `20`-skip consecutive fail-fast abort, and adds the `cuda_fp16_scale1_nan_guard` regression test (`112` prod / `113` weave CUDA self-tests).
 
 ---
 

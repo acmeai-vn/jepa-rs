@@ -2,7 +2,7 @@
 
 # Lịch sử phiên bản & Công nghệ — `jepa-rs`
 
-Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản **`v0.4.0`**. Mỗi mốc ghi rõ:
+Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện **`jepa-rs`** từ bản lõi tham chiếu CPU `v0.0.1` đến bản **`v0.4.1`**. Mỗi mốc ghi rõ:
 1. **Công nghệ / kỹ thuật áp dụng** (kèm liên kết bài báo gốc, đặc tả chuẩn & mã nguồn nội bộ).
 2. **Vấn đề / điểm nghẽn được khắc phục**.
 3. **Kết quả kiểm chứng & đo thực tế**.
@@ -11,7 +11,7 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 
 ---
 
-## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.4.0`)
+## Bảng tổng quan tiến hóa (`v0.0.1` → `v0.4.1`)
 
 | Phiên bản | Phạm vi / Kiến trúc | Kết quả kiểm chứng / Hiệu năng | Cột mốc chính |
 |---|---|---|---|
@@ -23,7 +23,8 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
 | **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`57.9s`** (`0` cảnh báo) | Hỗ trợ gốc **Turing `sm_75` (`Tesla T4`, RTX 20xx)** qua dual fatbin `-DJEPA_USE_FP16=1`, `cuBLASLt` `CUDA_R_16F`→`FP32`, `scale_f32_inplace_kernel`, và **`DynamicGradScaler`** (tắt / 0-sync trên Ampere+ BF16) |
 | **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave CUDA self-test trên T4 · **`4/4`** `parity` mode · build **`56–58s`** (`0` cảnh báo) | Bộ tối ưu 0-AdamW **`AF-Muon`** (`optimizer_kind=2`, **-20.4% VRAM so với `ASM-Muon`**, **-50% so với `AdamW`**) + **`WeaveProfiler`** bật lúc compile (`--features cuda,weave-profile`, 1 thanh ghi/warp, 0 smem, xuất Perfetto JSON) |
 | **`v0.3.1`** *(`vicreg_tiled` coalesced `FP32`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`108/108`** prod + **`109/109`** weave CUDA self-test trên T4 · parity `d=640` `0.000e0` / `2.05e-8` · build **`56.8s`** (`0` cảnh báo) | `vicreg_center_and_var` 32 cột coalesced `FP32` + `vicreg_cov_*`/`vicreg_unif_*` thuần `FP32` + `vicreg_unif_bwd` 1 lượt + `WeaveProfiler` `unif_dots`/`unif_bwd` + self-test `d=640` |
-| **`v0.4.0`** *(`StepJEPA` & `A²-JEPA` Scope 1)* | **Hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`111/111`** prod + **`112/112`** weave CUDA self-test trên T4 · V3.1 (`4/4`) + V4 `phase2` + tight `ctx=8` `parity` · warm-resume V3.1→V4 (`grad_accum=2`) · build **`1m 01s`** (`0` cảnh báo) | `JEPQ` v2 `STEP_QA` (`kind = 5`), `StepHeads` / `CudaStepHeads` trung lập miền dữ liệu, `DualTalker` `step_slot_emb`, 14 kernel CUDA `FP32`, `MetricsDevBuf` 15 slot, `--step-qa`, `parity --mode phase2` V4 & bộ self-test Step-QA |
+| **`v0.4.0`** *(`StepJEPA` & `A²-JEPA` Scope 1)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`111/111`** prod + **`112/112`** weave CUDA self-test trên T4 · V3.1 (`4/4`) + V4 `phase2` + tight `ctx=8` `parity` · warm-resume V3.1→V4 (`grad_accum=2`) · build **`1m 01s`** (`0` cảnh báo) | `JEPQ` v2 `STEP_QA` (`kind = 5`), `StepHeads` / `CudaStepHeads` trung lập miền dữ liệu, `DualTalker` `step_slot_emb`, 14 kernel CUDA `FP32`, `MetricsDevBuf` 15 slot, `--step-qa`, `parity --mode phase2` V4 & bộ self-test Step-QA |
+| **`v0.4.1`** *(Chặn `NaN` FP16 tại `scale = 1.0`)* | **Hiện tại** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Unit test CPU, `self-test --device cpu` và `JEPA_CUDA_CHECK_ONLY=1` clippy sạch (chờ chạy kiểm chứng lại trên T4 Colab) | Tách `check_finite` khỏi `grad_scale == 1.0` để FP16 luôn kiểm tra NaN/Inf kể cả tại `min_scale = 1.0`, hạ `DynamicGradScaler` mặc định (`256` / max `1024`), thêm fail-fast sau `20` bước skip liên tiếp, và thêm self-test `cuda_fp16_scale1_nan_guard` |
 
 ---
 
@@ -169,6 +170,18 @@ Tài liệu này theo dõi quá trình tiến hóa của engine huấn luyện *
   - `JEPQ` v2 `KIND_STEP_QA=5` + `--step-qa` + `--warm-resume-weights` V3.1→V4 + strict `--resume` (`AF-Muon` + `Weak-SIGReg`, `grad_accum_steps=2`): **PASS** (`step=8`, `train_loss=6.23447 = 3.96280 + 1.25701 + 0.13809 + 0.87657`, notice warm-resume liệt kê đủ 11 V4 key khởi tạo mới, EMA `extra_tensors.safetensors` có `0` V4 key, `optimizer.safetensors` giữ `kind=2`, `mv_keys=0`).
   - Bản `WeaveProfiler` (`JEPA_WEAVE_PROFILE=1`): biên dịch trong **`57.94s`** (`0` cảnh báo), **`112/112` PASS** (`0` fail), trace `phase2` tiny `1,216` events (`overflow_slices=0`), real-scale `d=640` **`32,256` events** trên `13` stages (`overflow_slices=0`, `4.14 MB`).
   - Kiểm tra trên host: `cargo fmt --check`, `cargo clippy` (CPU & CUDA `-D warnings`), `cargo check --features cuda,weave-profile`, `cargo test` (**`113/113` PASS**), `self-test --device cpu` (**`21/21` PASS**), LF & `<thrust/` audit (`0` hit).
+
+---
+
+### `v0.4.1` — Sửa lỗi lọt `NaN`/`Inf` trên Turing `sm_75` FP16 tại `scale = 1.0` & Gia cố `DynamicGradScaler`
+- **Nguyên nhân gốc đã khắc phục (lỗi `NaN` vĩnh viễn tại step 800 trên Colab Tesla T4 `phase2`):**
+  - Trước đây, `CudaHybridOptimizer::step_masked_scaled` dùng điều kiện `if grad_scale == 1.0` để chọn nhánh nhanh 0-sync của Ampere+ `BF16` (bỏ qua bước đọc `norm_sq_buf` về host và bỏ qua kiểm tra `is_finite()`). Trên Turing `sm_75` (`FP16`), sau 9 bước tràn liên tiếp làm `DynamicGradScaler` hạ từ `512` xuống `min_scale = 1.0`, nhánh này vô tình tắt luôn lá chắn chống NaN/Inf, khiến trọng số `f32_master` và EMA `target` bị nhiễm `NaN` vĩnh viễn.
+- **Thay đổi kỹ thuật:**
+  - **Tách `check_finite` khỏi `grad_scale` ([`src/model/cuda_model.rs`](../src/model/cuda_model.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Bổ sung tham số `check_finite: bool` cho `step_masked_scaled` và `step_all_scaled`, truyền `scaler.is_enabled()` ở cả 4 vòng lặp CUDA (`phase1`, `phase2`, `mono`, `dual`). Giữ nguyên 0-sync cho Ampere+ `BF16` (`check_finite == false`, `grad_scale == 1.0`), bỏ qua kernel `×1.0` thừa khi không cần scale/clip, và luôn chặn `norm_sq` không hữu hạn/âm trên `FP16` kể cả khi `scale = 1.0`.
+  - **Gia cố `DynamicGradScaler` & fail-fast ([`src/backend/mod.rs`](../src/backend/mod.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Hạ mặc định `HalfPrecision::Fp16` từ `scale = 1024 / max_scale = 65536` xuống **`scale = 256 / max_scale = 1024`** để hạn chế tràn sớm với microbatch Step-QA nhỏ, bổ sung bộ đếm `consecutive_skips: u64`, và dừng sớm kèm thông báo hướng dẫn rõ ràng khi chạm ngưỡng `FP16_MAX_CONSECUTIVE_SKIPS = 20` để không đốt quota GPU.
+  - **Self-test hồi quy ([`src/train/self_test.rs`](../src/train/self_test.rs)):** Bổ sung `cuda_fp16_scale1_nan_guard` kiểm tra `step_all_scaled(..., grad_scale=1.0, check_finite=true)` từ chối gradient `NaN` mà không làm bẩn `f32_master`, sau đó nhận gradient hữu hạn và cập nhật bình thường (tổng `112` prod / `113` weave CUDA self-tests khi chạy trên phần cứng).
+- **Tương thích ngược:** Tương thích 100% CLI, YAML, dữ liệu `JEPQ` v1/v2 và checkpoint `.safetensors` `v0.1.0`–`v0.4.0`. Không thêm crate ngoài.
+- **Trạng thái kiểm chứng:** Đã xác minh trên máy cục bộ bằng `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings`, `cargo test` (gồm unit test `DynamicGradScaler` mới) và `cargo run -- self-test --device cpu`. Kiểm chứng CUDA thực tế (`112/112`) và chạy lại `phase2` trên Tesla T4 (`sm_75`) sẽ thực hiện ở phiên Colab kế tiếp.
 
 ---
 

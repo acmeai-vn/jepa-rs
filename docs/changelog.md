@@ -2,7 +2,7 @@
 
 # Version & Technology History — `jepa-rs`
 
-This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to **`v0.4.0`**. Each milestone records:
+This document tracks the evolution of the **`jepa-rs`** training engine from its pure-Rust CPU reference core (`v0.0.1`) to **`v0.4.1`**. Each milestone records:
 1. **Technologies & techniques applied** (with links to primary papers, standards, and internal modules).
 2. **Problems & bottlenecks solved**.
 3. **Verification results & real-world measurements**.
@@ -11,7 +11,7 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 
 ---
 
-## Evolution Summary (`v0.0.1` → `v0.4.0`)
+## Evolution Summary (`v0.0.1` → `v0.4.1`)
 
 | Version | Scope / Architecture | Verification / Performance | Key Milestone |
 |---|---|---|---|
@@ -23,7 +23,8 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
 | **`v0.2.1`** *(Turing `sm_75` FP16 & GradScaler)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`103/103`** T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`57.9s`** build (`0` warnings) | Native **Turing `sm_75` (`Tesla T4`, RTX 20xx)** support via `-DJEPA_USE_FP16=1` dual fatbins, `cuBLASLt` `CUDA_R_16F`→`FP32` accumulate, single-pass `scale_f32_inplace_kernel`, and **`DynamicGradScaler`** (disabled / 0-sync on Ampere+ BF16) |
 | **`v0.3.0`** *(`AF-Muon` & `WeaveProfiler`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`106/106`** prod + **`107/107`** weave T4 CUDA self-tests · **`4/4`** T4 `parity` modes · **`56–58s`** build (`0` warnings) | AdamW-Free **`AF-Muon`** optimizer (`optimizer_kind=2`, **-20.4% VRAM vs `ASM-Muon`**, **-50% vs `AdamW`**) + compile-time gated **`WeaveProfiler`** (`--features cuda,weave-profile`, 1 reg/warp, 0 smem, Perfetto JSON export) |
 | **`v0.3.1`** *(Coalesced `FP32` `vicreg_tiled`)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`108/108`** prod + **`109/109`** weave T4 CUDA self-tests · `d=640` parity `0.000e0` / `2.05e-8` · **`56.8s`** build (`0` warnings) | Coalesced 32-col `FP32` `vicreg_center_and_var` + pure-`FP32` `vicreg_cov_*`/`vicreg_unif_*` + 1-pass `vicreg_unif_bwd` + `WeaveProfiler` `unif_dots`/`unif_bwd` + `d=640` parity self-test |
-| **`v0.4.0`** *(`StepJEPA` & `A²-JEPA` Scope 1)* | **Current** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`111/111`** prod + **`112/112`** weave T4 CUDA self-tests · V3.1 (`4/4`) + V4 `phase2` + tight `ctx=8` T4 `parity` · V3.1→V4 warm-resume E2E (`grad_accum=2`) · **`1m 01s`** build (`0` warnings) | Optional `JEPQ` v2 `STEP_QA` (`kind = 5`), domain-agnostic `StepHeads` / `CudaStepHeads`, `DualTalker` `step_slot_emb`, 14 strict-`FP32` step-head CUDA kernels, 15-slot `MetricsDevBuf`, Phase 2 `--step-qa`, V4 `parity --mode phase2` & Step-QA self-tests |
+| **`v0.4.0`** *(`StepJEPA` & `A²-JEPA` Scope 1)* | Rust `2024` (`1.85+`) · `AGPL-3.0-only` | **`111/111`** prod + **`112/112`** weave T4 CUDA self-tests · V3.1 (`4/4`) + V4 `phase2` + tight `ctx=8` T4 `parity` · V3.1→V4 warm-resume E2E (`grad_accum=2`) · **`1m 01s`** build (`0` warnings) | Optional `JEPQ` v2 `STEP_QA` (`kind = 5`), domain-agnostic `StepHeads` / `CudaStepHeads`, `DualTalker` `step_slot_emb`, 14 strict-`FP32` step-head CUDA kernels, 15-slot `MetricsDevBuf`, Phase 2 `--step-qa`, V4 `parity --mode phase2` & Step-QA self-tests |
+| **`v0.4.1`** *(Turing `sm_75` FP16 Scale-1 Guard)* | **Current** · Rust `2024` (`1.85+`) · `AGPL-3.0-only` | Local CPU unit tests, `self-test --device cpu`, and `JEPA_CUDA_CHECK_ONLY=1` clippy clean (Colab T4 hardware re-run pending) | Decouples `check_finite` from `grad_scale == 1.0` so FP16 never drops NaN/Inf protection at `min_scale = 1.0`, hardens `DynamicGradScaler` (`256` init / `1024` max), adds `20`-skip fail-fast abort, and adds `cuda_fp16_scale1_nan_guard` self-test |
 
 ---
 
@@ -169,6 +170,18 @@ This document tracks the evolution of the **`jepa-rs`** training engine from its
   - `JEPQ` v2 `KIND_STEP_QA=5` + `--step-qa` + V3.1→V4 `--warm-resume-weights` + strict `--resume` (`AF-Muon` + `Weak-SIGReg`, `grad_accum_steps=2`): **PASS** (`step=8`, `train_loss=6.23447 = 3.96280 + 1.25701 + 0.13809 + 0.87657`, warm-resume notice lists all 11 newly initialized V4 keys, EMA `extra_tensors.safetensors` has `0` V4 keys, `optimizer.safetensors` keeps `kind=2`, `mv_keys=0`).
   - `WeaveProfiler` build (`JEPA_WEAVE_PROFILE=1`): built in **`57.94s`** (`0` warnings), **`112/112` PASS** (`0` failed), tiny `phase2` trace `1,216` events (`overflow_slices=0`), real-scale `d=640` trace **`32,256` events** across `13` stages (`overflow_slices=0`, `4.14 MB`).
   - Host checks: `cargo fmt --check`, `cargo clippy` (CPU & CUDA `-D warnings`), `cargo check --features cuda,weave-profile`, `cargo test` (**`113/113` PASS**), `self-test --device cpu` (**`21/21` PASS**), LF & `<thrust/` audit (`0` hits).
+
+---
+
+### `v0.4.1` — Turing `sm_75` FP16 Scale-1 NaN/Inf Guard & `DynamicGradScaler` Hardening
+- **Root cause fixed (live Colab Tesla T4 `phase2` permanent `NaN` at step 800):**
+  - Previously, `CudaHybridOptimizer::step_masked_scaled` used `if grad_scale == 1.0` to take the Ampere+ `BF16` 0-sync fast path (skipping the `norm_sq_buf` D2H readback and finite check). On Turing `sm_75` (`FP16`), once 9 consecutive overflows backed `DynamicGradScaler` down from `512` to `min_scale = 1.0`, that branch silently disabled NaN/Inf rejection, allowing non-finite gradients to poison `f32_master` and EMA `target` permanently.
+- **Changes made:**
+  - **Decoupled finite-check from `grad_scale` ([`src/model/cuda_model.rs`](../src/model/cuda_model.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Adds `check_finite: bool` to `step_masked_scaled` and `step_all_scaled`, wired to `scaler.is_enabled()` across all 4 CUDA loops (`phase1`, `phase2`, `mono`, `dual`). Keeps Ampere+ `BF16` (`check_finite == false`, `grad_scale == 1.0`) strictly 0-sync, skips redundant `×1.0` `launch_scale_f32_inplace` passes when no scaling/clipping is needed, and guarantees non-finite/negative `norm_sq` is always rejected on `FP16` even at `scale = 1.0`.
+  - **Hardened `DynamicGradScaler` & fail-fast abort ([`src/backend/mod.rs`](../src/backend/mod.rs), [`src/train/cuda_trainer.rs`](../src/train/cuda_trainer.rs)):** Lowers `HalfPrecision::Fp16` defaults from `scale = 1024 / max_scale = 65536` to **`scale = 256 / max_scale = 1024`** to reduce early overflow spikes under small Step-QA microbatches, tracks `consecutive_skips: u64`, and aborts cleanly with an actionable error (`FP16_MAX_CONSECUTIVE_SKIPS = 20`) instead of wasting GPU quota on sustained divergence.
+  - **Regression self-test ([`src/train/self_test.rs`](../src/train/self_test.rs)):** Adds `cuda_fp16_scale1_nan_guard` confirming `step_all_scaled(..., grad_scale=1.0, check_finite=true)` rejects a `NaN` gradient without modifying `f32_master`, then accepts a finite gradient and updates cleanly (`112` prod / `113` weave CUDA self-tests on hardware).
+- **Backward compatibility:** 100% compatible with `v0.1.0`–`v0.4.0` CLI flags, YAML configs, `JEPQ` v1/v2 data, and `.safetensors` checkpoints. Zero new external crates.
+- **Verification status:** Verified locally via `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `JEPA_CUDA_CHECK_ONLY=1 cargo clippy --features cuda --all-targets -- -D warnings`, `cargo test` (including updated `DynamicGradScaler` unit tests), and `cargo run -- self-test --device cpu`. Live NVIDIA Tesla T4 (`sm_75`) CUDA self-test (`112/112`) and `phase2` re-run are pending Colab verification.
 
 ---
 

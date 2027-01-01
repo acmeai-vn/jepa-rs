@@ -79,6 +79,8 @@ Với pretraining LLM thông thường, các phép nhân ma trận song song l�
   - **`WeaveProfiler` (`--features cuda,weave-profile` / `JEPA_WEAVE_PROFILE=1`)**: Profiler nội kernel theo từng warp chỉ tốn 1 thanh ghi 32-bit/warp, `0` shared memory, `0` atomic liên warp, ghi bypass cache 16 byte (`0%` overhead ở bản release mặc định). Truyền `--weave-profile-out <trace.json> [--weave-profile-steps N]` để in bảng warp-stall (`p50`/`p95`/`imbal`) và xuất JSON Perfetto/`chrome://tracing`.
 - **Nâng cấp tùy chọn `v0.4.0`: `StepJEPA` & `A²-JEPA` Scope 1** (mặc định `0`/`0.0` giữ nguyên 100% hành vi `v0.1.0`–`v0.3.1`):
   - Định dạng `JEPQ` v2 `STEP_QA` (`kind = 5`, `STEP_QA_IGNORE_LABEL = 0xFFFF`) trung lập miền dữ liệu, `StepHeads` / `CudaStepHeads` chỉ phía student (`step_boundary_emb`, `halting_head`, `inv_dynamics`), `DualTalker` `step_slot_emb`, 14 kernel CUDA `FP32` cho step-head, `MetricsDevBuf` 15 slot, cờ `--step-qa <path.jbin>` cho `phase2`, cùng `parity --mode phase2` V4 và bộ self-test Step-QA (đã kiểm chứng thực tế trên NVIDIA Tesla T4 `sm_75` FP16: `111/111` prod & `112/112` weave CUDA self-test, `parity` V3.1 + V4, và warm-resume V3.1→V4 `--step-qa` E2E).
+- **Bản vá `v0.4.1` — Chặn `NaN`/`Inf` trên Turing `sm_75` FP16 tại `scale = 1.0` & Gia cố `DynamicGradScaler`**:
+  - Tách `check_finite` khỏi `grad_scale == 1.0` ở cả 4 vòng lặp CUDA để `FP16` luôn từ chối `norm_sq` không hữu hạn kể cả khi đã hạ về `min_scale = 1.0`, hạ mặc định `DynamicGradScaler` `FP16` xuống `scale=256 / max_scale=1024`, thêm cơ chế dừng sớm sau `20` bước skip liên tiếp, và bổ sung self-test `cuda_fp16_scale1_nan_guard` (`112` prod / `113` weave CUDA self-tests).
 
 ---
 

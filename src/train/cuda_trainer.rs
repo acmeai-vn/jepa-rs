@@ -12,7 +12,7 @@ use std::rc::Rc;
 use crate::backend::cuda::{
     CudaBackend, DeviceBuf, DynamicGradScaler, GradCheckpointMode, MetricSlot,
 };
-use crate::backend::{DeviceSpec, estimate_dual_checkpointing};
+use crate::backend::{DeviceSpec, FP16_MAX_CONSECUTIVE_SKIPS, estimate_dual_checkpointing};
 use crate::config::{ExperimentConfig, RegMode};
 use crate::error::{AppError, Result};
 use crate::io::checkpoint::{
@@ -2273,6 +2273,7 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
                 cur_scale,
+                scaler.is_enabled(),
             )?
         };
         if scaler.is_enabled() {
@@ -2283,6 +2284,13 @@ pub fn run_phase1_cuda(cfg: &ExperimentConfig, args: &Phase1Args) -> Result<Path
                 steps_since_flush += 1;
             }
             scaler.update(stepped);
+            if scaler.consecutive_skips() >= FP16_MAX_CONSECUTIVE_SKIPS {
+                return Err(AppError::Cuda(format!(
+                    "[phase1] FP16 DynamicGradScaler hit {} consecutive overflow skips at step {step}/{total_steps} (fp16_scale={:.0}); aborting to prevent wasted compute — lower train.lr or train.muon_theta_peak",
+                    scaler.consecutive_skips(),
+                    scaler.scale()
+                )));
+            }
         } else {
             steps_since_flush += 1;
         }
@@ -2878,6 +2886,7 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
                 cur_scale,
+                scaler.is_enabled(),
             )?
         };
 
@@ -2909,6 +2918,13 @@ pub fn run_phase2_cuda(cfg: &ExperimentConfig, args: &Phase2Args) -> Result<Path
                 steps_since_flush += 1;
             }
             scaler.update(stepped);
+            if scaler.consecutive_skips() >= FP16_MAX_CONSECUTIVE_SKIPS {
+                return Err(AppError::Cuda(format!(
+                    "[phase2] FP16 DynamicGradScaler hit {} consecutive overflow skips at step {step}/{total_steps} (fp16_scale={:.0}); aborting to prevent wasted compute — lower train.lr or train.muon_theta_peak",
+                    scaler.consecutive_skips(),
+                    scaler.scale()
+                )));
+            }
         } else {
             steps_since_flush += 1;
         }
@@ -3286,6 +3302,7 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
                 cur_scale,
+                scaler.is_enabled(),
             )?
         };
         if scaler.is_enabled() {
@@ -3296,6 +3313,13 @@ pub fn run_mono_cuda(cfg: &ExperimentConfig, args: &MonoArgs) -> Result<PathBuf>
                 steps_since_flush += 1;
             }
             scaler.update(stepped);
+            if scaler.consecutive_skips() >= FP16_MAX_CONSECUTIVE_SKIPS {
+                return Err(AppError::Cuda(format!(
+                    "[mono] FP16 DynamicGradScaler hit {} consecutive overflow skips at step {step}/{total_steps} (fp16_scale={:.0}); aborting to prevent wasted compute — lower train.lr or train.muon_theta_peak",
+                    scaler.consecutive_skips(),
+                    scaler.scale()
+                )));
+            }
         } else {
             steps_since_flush += 1;
         }
@@ -3915,6 +3939,7 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                 cfg.train.lr as f32,
                 cfg.train.grad_clip as f32,
                 cur_scale,
+                scaler.is_enabled(),
             )?
         };
         if scaler.is_enabled() {
@@ -3927,6 +3952,13 @@ pub fn run_dual_cuda(cfg: &ExperimentConfig, args: &DualArgs) -> Result<PathBuf>
                 steps_since_flush += 1;
             }
             scaler.update(stepped);
+            if scaler.consecutive_skips() >= FP16_MAX_CONSECUTIVE_SKIPS {
+                return Err(AppError::Cuda(format!(
+                    "[dual] FP16 DynamicGradScaler hit {} consecutive overflow skips at step {step}/{total_steps} (fp16_scale={:.0}); aborting to prevent wasted compute — lower train.lr or train.muon_theta_peak",
+                    scaler.consecutive_skips(),
+                    scaler.scale()
+                )));
+            }
         } else {
             steps_since_flush += 1;
         }

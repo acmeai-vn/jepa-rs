@@ -4848,6 +4848,83 @@ pub fn run_cuda_self_test(
         ));
     }
 
+    // 10aa. FP16 scale=1.0 NaN guard: must skip update when check_finite=true even if grad_scale==1.0.
+    {
+        use crate::config::OptimizerKind;
+        use crate::model::Param;
+        use crate::model::cuda_model::{CudaHybridOptimizer, CudaParam};
+        use crate::optim::adamw::ParamGroupMeta;
+        use crate::optim::muon::MuonHyperparams;
+
+        let init_w = fill_uniform(&mut rng, 8, 0.5);
+        let mut p_gpu = CudaParam::from_param(
+            &gpu,
+            &Param {
+                name: "blk.0.attn.q_proj.weight".to_string(),
+                shape: vec![2, 4],
+                data: init_w.clone(),
+                grad: vec![0.0; 8],
+            },
+            true,
+            true,
+        )?;
+        let meta = vec![ParamGroupMeta {
+            weight_decay: 0.0,
+            lr_scale: 1.0,
+        }];
+        let mut opt = CudaHybridOptimizer::new(
+            &stream,
+            &[("blk.0.attn.q_proj.weight", &[2usize, 4usize][..])],
+            meta,
+            OptimizerKind::AfMuon,
+            MuonHyperparams::default(),
+        )?;
+        let before = download_f32(&p_gpu.f32_master)?;
+
+        let mut g_nan = vec![0.1f32; 8];
+        g_nan[3] = f32::NAN;
+        p_gpu.grad_f32.as_mut().unwrap().upload(&g_nan)?;
+        let stepped_nan = {
+            let mut ps = [&mut p_gpu];
+            opt.step_all_scaled(&mut gpu, &mut ps, 1.0, 1e-3, 1.0, 1.0, true)?
+        };
+        let after_nan = download_f32(&p_gpu.f32_master)?;
+        let nan_diff = before
+            .iter()
+            .zip(after_nan.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let after_nan_finite = after_nan.iter().all(|v| v.is_finite());
+
+        let g_ok = vec![0.25f32; 8];
+        p_gpu.grad_f32.as_mut().unwrap().upload(&g_ok)?;
+        let stepped_ok = {
+            let mut ps = [&mut p_gpu];
+            opt.step_all_scaled(&mut gpu, &mut ps, 1.0, 1e-3, 1.0, 1.0, true)?
+        };
+        let after_ok = download_f32(&p_gpu.f32_master)?;
+        let after_ok_finite = after_ok.iter().all(|v| v.is_finite());
+        let changed = before
+            .iter()
+            .zip(after_ok.iter())
+            .any(|(&a, &b)| (a - b).abs() > 0.0);
+
+        let guard_ok = !stepped_nan
+            && after_nan_finite
+            && nan_diff == 0.0
+            && stepped_ok
+            && after_ok_finite
+            && changed;
+        let metric = if guard_ok { nan_diff } else { f32::INFINITY };
+        rows.push(SelfTestRow::from_finite_diff(
+            "cuda_fp16_scale1_nan_guard",
+            "optim",
+            metric,
+            guard_ok,
+            TOL_FP32,
+        ));
+    }
+
     // 11. v0.4.0 StepJEPA / A^2-JEPA CUDA self-tests.
     {
         use crate::config::{ExperimentConfig, OptimizerKind, RegMode, TrainConfig};

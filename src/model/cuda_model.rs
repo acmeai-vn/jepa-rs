@@ -692,10 +692,12 @@ impl CudaHybridOptimizer {
     /// Global grad-norm clip + hybrid AdamW / ASM-Muon update + BF16/FP16 shadow sync.
     ///
     /// When `grad_scale == 1.0`, executes with zero D2H syncs (Ampere+ `BF16` fast path) and
-    /// always returns `Ok(true)`. When `grad_scale != 1.0` (Turing `sm_75` `FP16` with
-    /// `DynamicGradScaler`), reads back the 4-byte global `norm_sq` scalar, skips the step
-    /// (returning `Ok(false)`) if non-finite, or fuses unscale + clip into a single
-    /// `scale_f32_inplace` pass per active gradient buffer.
+    /// always returns `Ok(true)` when `!check_finite && grad_scale == 1.0` (Ampere+ `BF16`
+    /// 0-sync fast path). When `check_finite || grad_scale != 1.0` (Turing `sm_75` `FP16` with
+    /// `DynamicGradScaler`, including when backed off to `min_scale = 1.0`), reads back the
+    /// 4-byte global `norm_sq` scalar, skips the step (returning `Ok(false)`) if non-finite or
+    /// negative without mutating weights or optimizer state, and fuses unscale + clip into a
+    /// single `scale_f32_inplace` pass per active gradient buffer when scaling is needed.
     #[allow(clippy::too_many_arguments)]
     pub fn step_masked_scaled(
         &mut self,
@@ -706,6 +708,7 @@ impl CudaHybridOptimizer {
         base_lr: f32,
         max_grad_norm: f32,
         grad_scale: f32,
+        check_finite: bool,
     ) -> Result<bool> {
         let n = params.len();
         if active.len() != n
@@ -741,7 +744,7 @@ impl CudaHybridOptimizer {
         }
 
         // 2. Unscale (if FP16 DynamicGradScaler active) + global gradient clip scaling.
-        if grad_scale == 1.0 {
+        if !check_finite && grad_scale == 1.0 {
             if max_grad_norm.is_finite() && max_grad_norm >= 0.0 {
                 for (i, &is_active) in active.iter().enumerate() {
                     if !is_active {
@@ -783,14 +786,16 @@ impl CudaHybridOptimizer {
             if !combined_f32.is_finite() {
                 return Ok(false);
             }
-            for (i, &is_active) in active.iter().enumerate() {
-                if !is_active {
-                    continue;
-                }
-                let g_ptr = params[i].grad_ptr()?;
-                // SAFETY: `g_ptr` holds `numel` FP32 elements.
-                unsafe {
-                    gpu.launch_scale_f32_inplace(g_ptr, params[i].numel, combined_f32)?;
+            if (combined_f32 - 1.0).abs() > 0.0 {
+                for (i, &is_active) in active.iter().enumerate() {
+                    if !is_active {
+                        continue;
+                    }
+                    let g_ptr = params[i].grad_ptr()?;
+                    // SAFETY: `g_ptr` holds `numel` FP32 elements.
+                    unsafe {
+                        gpu.launch_scale_f32_inplace(g_ptr, params[i].numel, combined_f32)?;
+                    }
                 }
             }
         }
@@ -1135,8 +1140,16 @@ impl CudaHybridOptimizer {
         base_lr: f32,
         max_grad_norm: f32,
     ) -> Result<()> {
-        let _ =
-            self.step_masked_scaled(gpu, params, active, lr_mult, base_lr, max_grad_norm, 1.0)?;
+        let _ = self.step_masked_scaled(
+            gpu,
+            params,
+            active,
+            lr_mult,
+            base_lr,
+            max_grad_norm,
+            1.0,
+            false,
+        )?;
         Ok(())
     }
 
@@ -1149,6 +1162,7 @@ impl CudaHybridOptimizer {
         base_lr: f32,
         max_grad_norm: f32,
         grad_scale: f32,
+        check_finite: bool,
     ) -> Result<bool> {
         let active = vec![true; params.len()];
         self.step_masked_scaled(
@@ -1159,6 +1173,7 @@ impl CudaHybridOptimizer {
             base_lr,
             max_grad_norm,
             grad_scale,
+            check_finite,
         )
     }
 
